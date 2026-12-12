@@ -91,6 +91,7 @@ typedef struct USBCXLMCTPState {
     MCTPUSBPacket *pack; /* Aggregate packet - what we'd get with large MTU */
 } USBCLXMCTState;
 
+#include "hw/cxl/cxl_pbr.h"
 #define TYPE_USB_CXL_MCTP "usb-cxl-mctp"
 
 /* Command sets, private to cxl-mailbox-utils.c upstream */
@@ -590,6 +591,11 @@ static void usb_cxl_mctp_realize(USBDevice *dev, Error **errp)
 
         cxl_initialize_usp_mctpcci(s->cci, DEVICE(s->target), DEVICE(dev),
                                    MCTP_CXL_MAILBOX_BYTES);
+        if (usp->pbr &&
+            !cxl_pbr_ingress_add(cxl_pbr_get_state(OBJECT(usp->pbr)), s->cci,
+                                 CXL_PBR_PID_NONE, errp)) {
+            return;
+        }
 
         return;
     }

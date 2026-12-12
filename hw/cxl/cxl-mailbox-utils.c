@@ -11628,5 +11628,8 @@ void cxl_initialize_usp_mctpcci(CXLCCI *cci, DeviceState *d, DeviceState *intf,
     cxl_copy_cci_commands(cci, cxl_cmd_set_usp_mctp);
     cci->d = d;
     cci->intf = intf;
+    if (cxl_pbr_state_from_cci(cci)) {
+        cxl_copy_cci_commands(cci, cxl_cmd_set_pbr_component);
+    }
     cxl_init_cci(cci, payload_max);
 }
