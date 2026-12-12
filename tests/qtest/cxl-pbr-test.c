@@ -7,6 +7,7 @@
 #include "qemu/osdep.h"
 #include "qemu/bswap.h"
 #include "libqtest.h"
+#include "qobject/qdict.h"
 #include "libqos/libqos-pc.h"
 #include "libqos/cxl-mbox.h"
 
@@ -60,9 +61,9 @@ typedef struct SwitchState {
     QCXLMbox mb;
 } SwitchState;
 
-static void switch_boot(SwitchState *s, const char *cmdline)
+static void switch_boot(SwitchState *s, const char *cmdline, const char *extra)
 {
-    s->qs = qtest_pc_boot("%s", cmdline);
+    s->qs = qtest_pc_boot("%s %s", cmdline, extra);
     cxl_mbox_init(&s->mb, s->qs->pcibus, SWCCI_VENDOR_ID, SWCCI_DEVICE_ID,
                   SWCCI_BAR);
 }
@@ -83,13 +84,13 @@ static void check_identify(const uint8_t *out, size_t outlen, uint16_t vid,
     g_assert_cmphex(out[0x11], ==, component_type);
 }
 
-static void test_hbr_identify(void)
+static void test_hbr_identify(const void *extra)
 {
     SwitchState s;
     uint8_t out[0x12];
     size_t outlen = sizeof(out);
 
-    switch_boot(&s, QEMU_HBR_SWITCH);
+    switch_boot(&s, QEMU_HBR_SWITCH, extra);
 
     g_assert_cmphex(cxl_mbox_cmd(&s.mb, CXL_OP_IDENTIFY, NULL, 0,
                                  out, &outlen), ==, CXL_MBOX_RC_SUCCESS);
@@ -102,13 +103,13 @@ static void test_hbr_identify(void)
  * CXL r4.0 Section 7.6.7.1.1: Identify Switch Device (Opcode 5100h),
  * Table 7-18
  */
-static void test_hbr_identify_switch_device(void)
+static void test_hbr_identify_switch_device(const void *extra)
 {
     SwitchState s;
     uint8_t out[0x49];
     size_t outlen = sizeof(out);
 
-    switch_boot(&s, QEMU_HBR_SWITCH);
+    switch_boot(&s, QEMU_HBR_SWITCH, extra);
 
     g_assert_cmphex(cxl_mbox_cmd(&s.mb, CXL_OP_IDENTIFY_SWITCH_DEVICE,
                                  NULL, 0, out, &outlen),
@@ -130,7 +131,7 @@ static void test_hbr_identify_switch_device(void)
  * CXL r4.0 Section 8.2.10.4: Get Timestamp (Opcode 0300h) and Set
  * Timestamp (Opcode 0301h), optional on a switch (Table 8-215).
  */
-static void test_hbr_timestamp(void)
+static void test_hbr_timestamp(const void *extra)
 {
     const uint64_t ts = 0x1000000000ULL;
     uint8_t in[8], out[8];
@@ -138,7 +139,7 @@ static void test_hbr_timestamp(void)
     SwitchState s;
     uint16_t rc;
 
-    switch_boot(&s, QEMU_HBR_SWITCH);
+    switch_boot(&s, QEMU_HBR_SWITCH, extra);
 
     /* Never set: 0 */
     g_assert_cmphex(cxl_mbox_cmd(&s.mb, CXL_OP_GET_TIMESTAMP, NULL, 0,
@@ -174,12 +175,12 @@ static void test_hbr_timestamp(void)
  * The PBR Component Command Set (CXL r4.0 Section 8.2.10.8) is not
  * implemented on the CCI of an HBR switch.
  */
-static void test_hbr_no_pbr_commands(void)
+static void test_hbr_no_pbr_commands(const void *extra)
 {
     uint8_t read_cdat_in[0x14] = { 0 };
     SwitchState s;
 
-    switch_boot(&s, QEMU_HBR_SWITCH);
+    switch_boot(&s, QEMU_HBR_SWITCH, extra);
 
     g_assert_cmphex(cxl_mbox_cmd(&s.mb, CXL_OP_IDENTIFY_PBR_COMPONENT,
                                  NULL, 0, NULL, NULL),
@@ -193,14 +194,14 @@ static void test_hbr_no_pbr_commands(void)
 }
 
 /* CXL r4.0 Section 7.6.7.3.1: Tunnel Management Command (Opcode 5300h) */
-static void test_hbr_tunnel(void)
+static void test_hbr_tunnel(const void *extra)
 {
     SwitchState s;
     uint8_t out[0x12];
     size_t outlen = sizeof(out);
     uint16_t rc;
 
-    switch_boot(&s, QEMU_HBR_SWITCH);
+    switch_boot(&s, QEMU_HBR_SWITCH, extra);
 
     /* The Type 3 device below DSP port 0 */
     g_assert_cmphex(cxl_mbox_tunnel(&s.mb, 0, CXL_OP_IDENTIFY, NULL, 0,
@@ -225,7 +226,7 @@ static void test_hbr_tunnel(void)
  * CXL r4.0 Section 8.2.10.8.1: Identify PBR Component (Opcode 0700h).
  * A Type 3 device is not a PBR component: no PID, no FM registered.
  */
-static void test_hbr_tunnel_t3_identify_pbr(void)
+static void test_hbr_tunnel_t3_identify_pbr(const void *extra)
 {
     SwitchState s;
     uint8_t out[0x26];
@@ -233,7 +234,7 @@ static void test_hbr_tunnel_t3_identify_pbr(void)
     size_t outlen = sizeof(out);
     uint16_t rc;
 
-    switch_boot(&s, QEMU_HBR_SWITCH);
+    switch_boot(&s, QEMU_HBR_SWITCH, extra);
 
     g_assert_cmphex(cxl_mbox_tunnel(&s.mb, 0, CXL_OP_IDENTIFY_PBR_COMPONENT,
                                     NULL, 0, out, &outlen, &rc),
@@ -287,7 +288,7 @@ static uint16_t tunnel_read_cdat(SwitchState *s, uint8_t port,
     return rc;
 }
 
-static void test_hbr_tunnel_t3_read_cdat(void)
+static void test_hbr_tunnel_t3_read_cdat(const void *extra)
 {
     /* Small enough for several reads, so Start Byte is exercised */
     const uint64_t chunk = 0x40;
@@ -297,7 +298,7 @@ static void test_hbr_tunnel_t3_read_cdat(void)
     SwitchState s;
     int i;
 
-    switch_boot(&s, QEMU_HBR_SWITCH);
+    switch_boot(&s, QEMU_HBR_SWITCH, extra);
 
     g_assert_cmphex(tunnel_read_cdat(&s, 0, 0, 0, &total, NULL, &got),
                     ==, CXL_MBOX_RC_SUCCESS);
@@ -335,20 +336,116 @@ static void test_hbr_tunnel_t3_read_cdat(void)
     switch_shutdown(&s);
 }
 
+/*
+ * A PBR switch that no port refers to. It is not part of the topology, so
+ * the HBR switch tests must pass with it as without it.
+ */
+#define PBR_SN              0x5000
+#define QEMU_PBR_SWITCH_UNLINKED \
+    "-device cxl-pbr-switch,id=pbr0,sn=" stringify(PBR_SN)
+
+static uint64_t qom_get_uint(QTestState *qts, const char *path,
+                             const char *prop)
+{
+    QDict *rsp;
+    uint64_t val;
+
+    rsp = qtest_qmp(qts, "{ 'execute': 'qom-get', 'arguments': "
+                    "{ 'path': %s, 'property': %s } }", path, prop);
+    g_assert(qdict_haskey(rsp, "return"));
+    val = qdict_get_uint(rsp, "return");
+    qobject_unref(rsp);
+
+    return val;
+}
+
+static void test_pbr_switch_create(void)
+{
+    QTestState *qts;
+
+    qts = qtest_init("-machine q35 "
+                     "-device cxl-pbr-switch,id=pbr0,sn=" stringify(PBR_SN) " "
+                     "-device cxl-pbr-switch,id=pbr1");
+
+    g_assert_cmphex(qom_get_uint(qts, "/machine/peripheral/pbr0", "sn"),
+                    ==, PBR_SN);
+    /* No serial number by default */
+    g_assert_cmphex(qom_get_uint(qts, "/machine/peripheral/pbr1", "sn"),
+                    ==, UINT64_MAX);
+
+    qtest_quit(qts);
+}
+
+static void test_pbr_switch_bad_sn(void)
+{
+    if (g_test_subprocess()) {
+        qtest_quit(qtest_init("-machine q35 "
+                              "-device cxl-pbr-switch,id=pbr0,sn=foo"));
+        return;
+    }
+
+    g_test_trap_subprocess(NULL, 0, 0);
+    g_test_trap_assert_failed();
+    g_test_trap_assert_stderr("*Parameter 'sn' expects*");
+}
+
+/* The switch is part of the topology, which is fixed at startup */
+static void test_pbr_switch_no_hotplug(void)
+{
+    QTestState *qts;
+    QDict *rsp;
+
+    qts = qtest_init("-machine q35");
+
+    rsp = qtest_qmp(qts, "{ 'execute': 'device_add', 'arguments': "
+                    "{ 'driver': 'cxl-pbr-switch', 'id': 'pbr0' } }");
+    g_assert(qdict_haskey(rsp, "error"));
+    g_assert(strstr(qdict_get_str(qdict_get_qdict(rsp, "error"), "desc"),
+                    "does not support hotplugging"));
+    qobject_unref(rsp);
+
+    rsp = qtest_qmp(qts, "{ 'execute': 'qom-list', 'arguments': "
+                    "{ 'path': '/machine/peripheral/pbr0' } }");
+    g_assert(qdict_haskey(rsp, "error"));
+    qobject_unref(rsp);
+
+    qtest_quit(qts);
+}
+
+static const struct {
+    const char *name;
+    void (*fn)(const void *extra);
+} hbr_tests[] = {
+    { "identify", test_hbr_identify },
+    { "identify-switch-device", test_hbr_identify_switch_device },
+    { "timestamp", test_hbr_timestamp },
+    { "no-pbr-commands", test_hbr_no_pbr_commands },
+    { "tunnel", test_hbr_tunnel },
+    { "tunnel-t3-identify-pbr", test_hbr_tunnel_t3_identify_pbr },
+    { "tunnel-t3-read-cdat", test_hbr_tunnel_t3_read_cdat },
+};
+
 int main(int argc, char **argv)
 {
+    int i;
+
     g_test_init(&argc, &argv, NULL);
 
-    qtest_add_func("/cxl/pbr/hbr/identify", test_hbr_identify);
-    qtest_add_func("/cxl/pbr/hbr/identify-switch-device",
-                   test_hbr_identify_switch_device);
-    qtest_add_func("/cxl/pbr/hbr/timestamp", test_hbr_timestamp);
-    qtest_add_func("/cxl/pbr/hbr/no-pbr-commands", test_hbr_no_pbr_commands);
-    qtest_add_func("/cxl/pbr/hbr/tunnel", test_hbr_tunnel);
-    qtest_add_func("/cxl/pbr/hbr/tunnel-t3-identify-pbr",
-                   test_hbr_tunnel_t3_identify_pbr);
-    qtest_add_func("/cxl/pbr/hbr/tunnel-t3-read-cdat",
-                   test_hbr_tunnel_t3_read_cdat);
+    for (i = 0; i < ARRAY_SIZE(hbr_tests); i++) {
+        g_autofree char *hbr = g_strdup_printf("/cxl/pbr/hbr/%s",
+                                               hbr_tests[i].name);
+        g_autofree char *unlinked =
+            g_strdup_printf("/cxl/pbr/hbr-unlinked-pbr-switch/%s",
+                            hbr_tests[i].name);
+
+        qtest_add_data_func(hbr, "", hbr_tests[i].fn);
+        qtest_add_data_func(unlinked, QEMU_PBR_SWITCH_UNLINKED,
+                            hbr_tests[i].fn);
+    }
+
+    qtest_add_func("/cxl/pbr/switch/create", test_pbr_switch_create);
+    qtest_add_func("/cxl/pbr/switch/bad-sn", test_pbr_switch_bad_sn);
+    qtest_add_func("/cxl/pbr/switch/no-hotplug", test_pbr_switch_no_hotplug);
 
     return g_test_run();
 }

@@ -99,4 +99,19 @@ uint16_t cxl_pbr_requester(const CXLPBRComponentState *s, const CXLCCI *cci);
 bool cxl_pbr_is_primary(const CXLPBRComponentState *s, uint16_t req);
 bool cxl_pbr_is_secondary(const CXLPBRComponentState *s, uint16_t req);
 
+/* A PBR switch, a cxl-pbr-component */
+#define TYPE_CXL_PBR_SWITCH "cxl-pbr-switch"
+OBJECT_DECLARE_SIMPLE_TYPE(CXLPBRSwitch, CXL_PBR_SWITCH)
+
+struct CXLPBRSwitch {
+    /*< private >*/
+    DeviceState parent_obj;
+
+    /*< public >*/
+    uint64_t sn;
+    CXLPBRComponentState comp;
+};
+
+bool cxl_pbr_switch_check_usp(CXLPBRSwitch *s, PCIDevice *usp, Error **errp);
+
 #endif /* CXL_PBR_H */
