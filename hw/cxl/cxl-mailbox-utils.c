@@ -91,6 +91,7 @@ enum {
     MAINTENANCE = 0x06,
         #define PERFORM 0x0
     PBR_COMPONENT = 0x07,
+        #define IDENTIFY_PBR_COMPONENT 0x0
         #define READ_CDAT 0x2
     IDENTIFY    = 0x40,
         #define MEMORY_DEVICE 0x0
@@ -2174,6 +2175,40 @@ static CXLRetCode cmd_media_perform_maintenance(const struct cxl_cmd *cmd,
         return CXL_MBOX_INVALID_INPUT;
     }
 
+    return CXL_MBOX_SUCCESS;
+}
+
+/* PID field value for no PID assigned, or no FM registered */
+#define CXL_PBR_PID_NONE 0xfff
+
+/* CXL r4.0 Section 8.2.10.8.1: Identify PBR Component (Opcode 0700h) */
+static CXLRetCode cmd_pbr_identify_component(const struct cxl_cmd *cmd,
+                                             uint8_t *payload_in,
+                                             size_t len_in,
+                                             uint8_t *payload_out,
+                                             size_t *len_out,
+                                             CXLCCI *cci)
+{
+    /* Table 8-303 */
+    struct {
+        uint16_t pid;
+        uint16_t primary_fm_pid;
+        uint8_t primary_fm_uuid[0x10];
+        uint16_t secondary_fm_pid;
+        uint8_t secondary_fm_uuid[0x10];
+    } QEMU_PACKED *out = (void *)payload_out;
+    QEMU_BUILD_BUG_ON(sizeof(*out) != 0x26);
+
+    /*
+     * No PBR fabric is modeled: no PID has been assigned to the device and
+     * no FM has registered with it, so the UUIDs are left zero.
+     */
+    memset(out, 0, sizeof(*out));
+    stw_le_p(&out->pid, CXL_PBR_PID_NONE);
+    stw_le_p(&out->primary_fm_pid, CXL_PBR_PID_NONE);
+    stw_le_p(&out->secondary_fm_pid, CXL_PBR_PID_NONE);
+
+    *len_out = sizeof(*out);
     return CXL_MBOX_SUCCESS;
 }
 
@@ -4550,6 +4585,9 @@ static const struct cxl_cmd cxl_cmd_set[256][256] = {
                                CXL_MBOX_IMMEDIATE_DATA_CHANGE |
                                CXL_MBOX_IMMEDIATE_LOG_CHANGE |
                                CXL_MBOX_BACKGROUND_OPERATION },
+    [PBR_COMPONENT][IDENTIFY_PBR_COMPONENT] = {
+        "PBR_COMPONENT_IDENTIFY_PBR_COMPONENT", cmd_pbr_identify_component,
+        0, 0 },
     [PBR_COMPONENT][READ_CDAT] = { "PBR_COMPONENT_READ_CDAT",
                                    cmd_pbr_read_cdat, 0x14, 0 },
     [IDENTIFY][MEMORY_DEVICE] = { "IDENTIFY_MEMORY_DEVICE",
@@ -4953,6 +4991,9 @@ static const struct cxl_cmd cxl_cmd_set_t3_fm_owned_ld_mctp[256][256] = {
                               0 },
     [LOGS][GET_LOG] = { "LOGS_GET_LOG", cmd_logs_get_log, 0x18, 0 },
     [TIMESTAMP][GET] = { "TIMESTAMP_GET", cmd_timestamp_get, 0, 0 },
+    [PBR_COMPONENT][IDENTIFY_PBR_COMPONENT] = {
+        "PBR_COMPONENT_IDENTIFY_PBR_COMPONENT", cmd_pbr_identify_component,
+        0, 0 },
     [PBR_COMPONENT][READ_CDAT] = { "PBR_COMPONENT_READ_CDAT",
                                    cmd_pbr_read_cdat, 0x14, 0 },
     [TUNNEL][MANAGEMENT_COMMAND] = { "TUNNEL_MANAGEMENT_COMMAND",
