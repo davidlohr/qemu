@@ -1111,7 +1111,22 @@ static CXLRetCode cmd_firmware_update_activate(const struct cxl_cmd *cmd,
     return CXL_MBOX_SUCCESS;
 }
 
-/* CXL r3.1 Section 8.2.9.4.1: Get Timestamp (Opcode 0300h) */
+/*
+ * The timestamp is the device's, whichever of its CCIs it is set or read
+ * over: that of the Type 3 device, or of the switch.
+ */
+static CXLTimestamp *cxl_cci_get_timestamp(CXLCCI *cci)
+{
+    if (object_dynamic_cast(OBJECT(cci->d), TYPE_CXL_TYPE3)) {
+        return &CXL_TYPE3(cci->d)->cxl_dstate.timestamp;
+    }
+    if (object_dynamic_cast(OBJECT(cci->d), TYPE_CXL_USP)) {
+        return &CXL_USP(cci->d)->timestamp;
+    }
+    return NULL;
+}
+
+/* CXL r4.0 Section 8.2.10.4.1: Get Timestamp (Opcode 0300h) */
 static CXLRetCode cmd_timestamp_get(const struct cxl_cmd *cmd,
                                     uint8_t *payload_in,
                                     size_t len_in,
@@ -1119,16 +1134,19 @@ static CXLRetCode cmd_timestamp_get(const struct cxl_cmd *cmd,
                                     size_t *len_out,
                                     CXLCCI *cci)
 {
-    CXLDeviceState *cxl_dstate = &CXL_TYPE3(cci->d)->cxl_dstate;
-    uint64_t final_time = cxl_device_get_timestamp(cxl_dstate);
+    CXLTimestamp *ts = cxl_cci_get_timestamp(cci);
 
-    stq_le_p(payload_out, final_time);
+    if (!ts) {
+        return CXL_MBOX_UNSUPPORTED;
+    }
+
+    stq_le_p(payload_out, cxl_timestamp_get(ts));
     *len_out = 8;
 
     return CXL_MBOX_SUCCESS;
 }
 
-/* CXL r3.1 Section 8.2.9.4.2: Set Timestamp (Opcode 0301h) */
+/* CXL r4.0 Section 8.2.10.4.2: Set Timestamp (Opcode 0301h) */
 static CXLRetCode cmd_timestamp_set(const struct cxl_cmd *cmd,
                                     uint8_t *payload_in,
                                     size_t len_in,
@@ -1136,12 +1154,13 @@ static CXLRetCode cmd_timestamp_set(const struct cxl_cmd *cmd,
                                     size_t *len_out,
                                     CXLCCI *cci)
 {
-    CXLDeviceState *cxl_dstate = &CXL_TYPE3(cci->d)->cxl_dstate;
+    CXLTimestamp *ts = cxl_cci_get_timestamp(cci);
 
-    cxl_dstate->timestamp.set = true;
-    cxl_dstate->timestamp.last_set = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+    if (!ts) {
+        return CXL_MBOX_UNSUPPORTED;
+    }
 
-    cxl_dstate->timestamp.host_set = le64_to_cpu(*(uint64_t *)payload_in);
+    cxl_timestamp_set(ts, ldq_le_p(payload_in));
 
     *len_out = 0;
     return CXL_MBOX_SUCCESS;

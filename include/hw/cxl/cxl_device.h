@@ -215,6 +215,13 @@ typedef struct CXLCCI {
     bool initialized;
 } CXLCCI;
 
+/* CXL r4.0 Section 8.2.10.4: Timestamp */
+typedef struct CXLTimestamp {
+    bool set;
+    uint64_t last_set;
+    uint64_t host_set;
+} CXLTimestamp;
+
 typedef struct cxl_device_state {
     MemoryRegion device_registers;
 
@@ -254,11 +261,7 @@ typedef struct cxl_device_state {
     /* Stash the memory device status value */
     uint64_t memdev_status;
 
-    struct {
-        bool set;
-        uint64_t last_set;
-        uint64_t host_set;
-    } timestamp;
+    CXLTimestamp timestamp;
 
     /* memory region size, HDM */
     uint64_t static_mem_size;
@@ -835,6 +838,8 @@ MemTxResult cxl_type3_read(PCIDevice *d, hwaddr host_addr, uint64_t *data,
 MemTxResult cxl_type3_write(PCIDevice *d, hwaddr host_addr, uint64_t data,
                             unsigned size, MemTxAttrs attrs);
 
+uint64_t cxl_timestamp_get(const CXLTimestamp *ts);
+void cxl_timestamp_set(CXLTimestamp *ts, uint64_t host_set);
 uint64_t cxl_device_get_timestamp(CXLDeviceState *cxlds);
 
 void cxl_event_init(CXLDeviceState *cxlds, int start_msg_num);

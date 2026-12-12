@@ -46,6 +46,8 @@
 
 /* CXL r4.0 Table 8-215 and Table 8-397 */
 #define CXL_OP_IDENTIFY                 0x0001
+#define CXL_OP_GET_TIMESTAMP            0x0300
+#define CXL_OP_SET_TIMESTAMP            0x0301
 #define CXL_OP_IDENTIFY_PBR_COMPONENT   0x0700
 #define CXL_OP_READ_CDAT                0x0702
 #define CXL_OP_IDENTIFY_SWITCH_DEVICE   0x5100
@@ -120,6 +122,50 @@ static void test_hbr_identify_switch_device(void)
     g_assert_cmphex(out[0x4], ==, 0x7);
     /* Active VCS Bitmask */
     g_assert_cmphex(out[0x24], ==, 0x1);
+
+    switch_shutdown(&s);
+}
+
+/*
+ * CXL r4.0 Section 8.2.10.4: Get Timestamp (Opcode 0300h) and Set
+ * Timestamp (Opcode 0301h), optional on a switch (Table 8-215).
+ */
+static void test_hbr_timestamp(void)
+{
+    const uint64_t ts = 0x1000000000ULL;
+    uint8_t in[8], out[8];
+    size_t outlen = sizeof(out);
+    SwitchState s;
+    uint16_t rc;
+
+    switch_boot(&s, QEMU_HBR_SWITCH);
+
+    /* Never set: 0 */
+    g_assert_cmphex(cxl_mbox_cmd(&s.mb, CXL_OP_GET_TIMESTAMP, NULL, 0,
+                                 out, &outlen), ==, CXL_MBOX_RC_SUCCESS);
+    g_assert_cmpuint(outlen, ==, 8);
+    g_assert_cmphex(ldq_le_p(out), ==, 0);
+
+    stq_le_p(in, ts);
+    g_assert_cmphex(cxl_mbox_cmd(&s.mb, CXL_OP_SET_TIMESTAMP, in, sizeof(in),
+                                 NULL, NULL), ==, CXL_MBOX_RC_SUCCESS);
+
+    /* The value set plus the time elapsed since */
+    qtest_clock_step(s.qs->qts, 1000);
+    outlen = sizeof(out);
+    g_assert_cmphex(cxl_mbox_cmd(&s.mb, CXL_OP_GET_TIMESTAMP, NULL, 0,
+                                 out, &outlen), ==, CXL_MBOX_RC_SUCCESS);
+    g_assert_cmpuint(outlen, ==, 8);
+    g_assert_cmpuint(ldq_le_p(out), >=, ts + 1000);
+
+    /* The Type 3 device below has a timestamp of its own, never set */
+    outlen = sizeof(out);
+    g_assert_cmphex(cxl_mbox_tunnel(&s.mb, 0, CXL_OP_GET_TIMESTAMP, NULL, 0,
+                                    out, &outlen, &rc),
+                    ==, CXL_MBOX_RC_SUCCESS);
+    g_assert_cmphex(rc, ==, CXL_MBOX_RC_SUCCESS);
+    g_assert_cmpuint(outlen, ==, 8);
+    g_assert_cmphex(ldq_le_p(out), ==, 0);
 
     switch_shutdown(&s);
 }
@@ -296,6 +342,7 @@ int main(int argc, char **argv)
     qtest_add_func("/cxl/pbr/hbr/identify", test_hbr_identify);
     qtest_add_func("/cxl/pbr/hbr/identify-switch-device",
                    test_hbr_identify_switch_device);
+    qtest_add_func("/cxl/pbr/hbr/timestamp", test_hbr_timestamp);
     qtest_add_func("/cxl/pbr/hbr/no-pbr-commands", test_hbr_no_pbr_commands);
     qtest_add_func("/cxl/pbr/hbr/tunnel", test_hbr_tunnel);
     qtest_add_func("/cxl/pbr/hbr/tunnel-t3-identify-pbr",

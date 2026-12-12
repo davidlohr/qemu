@@ -21,6 +21,8 @@ typedef struct CXLUpstreamPort {
 
     DOECap doe_cdat;
     uint64_t sn;
+    /* Timestamp of the switch, set and read over its CCI */
+    CXLTimestamp timestamp;
 } CXLUpstreamPort;
 
 #endif /* CXL_SUP_H */

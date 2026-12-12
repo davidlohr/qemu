@@ -431,17 +431,29 @@ void cxl_device_register_init_swcci(CSWMBCCIDev *sw, int msi_n)
     memdev_reg_init_common(cxl_dstate);
 }
 
-uint64_t cxl_device_get_timestamp(CXLDeviceState *cxl_dstate)
+uint64_t cxl_timestamp_get(const CXLTimestamp *ts)
 {
     uint64_t time, delta;
     uint64_t final_time = 0;
 
-    if (cxl_dstate->timestamp.set) {
+    if (ts->set) {
         /* Find the delta from the last time the host set the time. */
         time = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
-        delta = time - cxl_dstate->timestamp.last_set;
-        final_time = cxl_dstate->timestamp.host_set + delta;
+        delta = time - ts->last_set;
+        final_time = ts->host_set + delta;
     }
 
     return final_time;
+}
+
+void cxl_timestamp_set(CXLTimestamp *ts, uint64_t host_set)
+{
+    ts->set = true;
+    ts->last_set = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+    ts->host_set = host_set;
+}
+
+uint64_t cxl_device_get_timestamp(CXLDeviceState *cxl_dstate)
+{
+    return cxl_timestamp_get(&cxl_dstate->timestamp);
 }
