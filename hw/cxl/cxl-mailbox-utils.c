@@ -2242,35 +2242,39 @@ static CXLRetCode cmd_pbr_identify_component(const struct cxl_cmd *cmd,
     return CXL_MBOX_SUCCESS;
 }
 
-/* CXL r4.0 Section 8.2.10.8.3: Read CDAT (Opcode 0702h) */
-static CXLRetCode cmd_pbr_read_cdat(const struct cxl_cmd *cmd,
-                                    uint8_t *payload_in, size_t len_in,
-                                    uint8_t *payload_out, size_t *len_out,
-                                    CXLCCI *cci)
+/* CXL r4.0 Section 8.2.10.8.3, Table 8-306 */
+typedef struct CXLPBRReadCDATIn {
+    uint16_t target_pid;
+    uint16_t rsvd;
+    uint64_t start_byte;
+    uint64_t num_bytes;
+} QEMU_PACKED CXLPBRReadCDATIn;
+QEMU_BUILD_BUG_ON(sizeof(CXLPBRReadCDATIn) != 0x14);
+
+/* CXL r4.0 Section 8.2.10.8.3, Table 8-307 */
+typedef struct CXLPBRReadCDATOut {
+    uint64_t total_cdat_size;
+    uint64_t num_bytes;
+    uint8_t cdat_data[];
+} QEMU_PACKED CXLPBRReadCDATOut;
+QEMU_BUILD_BUG_ON(sizeof(CXLPBRReadCDATOut) != 0x10);
+
+/*
+ * Fill in the Read CDAT response from @cdat, for a request of the bytes of
+ * the CDAT asked for by @in, in a response of at most @max_out bytes.
+ * Target PID is for the caller to check.
+ */
+static CXLRetCode cxl_pbr_read_cdat(CDATObject *cdat,
+                                    const CXLPBRReadCDATIn *in,
+                                    CXLPBRReadCDATOut *out,
+                                    size_t *len_out, size_t max_out)
 {
-    /* Table 8-306 */
-    struct {
-        uint16_t target_pid;
-        uint16_t rsvd;
-        uint64_t start_byte;
-        uint64_t num_bytes;
-    } QEMU_PACKED *in = (void *)payload_in;
-    /* Table 8-307 */
-    struct {
-        uint64_t total_cdat_size;
-        uint64_t num_bytes;
-        uint8_t cdat_data[];
-    } QEMU_PACKED *out = (void *)payload_out;
-    CDATObject *cdat = &CXL_TYPE3(cci->d)->cxl_cstate.cdat;
     uint64_t start = ldq_le_p(&in->start_byte);
     uint64_t num = ldq_le_p(&in->num_bytes);
     uint64_t total = 0, off = 0, copied = 0;
     int ent;
 
-    /*
-     * The CDAT is its header followed by its structures, in the order of
-     * its entries. Target PID is only valid for PBR switches.
-     */
+    /* The CDAT is its header followed by its structures, in entry order */
     for (ent = 0; ent < cdat->entry_len; ent++) {
         total += cdat->entry[ent].length;
     }
@@ -2281,7 +2285,7 @@ static CXLRetCode cmd_pbr_read_cdat(const struct cxl_cmd *cmd,
 
     /* Return what there is from Start Byte, as much as fits in a response */
     num = MIN(num, total - start);
-    num = MIN(num, cci->payload_max - sizeof(*out));
+    num = MIN(num, max_out - sizeof(*out));
 
     for (ent = 0; ent < cdat->entry_len && copied < num; ent++) {
         uint64_t len = cdat->entry[ent].length;
@@ -2302,6 +2306,32 @@ static CXLRetCode cmd_pbr_read_cdat(const struct cxl_cmd *cmd,
     *len_out = sizeof(*out) + copied;
 
     return CXL_MBOX_SUCCESS;
+}
+
+/* The CDAT of the device hosting the CCI, if it has one */
+static CDATObject *cxl_cci_get_cdat(CXLCCI *cci)
+{
+    if (object_dynamic_cast(OBJECT(cci->d), TYPE_CXL_TYPE3)) {
+        return &CXL_TYPE3(cci->d)->cxl_cstate.cdat;
+    }
+    return NULL;
+}
+
+/* CXL r4.0 Section 8.2.10.8.3: Read CDAT (Opcode 0702h) */
+static CXLRetCode cmd_pbr_read_cdat(const struct cxl_cmd *cmd,
+                                    uint8_t *payload_in, size_t len_in,
+                                    uint8_t *payload_out, size_t *len_out,
+                                    CXLCCI *cci)
+{
+    CDATObject *cdat = cxl_cci_get_cdat(cci);
+
+    if (!cdat) {
+        return CXL_MBOX_UNSUPPORTED;
+    }
+
+    /* Target PID is valid only for PBR switches, so it is ignored */
+    return cxl_pbr_read_cdat(cdat, (void *)payload_in, (void *)payload_out,
+                             len_out, cci->payload_max);
 }
 
 /* CXL r3.1 Section 8.2.9.9.1.1: Identify Memory Device (Opcode 4000h) */
