@@ -1,0 +1,207 @@
+/*
+ * CXL Port-Based Routing (PBR) components
+ *
+ * SPDX-License-Identifier: GPL-2.0-or-later
+ */
+
+#include "qemu/osdep.h"
+#include "qapi/error.h"
+#include "migration/vmstate.h"
+#include "hw/cxl/cxl_pbr.h"
+
+CXLPBRComponentState *cxl_pbr_get_state(Object *obj)
+{
+    CXLPBRComponentClass *k;
+
+    if (!obj || !object_dynamic_cast(obj, TYPE_CXL_PBR_COMPONENT)) {
+        return NULL;
+    }
+    k = CXL_PBR_COMPONENT_GET_CLASS(obj);
+
+    return k->get_state(obj);
+}
+
+/*
+ * The state of the PBR component hosting @cci, or NULL if the device
+ * hosting it is not a PBR component.
+ */
+CXLPBRComponentState *cxl_pbr_state_from_cci(CXLCCI *cci)
+{
+    return cxl_pbr_get_state(OBJECT(cci->d));
+}
+
+static void cxl_pbr_fm_reg_clear(CXLPBRFMReg *reg)
+{
+    reg->pid = CXL_PBR_PID_NONE;
+    memset(&reg->uuid, 0, sizeof(reg->uuid));
+}
+
+/* Called once, before any CCI is added */
+void cxl_pbr_component_init(CXLPBRComponentState *s)
+{
+    memset(s, 0, sizeof(*s));
+    cxl_pbr_component_reset(s);
+}
+
+/*
+ * No PID assigned and no FM registered. The CCIs stay added, and the FM
+ * using each of them is forgotten unless it was preset.
+ */
+void cxl_pbr_component_reset(CXLPBRComponentState *s)
+{
+    int i;
+
+    s->pid = CXL_PBR_PID_NONE;
+    cxl_pbr_fm_reg_clear(&s->primary);
+    cxl_pbr_fm_reg_clear(&s->secondary);
+    for (i = 0; i < s->num_ingress; i++) {
+        s->ingress[i].fm_pid = s->ingress[i].preset;
+    }
+}
+
+/* Index of @cci in the ingress table, -1 if not added */
+static int cxl_pbr_ingress_find(const CXLPBRComponentState *s,
+                                const CXLCCI *cci)
+{
+    int i;
+
+    for (i = 0; i < s->num_ingress; i++) {
+        if (s->ingress[i].cci == cci) {
+            return i;
+        }
+    }
+
+    return -1;
+}
+
+/*
+ * Add @cci as a CCI through which requests reach the component directly.
+ * @preset is the PID of the FM taken to use it after reset, or
+ * CXL_PBR_PID_NONE.
+ */
+bool cxl_pbr_ingress_add(CXLPBRComponentState *s, CXLCCI *cci,
+                         uint16_t preset, Error **errp)
+{
+    CXLPBRIngress *in;
+
+    if (preset > CXL_PBR_PID_MASK) {
+        error_setg(errp, "FM PID 0x%x is not a 12-bit PID", preset);
+        return false;
+    }
+    if (cxl_pbr_ingress_find(s, cci) >= 0) {
+        error_setg(errp, "CCI already added to the PBR component");
+        return false;
+    }
+    if (s->num_ingress == CXL_PBR_MAX_INGRESS) {
+        error_setg(errp, "PBR component has more than %d CCIs",
+                   CXL_PBR_MAX_INGRESS);
+        return false;
+    }
+
+    in = &s->ingress[s->num_ingress++];
+    in->cci = cci;
+    in->preset = preset;
+    in->fm_pid = preset;
+
+    return true;
+}
+
+/* PID of the FM using @cci, CXL_PBR_PID_NONE if unknown */
+uint16_t cxl_pbr_ingress_lookup(const CXLPBRComponentState *s,
+                                const CXLCCI *cci)
+{
+    int i = cxl_pbr_ingress_find(s, cci);
+
+    return i < 0 ? CXL_PBR_PID_NONE : s->ingress[i].fm_pid;
+}
+
+/* Record that the FM with PID @fm_pid uses @cci */
+void cxl_pbr_ingress_set_fm(CXLPBRComponentState *s, const CXLCCI *cci,
+                            uint16_t fm_pid)
+{
+    int i = cxl_pbr_ingress_find(s, cci);
+
+    if (i >= 0) {
+        s->ingress[i].fm_pid = fm_pid;
+    }
+}
+
+/*
+ * PID of the FM that sent the request being processed on @cci,
+ * CXL_PBR_PID_NONE if unknown.
+ */
+uint16_t cxl_pbr_requester(const CXLPBRComponentState *s, const CXLCCI *cci)
+{
+    return cxl_pbr_ingress_lookup(s, cci);
+}
+
+/*
+ * Whether @req is the registered primary FM. Never true when no primary
+ * FM is registered, even if @req is CXL_PBR_PID_NONE.
+ */
+bool cxl_pbr_is_primary(const CXLPBRComponentState *s, uint16_t req)
+{
+    return s->primary.pid != CXL_PBR_PID_NONE && req == s->primary.pid;
+}
+
+/* As cxl_pbr_is_primary(), for the secondary FM */
+bool cxl_pbr_is_secondary(const CXLPBRComponentState *s, uint16_t req)
+{
+    return s->secondary.pid != CXL_PBR_PID_NONE && req == s->secondary.pid;
+}
+
+static const VMStateDescription vmstate_cxl_pbr_fm_reg = {
+    .name = "cxl-pbr-fm-reg",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .fields = (const VMStateField[]) {
+        VMSTATE_UINT16(pid, CXLPBRFMReg),
+        VMSTATE_UINT8_ARRAY(uuid.data, CXLPBRFMReg, sizeof(QemuUUID)),
+        VMSTATE_END_OF_LIST()
+    },
+};
+
+static const VMStateDescription vmstate_cxl_pbr_ingress = {
+    .name = "cxl-pbr-ingress",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .fields = (const VMStateField[]) {
+        VMSTATE_UINT16(fm_pid, CXLPBRIngress),
+        VMSTATE_END_OF_LIST()
+    },
+};
+
+/*
+ * The CCIs are added as the machine is built, so the source and the
+ * destination have the same number of them, in the same order.
+ */
+const VMStateDescription vmstate_cxl_pbr_component = {
+    .name = "cxl-pbr-component",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .fields = (const VMStateField[]) {
+        VMSTATE_UINT16(pid, CXLPBRComponentState),
+        VMSTATE_STRUCT(primary, CXLPBRComponentState, 1,
+                       vmstate_cxl_pbr_fm_reg, CXLPBRFMReg),
+        VMSTATE_STRUCT(secondary, CXLPBRComponentState, 1,
+                       vmstate_cxl_pbr_fm_reg, CXLPBRFMReg),
+        VMSTATE_UINT8_EQUAL(num_ingress, CXLPBRComponentState),
+        VMSTATE_STRUCT_VARRAY_UINT8(ingress, CXLPBRComponentState,
+                                    num_ingress, 1, vmstate_cxl_pbr_ingress,
+                                    CXLPBRIngress),
+        VMSTATE_END_OF_LIST()
+    },
+};
+
+static const TypeInfo cxl_pbr_component_info = {
+    .name = TYPE_CXL_PBR_COMPONENT,
+    .parent = TYPE_INTERFACE,
+    .class_size = sizeof(CXLPBRComponentClass),
+};
+
+static void cxl_pbr_register_types(void)
+{
+    type_register_static(&cxl_pbr_component_info);
+}
+
+type_init(cxl_pbr_register_types)
