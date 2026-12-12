@@ -14,6 +14,7 @@
 #define CXL_MBOX_RC_INVALID_INPUT       0x0002
 #define CXL_MBOX_RC_UNSUPPORTED         0x0003
 #define CXL_MBOX_RC_INVALID_PAYLOAD_LEN 0x0016
+#define CXL_MBOX_RC_INVALID_LOG         0x0017
 
 /* CXL r4.0 Table 7-16: CCI Message Format */
 #define CXL_CCI_MSG_HDR_LEN             12

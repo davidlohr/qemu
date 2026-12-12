@@ -504,13 +504,33 @@ not when the guest resets the switch or the devices below it. The spec
 does not say whether they survive a reset. They are in the migration
 stream of the cxl-pbr-switch device.
 
-From any FM other than the primary FM, and so from every FM until one
-claims the switch, a CCI of the switch accepts only Identify, Get
-Supported Logs, Get Log, Identify PBR Component and Claim Ownership
-(CXL r4.0 Section 7.7.12.2). Any other command, Tunnel Management
-Command included, fails with Unsupported. To such an FM, the Command
-Effects Log, the only log Get Supported Logs reports, lists only these
-commands.
+Management of a PBR switch requires that a primary FM is registered
+(CXL r4.0 Section 7.7.12.2). From any FM other than the primary FM, the
+secondary FM included until it is promoted, and so from every FM until
+one claims the switch, a CCI of the switch accepts only Identify, Get
+Supported Logs, Get Log, Identify PBR Component and Claim Ownership. Any
+other command fails with Unsupported, whatever its payload. The spec
+says Unsupported Request, a PCIe completion status, which QEMU reports
+with the CCI return code Unsupported (0003h).
+
+To such an FM, Get Supported Logs reports the Command Effects Log, the
+only log of the switch, with the size of the five entries it then lists,
+one for each of these commands. Get Log returns that view of the log,
+and Invalid Input for any Offset and Length beyond its end. Get Log of
+any other log is Invalid Log, as from the primary FM. Once an FM
+registers as primary FM with Claim Ownership operation 00h, every
+command is accepted from it and the log lists them all. Machine reset
+unregisters it.
+
+Linking a switch to a cxl-pbr-switch therefore changes how its Switch
+Mailbox CCI answers. Until an FM claims the switch, Identify Switch
+Device, Get Physical Port State and the other switch commands fail with
+Unsupported, and so does the Tunnel Management Command (opcode 5300h),
+whatever the command it carries and the device it is for. A test or
+script that sends such commands to an HBR switch, for instance to manage
+a Type 3 device below it, must first claim the switch when it is a PBR
+switch. The Type 3 devices below the switch are not PBR components:
+their own CCIs are not gated.
 
 Not modeled yet:
 

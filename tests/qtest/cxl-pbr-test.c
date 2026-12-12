@@ -1397,6 +1397,108 @@ static void test_pbr_gate_ingress_fm_pid(void)
     switch_shutdown(&s);
 }
 
+/* CXL r4.0 Table 8-250: Log Identifier UUIDs */
+static const uint8_t vendor_debug_log_uuid[0x10] = {
+    0x5e, 0x18, 0x19, 0xd9, 0x11, 0xa9, 0x40, 0x0c,
+    0x81, 0x1f, 0xd6, 0x07, 0x19, 0x40, 0x3d, 0x86,
+};
+
+/* The Command Effect of @op in @cel, of @size bytes; -1 if not there */
+static int cel_effect(const uint8_t *cel, uint32_t size, uint16_t op)
+{
+    uint32_t i;
+
+    /* Table 8-254: an Opcode and its Command Effect, 4 bytes each */
+    for (i = 0; i < size; i += 4) {
+        if (lduw_le_p(cel + i) == op) {
+            return lduw_le_p(cel + i + 2);
+        }
+    }
+
+    return -1;
+}
+
+/*
+ * CXL r4.0 Section 7.7.12.2: "A PBR device shall only advertise support
+ * for the CEL and the CEL shall only advertise the commands in the above
+ * list when the supported logs or CEL contents are queried by an FM that
+ * is not registered as the primary FM." Their Command Effects are None
+ * (Sections 8.2.10.1.1, 8.2.10.5.1, 8.2.10.5.2, 8.2.10.8.1, 8.2.10.8.2).
+ *
+ * The CEL is the only log of the switch: any other is Invalid Log, from
+ * any FM.
+ */
+static void test_pbr_gate_logs(void)
+{
+    static const uint16_t allowed[] = {
+        CXL_OP_IDENTIFY, CXL_OP_GET_SUPPORTED_LOGS, CXL_OP_GET_LOG,
+        CXL_OP_IDENTIFY_PBR_COMPONENT, CXL_OP_CLAIM_OWNERSHIP,
+    };
+    g_autofree uint8_t *cel = NULL;
+    g_autofree uint8_t *full = NULL;
+    uint32_t size, full_size;
+    uint8_t out[8];
+    size_t outlen;
+    SwitchState s;
+    int i;
+
+    switch_boot(&s, QEMU_PBR_SWITCH);
+
+    cel = read_cel(&s, &size);
+    g_assert_cmpuint(size, ==, 4 * ARRAY_SIZE(allowed));
+    for (i = 0; i < ARRAY_SIZE(allowed); i++) {
+        g_assert_cmpint(cel_effect(cel, size, allowed[i]), ==, 0);
+    }
+
+    /* Read in parts, aligned or not on CEL entries */
+    check_cel_chunks(&s, cel, size, 1);
+    check_cel_chunks(&s, cel, size, 4);
+    check_cel_chunks(&s, cel, size, 6);
+
+    /* Nothing beyond the size reported by Get Supported Logs */
+    outlen = 4;
+    g_assert_cmphex(get_log(&s, cel_uuid, size - 4, 4, out, &outlen),
+                    ==, CXL_MBOX_RC_SUCCESS);
+    g_assert_cmpuint(outlen, ==, 4);
+    g_assert_cmpmem(out, 4, cel + size - 4, 4);
+    g_assert_cmphex(get_log(&s, cel_uuid, size - 2, 4, out, &outlen),
+                    ==, CXL_MBOX_RC_INVALID_INPUT);
+    g_assert_cmphex(get_log(&s, cel_uuid, size, 4, out, &outlen),
+                    ==, CXL_MBOX_RC_INVALID_INPUT);
+
+    g_assert_cmphex(get_log(&s, vendor_debug_log_uuid, 0, 4, out, &outlen),
+                    ==, CXL_MBOX_RC_INVALID_LOG);
+
+    /* The primary FM gets every command, with the same effects */
+    claim_primary(&s);
+
+    full = read_cel(&s, &full_size);
+    g_assert_cmpuint(full_size, >, size);
+    for (i = 0; i < ARRAY_SIZE(allowed); i++) {
+        g_assert_cmpint(cel_effect(full, full_size, allowed[i]), ==, 0);
+    }
+    g_assert_cmpint(cel_effect(full, full_size, CXL_OP_IDENTIFY_SWITCH_DEVICE),
+                    >=, 0);
+    g_assert_cmpint(cel_effect(full, full_size, CXL_OP_TUNNEL), >=, 0);
+    g_assert_cmpint(cel_effect(full, full_size, CXL_OP_READ_CDAT), >=, 0);
+
+    /* Read in parts, and bound by its own size */
+    check_cel_chunks(&s, full, full_size, 4);
+    check_cel_chunks(&s, full, full_size, 6);
+    outlen = 4;
+    g_assert_cmphex(get_log(&s, cel_uuid, full_size - 4, 4, out, &outlen),
+                    ==, CXL_MBOX_RC_SUCCESS);
+    g_assert_cmpuint(outlen, ==, 4);
+    g_assert_cmpmem(out, 4, full + full_size - 4, 4);
+    g_assert_cmphex(get_log(&s, cel_uuid, full_size, 4, out, &outlen),
+                    ==, CXL_MBOX_RC_INVALID_INPUT);
+
+    g_assert_cmphex(get_log(&s, vendor_debug_log_uuid, 0, 4, out, &outlen),
+                    ==, CXL_MBOX_RC_INVALID_LOG);
+
+    switch_shutdown(&s);
+}
+
 /* Command lines QEMU must refuse to start with */
 typedef struct BadConfig {
     const char *name;
@@ -1708,6 +1810,7 @@ int main(int argc, char **argv)
     qtest_add_func("/cxl/pbr/pbr/gate/reset", test_pbr_gate_reset);
     qtest_add_func("/cxl/pbr/pbr/gate/ingress-fm-pid",
                    test_pbr_gate_ingress_fm_pid);
+    qtest_add_func("/cxl/pbr/pbr/gate/logs", test_pbr_gate_logs);
     qtest_add_func("/cxl/pbr/pbr/mailbox-no-hotplug",
                    test_pbr_mailbox_no_hotplug);
     qtest_add_func("/cxl/pbr/pbr/mailbox-unplug", test_pbr_mailbox_unplug);
