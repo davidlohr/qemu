@@ -6,6 +6,8 @@
 #include "hw/cxl/cxl.h"
 #include "hw/cxl/cxl_port.h"
 
+struct CXLPBRSwitch;
+
 typedef struct CXLUpstreamPort {
     /*< private >*/
     PCIEPort parent_obj;
@@ -23,6 +25,8 @@ typedef struct CXLUpstreamPort {
     uint64_t sn;
     /* Timestamp of the switch, set and read over its CCI */
     CXLTimestamp timestamp;
+    /* The PBR switch this is an upstream port of, NULL in an HBR switch */
+    struct CXLPBRSwitch *pbr;
 } CXLUpstreamPort;
 
 #endif /* CXL_SUP_H */

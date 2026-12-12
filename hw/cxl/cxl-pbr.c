@@ -8,6 +8,7 @@
 #include "qapi/error.h"
 #include "migration/vmstate.h"
 #include "hw/cxl/cxl_pbr.h"
+#include "hw/pci-bridge/cxl_upstream_port.h"
 
 CXLPBRComponentState *cxl_pbr_get_state(Object *obj)
 {
@@ -23,11 +24,19 @@ CXLPBRComponentState *cxl_pbr_get_state(Object *obj)
 
 /*
  * The state of the PBR component hosting @cci, or NULL if the device
- * hosting it is not a PBR component.
+ * hosting it is not a PBR component. The CCI of a Switch Mailbox CCI
+ * function is hosted by the upstream port it targets, whose PBR switch,
+ * if any, is the component.
  */
 CXLPBRComponentState *cxl_pbr_state_from_cci(CXLCCI *cci)
 {
-    return cxl_pbr_get_state(OBJECT(cci->d));
+    Object *obj = OBJECT(cci->d);
+
+    if (object_dynamic_cast(obj, TYPE_CXL_USP)) {
+        obj = OBJECT(CXL_USP(obj)->pbr);
+    }
+
+    return cxl_pbr_get_state(obj);
 }
 
 static void cxl_pbr_fm_reg_clear(CXLPBRFMReg *reg)
@@ -106,6 +115,23 @@ bool cxl_pbr_ingress_add(CXLPBRComponentState *s, CXLCCI *cci,
     return true;
 }
 
+/*
+ * Remove @cci, whose device is being unplugged, keeping the order of the
+ * others. Nothing to do if it was not added.
+ */
+void cxl_pbr_ingress_del(CXLPBRComponentState *s, const CXLCCI *cci)
+{
+    int i = cxl_pbr_ingress_find(s, cci);
+
+    if (i < 0) {
+        return;
+    }
+    memmove(&s->ingress[i], &s->ingress[i + 1],
+            (s->num_ingress - i - 1) * sizeof(s->ingress[0]));
+    s->num_ingress--;
+    memset(&s->ingress[s->num_ingress], 0, sizeof(s->ingress[0]));
+}
+
 /* PID of the FM using @cci, CXL_PBR_PID_NONE if unknown */
 uint16_t cxl_pbr_ingress_lookup(const CXLPBRComponentState *s,
                                 const CXLCCI *cci)
@@ -172,8 +198,9 @@ static const VMStateDescription vmstate_cxl_pbr_ingress = {
 };
 
 /*
- * The CCIs are added as the machine is built, so the source and the
- * destination have the same number of them, in the same order.
+ * The CCIs are added as the machine is built and removed as their devices
+ * are unplugged, so the source and a destination built with the same
+ * devices have the same number of them, in the same order.
  */
 const VMStateDescription vmstate_cxl_pbr_component = {
     .name = "cxl-pbr-component",

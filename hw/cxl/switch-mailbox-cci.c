@@ -16,6 +16,7 @@
 #include "qemu/module.h"
 #include "hw/core/qdev-properties.h"
 #include "hw/cxl/cxl.h"
+#include "hw/cxl/cxl_pbr.h"
 
 #define CXL_SWCCI_MSIX_MBOX 3
 
@@ -38,6 +39,38 @@ static void cswbcci_realize(PCIDevice *pci_dev, Error **errp)
         return;
     }
     usp = CXL_USP(cswmb->target);
+
+    if (usp->pbr) {
+        CXLPBRComponentState *pbr = cxl_pbr_get_state(OBJECT(usp->pbr));
+
+        /*
+         * Every function targeting the USP shares its CCI, which is one
+         * ingress of the PBR switch, identified by the FM using it. The
+         * ingresses are fixed when the machine is built, so that they are
+         * the same on both sides of a migration.
+         */
+        if (DEVICE(pci_dev)->hotplugged) {
+            error_setg(errp, "A Switch Mailbox CCI of PBR switch '%s' "
+                       "cannot be hotplugged",
+                       object_get_canonical_path_component(OBJECT(usp->pbr)));
+            return;
+        }
+        if (usp->swcci.initialized) {
+            error_setg(errp, "'%s', an upstream port of PBR switch '%s', "
+                       "already has a Switch Mailbox CCI",
+                       object_get_canonical_path_component(OBJECT(usp)),
+                       object_get_canonical_path_component(OBJECT(usp->pbr)));
+            return;
+        }
+        if (!cxl_pbr_ingress_add(pbr, &usp->swcci, cswmb->x_ingress_fm_pid,
+                                 errp)) {
+            return;
+        }
+    } else if (cswmb->x_ingress_fm_pid != CXL_PBR_PID_NONE) {
+        error_setg(errp, "x-ingress-fm-pid needs a target that is an "
+                   "upstream port of a PBR switch");
+        return;
+    }
 
     pcie_endpoint_cap_init(pci_dev, 0x80);
     cxl_cstate->dvsec_offset = 0x100;
@@ -64,12 +97,23 @@ static void cswbcci_realize(PCIDevice *pci_dev, Error **errp)
 
 static void cswmbcci_exit(PCIDevice *pci_dev)
 {
-    /* Nothing to do here yet */
+    CSWMBCCIDev *cswmb = CXL_SWITCH_MAILBOX_CCI(pci_dev);
+    CXLUpstreamPort *usp = CXL_USP(cswmb->target);
+
+    /*
+     * The guest may unplug the function, powering off its slot: the CCI is
+     * then no longer an ingress of the PBR switch.
+     */
+    if (usp->pbr) {
+        cxl_pbr_ingress_del(cxl_pbr_get_state(OBJECT(usp->pbr)), &usp->swcci);
+    }
 }
 
 static const Property cxl_switch_cci_props[] = {
     DEFINE_PROP_LINK("target", CSWMBCCIDev,
                      target, TYPE_CXL_USP, PCIDevice *),
+    DEFINE_PROP_UINT16("x-ingress-fm-pid", CSWMBCCIDev, x_ingress_fm_pid,
+                       CXL_PBR_PID_NONE),
 };
 
 static void cswmbcci_class_init(ObjectClass *oc, const void *data)

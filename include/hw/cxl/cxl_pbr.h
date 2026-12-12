@@ -90,6 +90,7 @@ void cxl_pbr_component_reset(CXLPBRComponentState *s);
 
 bool cxl_pbr_ingress_add(CXLPBRComponentState *s, CXLCCI *cci,
                          uint16_t preset, Error **errp);
+void cxl_pbr_ingress_del(CXLPBRComponentState *s, const CXLCCI *cci);
 uint16_t cxl_pbr_ingress_lookup(const CXLPBRComponentState *s,
                                 const CXLCCI *cci);
 void cxl_pbr_ingress_set_fm(CXLPBRComponentState *s, const CXLCCI *cci,
@@ -110,6 +111,8 @@ struct CXLPBRSwitch {
     /*< public >*/
     uint64_t sn;
     CXLPBRComponentState comp;
+    /* The upstream port of the switch's one VCS, NULL until it is realized */
+    PCIDevice *usp;
 };
 
 bool cxl_pbr_switch_check_usp(CXLPBRSwitch *s, PCIDevice *usp, Error **errp);

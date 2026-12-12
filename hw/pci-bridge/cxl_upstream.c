@@ -16,6 +16,7 @@
 #include "hw/pci/pcie.h"
 #include "hw/pci/pcie_port.h"
 #include "hw/pci-bridge/cxl_upstream_port.h"
+#include "hw/cxl/cxl_pbr.h"
 /*
  * Null value of all Fs suggested by IEEE RA guidelines for use of
  * EU, OUI and CID
@@ -304,6 +305,10 @@ static void cxl_usp_realize(PCIDevice *d, Error **errp)
     MemoryRegion *component_bar = &cregs->component_registers;
     int rc;
 
+    if (usp->pbr && !cxl_pbr_switch_check_usp(usp->pbr, d, errp)) {
+        return;
+    }
+
     pci_bridge_initfn(d, TYPE_PCIE_BUS);
     pcie_port_init_reg(d);
 
@@ -349,6 +354,10 @@ static void cxl_usp_realize(PCIDevice *d, Error **errp)
         goto err_cap;
     }
 
+    if (usp->pbr) {
+        usp->pbr->usp = d;
+    }
+
     return;
 
 err_cap:
@@ -361,6 +370,11 @@ err_bridge:
 
 static void cxl_usp_exitfn(PCIDevice *d)
 {
+    CXLUpstreamPort *usp = CXL_USP(d);
+
+    if (usp->pbr && usp->pbr->usp == d) {
+        usp->pbr->usp = NULL;
+    }
     pcie_aer_exit(d);
     pcie_cap_exit(d);
     msi_uninit(d);
@@ -375,6 +389,8 @@ static const Property cxl_upstream_props[] = {
     DEFINE_PROP_PCIE_LINK_WIDTH("x-width", CXLUpstreamPort,
                                 width, PCIE_LINK_WIDTH_16),
     DEFINE_PROP_BOOL("x-256b-flit", CXLUpstreamPort, flitmode, false),
+    DEFINE_PROP_LINK("pbr-switch", CXLUpstreamPort, pbr, TYPE_CXL_PBR_SWITCH,
+                     CXLPBRSwitch *),
 };
 
 static void cxl_upstream_class_init(ObjectClass *oc, const void *data)

@@ -9,6 +9,7 @@
 
 #include "qemu/osdep.h"
 #include <math.h>
+#include "qapi/error.h"
 
 #include "hw/pci/msi.h"
 #include "hw/pci/msix.h"
@@ -2210,20 +2211,30 @@ QEMU_BUILD_BUG_ON(sizeof(CXLPBRIdentifyComponentOut) != 0x26);
 
 /*
  * Fill in the Identify PBR Component response of the PBR component @s, or,
- * if @s is NULL, of a device that is not a PBR component. No PBR component
- * is modeled yet, so @s is always NULL.
+ * if @s is NULL, of a device that is not a PBR component.
  */
 static void cxl_pbr_fill_identify(const CXLPBRComponentState *s,
                                   CXLPBRIdentifyComponentOut *out)
 {
-    /*
-     * Not a PBR component: no PID has been assigned to the device and no FM
-     * has registered with it, so the UUIDs are left zero.
-     */
     memset(out, 0, sizeof(*out));
-    stw_le_p(&out->pid, CXL_PBR_PID_NONE);
-    stw_le_p(&out->primary_fm_pid, CXL_PBR_PID_NONE);
-    stw_le_p(&out->secondary_fm_pid, CXL_PBR_PID_NONE);
+    if (!s) {
+        /*
+         * Not a PBR component: no PID has been assigned to the device and
+         * no FM has registered with it, so the UUIDs are left zero.
+         */
+        stw_le_p(&out->pid, CXL_PBR_PID_NONE);
+        stw_le_p(&out->primary_fm_pid, CXL_PBR_PID_NONE);
+        stw_le_p(&out->secondary_fm_pid, CXL_PBR_PID_NONE);
+        return;
+    }
+
+    stw_le_p(&out->pid, s->pid);
+    stw_le_p(&out->primary_fm_pid, s->primary.pid);
+    memcpy(out->primary_fm_uuid, s->primary.uuid.data,
+           sizeof(out->primary_fm_uuid));
+    stw_le_p(&out->secondary_fm_pid, s->secondary.pid);
+    memcpy(out->secondary_fm_uuid, s->secondary.uuid.data,
+           sizeof(out->secondary_fm_uuid));
 }
 
 /* CXL r4.0 Section 8.2.10.8.1: Identify PBR Component (Opcode 0700h) */
@@ -2236,7 +2247,7 @@ static CXLRetCode cmd_pbr_identify_component(const struct cxl_cmd *cmd,
 {
     CXLPBRIdentifyComponentOut *out = (void *)payload_out;
 
-    cxl_pbr_fill_identify(NULL, out);
+    cxl_pbr_fill_identify(cxl_pbr_state_from_cci(cci), out);
 
     *len_out = sizeof(*out);
     return CXL_MBOX_SUCCESS;
@@ -2308,11 +2319,22 @@ static CXLRetCode cxl_pbr_read_cdat(CDATObject *cdat,
     return CXL_MBOX_SUCCESS;
 }
 
-/* The CDAT of the device hosting the CCI, if it has one */
-static CDATObject *cxl_cci_get_cdat(CXLCCI *cci)
+/*
+ * The CDAT of the device hosting the CCI, if it has one. That of a switch
+ * upstream port is built when first read, as over DOE.
+ */
+static CDATObject *cxl_cci_get_cdat(CXLCCI *cci, Error **errp)
 {
+    ERRP_GUARD();
+
     if (object_dynamic_cast(OBJECT(cci->d), TYPE_CXL_TYPE3)) {
         return &CXL_TYPE3(cci->d)->cxl_cstate.cdat;
+    }
+    if (object_dynamic_cast(OBJECT(cci->d), TYPE_CXL_USP)) {
+        CXLComponentState *cxl_cstate = &CXL_USP(cci->d)->cxl_cstate;
+
+        cxl_doe_cdat_update(cxl_cstate, errp);
+        return *errp ? NULL : &cxl_cstate->cdat;
     }
     return NULL;
 }
@@ -2323,15 +2345,37 @@ static CXLRetCode cmd_pbr_read_cdat(const struct cxl_cmd *cmd,
                                     uint8_t *payload_out, size_t *len_out,
                                     CXLCCI *cci)
 {
-    CDATObject *cdat = cxl_cci_get_cdat(cci);
+    CXLPBRReadCDATIn *in = (void *)payload_in;
+    CXLPBRComponentState *pbr = cxl_pbr_state_from_cci(cci);
+    Error *err = NULL;
+    CDATObject *cdat;
 
+    /*
+     * Target PID is valid only for PBR switches (Table 8-306), and is
+     * otherwise ignored. No GAE is modeled in a switch, so there is no
+     * routing path CDAT to report: for the switch itself, by its PID or
+     * FFFh, the CDAT of the upstream port the CCI is reached through is
+     * returned, and any other target is invalid.
+     */
+    if (pbr) {
+        uint16_t target_pid = lduw_le_p(&in->target_pid) & CXL_PBR_PID_MASK;
+
+        if (target_pid != CXL_PBR_PID_NONE && target_pid != pbr->pid) {
+            return CXL_MBOX_INVALID_INPUT;
+        }
+    }
+
+    cdat = cxl_cci_get_cdat(cci, &err);
+    if (err) {
+        error_report_err(err);
+        return CXL_MBOX_INTERNAL_ERROR;
+    }
     if (!cdat) {
         return CXL_MBOX_UNSUPPORTED;
     }
 
-    /* Target PID is valid only for PBR switches, so it is ignored */
-    return cxl_pbr_read_cdat(cdat, (void *)payload_in, (void *)payload_out,
-                             len_out, cci->payload_max);
+    return cxl_pbr_read_cdat(cdat, in, (void *)payload_out, len_out,
+                             cci->payload_max);
 }
 
 /* CXL r3.1 Section 8.2.9.9.1.1: Identify Memory Device (Opcode 4000h) */
@@ -4727,6 +4771,18 @@ static const struct cxl_cmd cxl_cmd_set_sw[256][256] = {
                                      cmd_tunnel_management_cmd, ~0, 0 },
 };
 
+/*
+ * PBR Component Command Set, required for PBR switches (CXL r4.0 Section
+ * 8.2.10.8, Table 8-215).
+ */
+static const struct cxl_cmd cxl_cmd_set_pbr_component[256][256] = {
+    [PBR_COMPONENT][IDENTIFY_PBR_COMPONENT] = {
+        "PBR_COMPONENT_IDENTIFY_PBR_COMPONENT", cmd_pbr_identify_component,
+        0, 0 },
+    [PBR_COMPONENT][READ_CDAT] = { "PBR_COMPONENT_READ_CDAT",
+                                   cmd_pbr_read_cdat, 0x14, 0 },
+};
+
 static const struct cxl_cmd cxl_cmd_set_fm_dcd[256][256] = {
     [FMAPI_DCD_MGMT][GET_DCD_INFO] = { "GET_DCD_INFO",
         cmd_fm_get_dcd_info, 0, 0 },
@@ -4994,6 +5050,9 @@ void cxl_initialize_mailbox_swcci(CXLCCI *cci, DeviceState *intf,
     cxl_copy_cci_commands(cci, cxl_cmd_set_sw);
     cci->d = d;
     cci->intf = intf;
+    if (cxl_pbr_state_from_cci(cci)) {
+        cxl_copy_cci_commands(cci, cxl_cmd_set_pbr_component);
+    }
     cxl_init_cci(cci, payload_max);
 }
 

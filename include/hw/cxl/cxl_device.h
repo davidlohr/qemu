@@ -828,6 +828,11 @@ struct CSWMBCCIDev {
     CXLComponentState cxl_cstate;
     CXLDeviceState cxl_dstate;
     CXLCCI *cci;
+    /*
+     * Test only: PID of the FM taken to use the CCI of a PBR switch after
+     * reset, CXL_PBR_PID_NONE (FFFh) if none.
+     */
+    uint16_t x_ingress_fm_pid;
 };
 
 #define TYPE_CXL_SWITCH_MAILBOX_CCI "cxl-switch-mailbox-cci"

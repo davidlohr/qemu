@@ -23,11 +23,19 @@
 /*
  * Check that @usp may be an upstream port of the PBR switch @s: a PBR USP
  * may be connected only to a host root port (CXL r4.0 Section 7.7.5).
+ * Only one VCS is modeled, so the switch has a single upstream port.
  */
 bool cxl_pbr_switch_check_usp(CXLPBRSwitch *s, PCIDevice *usp, Error **errp)
 {
     PCIDevice *parent = pci_bridge_get_device(pci_get_bus(usp));
 
+    if (s->usp && s->usp != usp) {
+        error_setg(errp, "PBR switch '%s' already has upstream port '%s', "
+                   "and more than one VCS is not supported",
+                   object_get_canonical_path_component(OBJECT(s)),
+                   object_get_canonical_path_component(OBJECT(s->usp)));
+        return false;
+    }
     if (!parent || !object_dynamic_cast(OBJECT(parent), TYPE_CXL_ROOT_PORT)) {
         error_setg(errp, "'%s', an upstream port of PBR switch '%s', must be "
                    "connected to a %s",
