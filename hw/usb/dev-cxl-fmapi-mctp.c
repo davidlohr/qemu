@@ -92,6 +92,10 @@ typedef struct USBCXLMCTPState {
 } USBCLXMCTState;
 
 #define TYPE_USB_CXL_MCTP "usb-cxl-mctp"
+
+/* Command sets, private to cxl-mailbox-utils.c upstream */
+#define PHYSICAL_SWITCH 0x51
+#define GLOBAL_MEM_ACCESS_EP_MGMT 0x59
 OBJECT_DECLARE_SIMPLE_TYPE(USBCXLMCTPState, USB_CXL_MCTP)
 
 enum {
