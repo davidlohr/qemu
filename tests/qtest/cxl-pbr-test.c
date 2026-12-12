@@ -597,6 +597,120 @@ static void test_hbr_cel(const void *cmdline)
     switch_shutdown(&s);
 }
 
+/* CXL r4.0 Table 8-250: Log Identifier UUIDs */
+static const uint8_t cel_uuid[0x10] = {
+    0x0d, 0xa9, 0xc0, 0xb5, 0xbf, 0x41, 0x4b, 0x78,
+    0x8f, 0x79, 0x96, 0xb1, 0x62, 0x3b, 0x3f, 0x17,
+};
+
+/* CXL r4.0 Section 8.2.10.5.2: Get Log (Opcode 0401h), Table 8-251 */
+static uint16_t get_log(SwitchState *s, const uint8_t *uuid, uint32_t offset,
+                        uint32_t length, uint8_t *out, size_t *outlen)
+{
+    uint8_t in[0x18];
+
+    memcpy(in, uuid, 0x10);
+    stl_le_p(in + 0x10, offset);
+    stl_le_p(in + 0x14, length);
+
+    return cxl_mbox_cmd(&s->mb, CXL_OP_GET_LOG, in, sizeof(in), out, outlen);
+}
+
+/*
+ * CXL r4.0 Section 8.2.10.5.1: Get Supported Logs (Opcode 0400h), Table
+ * 8-249. The CEL is the one log: returns its size.
+ */
+static uint32_t get_cel_size(SwitchState *s)
+{
+    uint8_t logs[0x1c];
+    size_t outlen = sizeof(logs);
+
+    g_assert_cmphex(cxl_mbox_cmd(&s->mb, CXL_OP_GET_SUPPORTED_LOGS, NULL, 0,
+                                 logs, &outlen), ==, CXL_MBOX_RC_SUCCESS);
+    g_assert_cmpuint(outlen, ==, sizeof(logs));
+    g_assert_cmpuint(lduw_le_p(logs), ==, 1);
+    g_assert_cmpmem(logs + 0x8, 0x10, cel_uuid, sizeof(cel_uuid));
+
+    return ldl_le_p(logs + 0x18);
+}
+
+/* The CEL, read at once */
+static uint8_t *read_cel(SwitchState *s, uint32_t *size)
+{
+    uint8_t *cel;
+    size_t outlen;
+
+    *size = get_cel_size(s);
+    g_assert_cmpuint(*size % 4, ==, 0);
+    g_assert_cmpuint(*size, <=, s->mb.payload_max);
+
+    cel = g_malloc0(*size);
+    outlen = *size;
+    g_assert_cmphex(get_log(s, cel_uuid, 0, *size, cel, &outlen),
+                    ==, CXL_MBOX_RC_SUCCESS);
+    g_assert_cmpuint(outlen, ==, *size);
+
+    return cel;
+}
+
+/* The CEL of @size bytes, read @chunk bytes at a time, is @cel */
+static void check_cel_chunks(SwitchState *s, const uint8_t *cel,
+                             uint32_t size, uint32_t chunk)
+{
+    g_autofree uint8_t *buf = g_malloc0(size);
+    uint32_t off;
+
+    for (off = 0; off < size; off += chunk) {
+        uint32_t len = MIN(chunk, size - off);
+        size_t outlen = len;
+
+        g_assert_cmphex(get_log(s, cel_uuid, off, len, buf + off, &outlen),
+                        ==, CXL_MBOX_RC_SUCCESS);
+        g_assert_cmpuint(outlen, ==, len);
+    }
+    g_assert_cmpmem(buf, size, cel, size);
+}
+
+/*
+ * CXL r4.0 Section 8.2.10.5.2: the Offset of Get Log is a byte offset in
+ * the log, and "the device shall return Invalid Input if the Offset or
+ * Length fields attempt to access beyond the size of the log as reported
+ * by Get Supported Logs".
+ */
+static void test_hbr_cel_get_log(const void *cmdline)
+{
+    g_autofree uint8_t *cel = NULL;
+    uint8_t out[8];
+    size_t outlen;
+    uint32_t size;
+    SwitchState s;
+
+    switch_boot(&s, cmdline);
+
+    cel = read_cel(&s, &size);
+    g_assert_cmpuint(size, >, 4);
+
+    /* Read in parts, aligned or not on CEL entries */
+    check_cel_chunks(&s, cel, size, 1);
+    check_cel_chunks(&s, cel, size, 4);
+    check_cel_chunks(&s, cel, size, 6);
+
+    /* Nothing beyond the size reported by Get Supported Logs */
+    outlen = 4;
+    g_assert_cmphex(get_log(&s, cel_uuid, size - 4, 4, out, &outlen),
+                    ==, CXL_MBOX_RC_SUCCESS);
+    g_assert_cmpuint(outlen, ==, 4);
+    g_assert_cmpmem(out, 4, cel + size - 4, 4);
+    g_assert_cmphex(get_log(&s, cel_uuid, size - 2, 4, out, &outlen),
+                    ==, CXL_MBOX_RC_INVALID_INPUT);
+    g_assert_cmphex(get_log(&s, cel_uuid, size, 4, out, &outlen),
+                    ==, CXL_MBOX_RC_INVALID_INPUT);
+    g_assert_cmphex(get_log(&s, cel_uuid, 0x20000, 4, out, &outlen),
+                    ==, CXL_MBOX_RC_INVALID_INPUT);
+
+    switch_shutdown(&s);
+}
+
 /*
  * The HBR switch tests that do not involve the PBR Component Command Set
  * pass on the same switch as a PBR switch: the switch is seen the same
@@ -1306,6 +1420,7 @@ static const struct {
     { "tunnel-t3-identify-pbr", test_hbr_tunnel_t3_identify_pbr },
     { "tunnel-t3-read-cdat", test_hbr_tunnel_t3_read_cdat },
     { "cel", test_hbr_cel },
+    { "cel-get-log", test_hbr_cel_get_log },
 };
 
 int main(int argc, char **argv)
