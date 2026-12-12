@@ -90,6 +90,8 @@ enum {
         #define SET_FEATURE   0x2
     MAINTENANCE = 0x06,
         #define PERFORM 0x0
+    PBR_COMPONENT = 0x07,
+        #define READ_CDAT 0x2
     IDENTIFY    = 0x40,
         #define MEMORY_DEVICE 0x0
     CCLS        = 0x41,
@@ -2171,6 +2173,68 @@ static CXLRetCode cmd_media_perform_maintenance(const struct cxl_cmd *cmd,
     default:
         return CXL_MBOX_INVALID_INPUT;
     }
+
+    return CXL_MBOX_SUCCESS;
+}
+
+/* CXL r4.0 Section 8.2.10.8.3: Read CDAT (Opcode 0702h) */
+static CXLRetCode cmd_pbr_read_cdat(const struct cxl_cmd *cmd,
+                                    uint8_t *payload_in, size_t len_in,
+                                    uint8_t *payload_out, size_t *len_out,
+                                    CXLCCI *cci)
+{
+    /* Table 8-306 */
+    struct {
+        uint16_t target_pid;
+        uint16_t rsvd;
+        uint64_t start_byte;
+        uint64_t num_bytes;
+    } QEMU_PACKED *in = (void *)payload_in;
+    /* Table 8-307 */
+    struct {
+        uint64_t total_cdat_size;
+        uint64_t num_bytes;
+        uint8_t cdat_data[];
+    } QEMU_PACKED *out = (void *)payload_out;
+    CDATObject *cdat = &CXL_TYPE3(cci->d)->cxl_cstate.cdat;
+    uint64_t start = ldq_le_p(&in->start_byte);
+    uint64_t num = ldq_le_p(&in->num_bytes);
+    uint64_t total = 0, off = 0, copied = 0;
+    int ent;
+
+    /*
+     * The CDAT is its header followed by its structures, in the order of
+     * its entries. Target PID is only valid for PBR switches.
+     */
+    for (ent = 0; ent < cdat->entry_len; ent++) {
+        total += cdat->entry[ent].length;
+    }
+
+    if (start > total) {
+        return CXL_MBOX_INVALID_INPUT;
+    }
+
+    /* Return what there is from Start Byte, as much as fits in a response */
+    num = MIN(num, total - start);
+    num = MIN(num, cci->payload_max - sizeof(*out));
+
+    for (ent = 0; ent < cdat->entry_len && copied < num; ent++) {
+        uint64_t len = cdat->entry[ent].length;
+        uint64_t pos = start + copied;
+
+        if (pos < off + len) {
+            uint64_t take = MIN(off + len - pos, num - copied);
+
+            memcpy(out->cdat_data + copied,
+                   (uint8_t *)cdat->entry[ent].base + (pos - off), take);
+            copied += take;
+        }
+        off += len;
+    }
+
+    stq_le_p(&out->total_cdat_size, total);
+    stq_le_p(&out->num_bytes, copied);
+    *len_out = sizeof(*out) + copied;
 
     return CXL_MBOX_SUCCESS;
 }
@@ -4486,6 +4550,8 @@ static const struct cxl_cmd cxl_cmd_set[256][256] = {
                                CXL_MBOX_IMMEDIATE_DATA_CHANGE |
                                CXL_MBOX_IMMEDIATE_LOG_CHANGE |
                                CXL_MBOX_BACKGROUND_OPERATION },
+    [PBR_COMPONENT][READ_CDAT] = { "PBR_COMPONENT_READ_CDAT",
+                                   cmd_pbr_read_cdat, 0x14, 0 },
     [IDENTIFY][MEMORY_DEVICE] = { "IDENTIFY_MEMORY_DEVICE",
         cmd_identify_memory_device, 0, 0 },
     [CCLS][GET_PARTITION_INFO] = { "CCLS_GET_PARTITION_INFO",
@@ -4887,6 +4953,8 @@ static const struct cxl_cmd cxl_cmd_set_t3_fm_owned_ld_mctp[256][256] = {
                               0 },
     [LOGS][GET_LOG] = { "LOGS_GET_LOG", cmd_logs_get_log, 0x18, 0 },
     [TIMESTAMP][GET] = { "TIMESTAMP_GET", cmd_timestamp_get, 0, 0 },
+    [PBR_COMPONENT][READ_CDAT] = { "PBR_COMPONENT_READ_CDAT",
+                                   cmd_pbr_read_cdat, 0x14, 0 },
     [TUNNEL][MANAGEMENT_COMMAND] = { "TUNNEL_MANAGEMENT_COMMAND",
                                      cmd_tunnel_management_cmd, ~0, 0 },
 };
