@@ -100,6 +100,7 @@ uint16_t cxl_pbr_requester(const CXLPBRComponentState *s, const CXLCCI *cci);
 bool cxl_pbr_is_primary(const CXLPBRComponentState *s, uint16_t req);
 bool cxl_pbr_is_secondary(const CXLPBRComponentState *s, uint16_t req);
 bool cxl_pbr_cmd_allowed_unowned(uint8_t set, uint8_t cmd);
+bool cxl_pbr_cci_restricted(CXLCCI *cci);
 
 /* A PBR switch, a cxl-pbr-component */
 #define TYPE_CXL_PBR_SWITCH "cxl-pbr-switch"

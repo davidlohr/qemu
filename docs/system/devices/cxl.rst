@@ -508,13 +508,12 @@ From any FM other than the primary FM, and so from every FM until one
 claims the switch, a CCI of the switch accepts only Identify, Get
 Supported Logs, Get Log, Identify PBR Component and Claim Ownership
 (CXL r4.0 Section 7.7.12.2). Any other command, Tunnel Management
-Command included, fails with Unsupported.
+Command included, fails with Unsupported. To such an FM, the Command
+Effects Log, the only log Get Supported Logs reports, lists only these
+commands.
 
 Not modeled yet:
 
-* Get Supported Logs and the Command Effects Log reporting only those
-  commands to FMs other than the primary FM (CXL r4.0 Section
-  7.7.12.2).
 * The PBR switch commands (opcodes 57xxh), PBR links between switches,
   routing tables, Fabric Crawl Out and GFDs.
 * A PBR switch with more than one VCS, or with none visible to a host.

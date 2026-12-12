@@ -1175,6 +1175,32 @@ static const QemuUUID cel_uuid = {
                  0x96, 0xb1, 0x62, 0x3b, 0x3f, 0x17)
 };
 
+/*
+ * The CEL as seen from an FM that is not registered as the primary FM of a
+ * PBR component, which "shall only advertise the commands" accepted from
+ * it (CXL r4.0 Section 7.7.12.2): the entries of cci->cel_log for these
+ * commands, in the same order. Fills @cel, if not NULL, with up to
+ * cci->cel_size entries, and returns their number.
+ */
+static size_t cxl_cel_restricted(CXLCCI *cci, struct cel_log *cel)
+{
+    size_t n = 0;
+
+    for (size_t i = 0; i < cci->cel_size; i++) {
+        uint16_t opcode = cci->cel_log[i].opcode;
+
+        if (!cxl_pbr_cmd_allowed_unowned(opcode >> 8, opcode & 0xff)) {
+            continue;
+        }
+        if (cel) {
+            cel[n] = cci->cel_log[i];
+        }
+        n++;
+    }
+
+    return n;
+}
+
 /* CXL r3.1 Section 8.2.9.5.1: Get Supported Logs (Opcode 0400h) */
 static CXLRetCode cmd_logs_get_supported(const struct cxl_cmd *cmd,
                                          uint8_t *payload_in,
@@ -1193,9 +1219,19 @@ static CXLRetCode cmd_logs_get_supported(const struct cxl_cmd *cmd,
     } QEMU_PACKED *supported_logs = (void *)payload_out;
     QEMU_BUILD_BUG_ON(sizeof(*supported_logs) != 0x1c);
 
+    /*
+     * The CEL is the only log, and so the only one advertised to an FM
+     * that is not registered as the primary FM of a PBR component (CXL
+     * r4.0 Section 7.7.12.2). Its size is that of the CEL it gets.
+     */
     supported_logs->entries = 1;
     supported_logs->log_entries[0].uuid = cel_uuid;
-    supported_logs->log_entries[0].size = 4 * cci->cel_size;
+    if (cxl_pbr_cci_restricted(cci)) {
+        supported_logs->log_entries[0].size =
+            4 * cxl_cel_restricted(cci, NULL);
+    } else {
+        supported_logs->log_entries[0].size = 4 * cci->cel_size;
+    }
 
     *len_out = sizeof(*supported_logs);
     return CXL_MBOX_SUCCESS;
@@ -1214,6 +1250,9 @@ static CXLRetCode cmd_logs_get_log(const struct cxl_cmd *cmd,
         uint32_t offset;
         uint32_t length;
     } QEMU_PACKED QEMU_ALIGNED(16) *get_log;
+    g_autofree struct cel_log *restricted = NULL;
+    const struct cel_log *cel = cci->cel_log;
+    size_t size = 4 * cci->cel_size;
 
     get_log = (void *)payload_in;
 
@@ -1226,6 +1265,17 @@ static CXLRetCode cmd_logs_get_log(const struct cxl_cmd *cmd,
     }
 
     /*
+     * An FM that is not registered as the primary FM of a PBR component
+     * gets the CEL of only the commands accepted from it (CXL r4.0 Section
+     * 7.7.12.2).
+     */
+    if (cxl_pbr_cci_restricted(cci)) {
+        restricted = g_new(struct cel_log, cci->cel_size);
+        size = 4 * cxl_cel_restricted(cci, restricted);
+        cel = restricted;
+    }
+
+    /*
      * CXL r3.1 Section 8.2.9.5.2: Get Log (Opcode 0401h)
      *   The device shall return Invalid Input if the Offset or Length
      *   fields attempt to access beyond the size of the log as reported by Get
@@ -1233,16 +1283,17 @@ static CXLRetCode cmd_logs_get_log(const struct cxl_cmd *cmd,
      *
      * The log is as large as the entries built for this CCI, which is what
      * Get Supported Logs reports, not the cel_log array that holds them.
+     * For an FM that is not the primary FM of a PBR component, that is
+     * the restricted CEL built above.
      */
-    if ((uint64_t)get_log->offset + get_log->length >
-        sizeof(cci->cel_log[0]) * cci->cel_size) {
+    if ((uint64_t)get_log->offset + get_log->length > size) {
         return CXL_MBOX_INVALID_INPUT;
     }
 
     /* Store off everything to local variables so we can wipe out the payload */
     *len_out = get_log->length;
 
-    memmove(payload_out, (uint8_t *)cci->cel_log + get_log->offset,
+    memmove(payload_out, (const uint8_t *)cel + get_log->offset,
             get_log->length);
 
     return CXL_MBOX_SUCCESS;
@@ -4953,7 +5004,6 @@ int cxl_process_cci_message(CXLCCI *cci, uint8_t set, uint8_t cmd,
     const struct cxl_cmd *cxl_cmd;
     opcode_handler h;
     CXLDeviceState *cxl_dstate;
-    CXLPBRComponentState *pbr;
 
     *len_out = 0;
     cxl_cmd = &cci->cxl_cmd_set[set][cmd];
@@ -4972,8 +5022,7 @@ int cxl_process_cci_message(CXLCCI *cci, uint8_t set, uint8_t cmd,
      * them before any other check, so that they fail the same way
      * whatever their payload.
      */
-    pbr = cxl_pbr_state_from_cci(cci);
-    if (pbr && !cxl_pbr_is_primary(pbr, cxl_pbr_requester(pbr, cci)) &&
+    if (cxl_pbr_cci_restricted(cci) &&
         !cxl_pbr_cmd_allowed_unowned(set, cmd)) {
         return CXL_MBOX_UNSUPPORTED;
     }

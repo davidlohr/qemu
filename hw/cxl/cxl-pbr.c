@@ -198,6 +198,19 @@ bool cxl_pbr_cmd_allowed_unowned(uint8_t set, uint8_t cmd)
     }
 }
 
+/*
+ * Whether requests on @cci come from an FM that is not registered as the
+ * primary FM of a PBR component, which then accepts only the commands of
+ * cxl_pbr_cmd_allowed_unowned() (CXL r4.0 Section 7.7.12.2). Never for a
+ * CCI of a component that is not a PBR component.
+ */
+bool cxl_pbr_cci_restricted(CXLCCI *cci)
+{
+    CXLPBRComponentState *s = cxl_pbr_state_from_cci(cci);
+
+    return s && !cxl_pbr_is_primary(s, cxl_pbr_requester(s, cci));
+}
+
 static const VMStateDescription vmstate_cxl_pbr_fm_reg = {
     .name = "cxl-pbr-fm-reg",
     .version_id = 1,
