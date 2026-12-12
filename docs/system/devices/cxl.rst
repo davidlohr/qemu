@@ -139,6 +139,24 @@ A CXL switch is created in a similar fashion to PCI switches
 by creating an upstream port (cxl-upstream) and a number of
 downstream ports on the internal switch bus (cxl-downstream).
 
+Switch Mailbox CCI
+~~~~~~~~~~~~~~~~~~
+A switch may expose a Component Command Interface (CCI) to the host
+as a mailbox in a PCIe function of its own (CXL r4.0 Section 7.2.9),
+with the class code of an FM Mailbox CCI, 0C0Bh (CXL r4.0 Section
+8.1.13.1). It is created with cxl-switch-mailbox-cci, whose ``target``
+is the switch's upstream port. It may be a further function of the
+upstream port, as in::
+
+  -device cxl-upstream,port=2,bus=root_port0,id=us0,addr=0.0,multifunction=on \
+  -device cxl-switch-mailbox-cci,bus=root_port0,addr=0.1,target=us0 \
+
+The CCI carries Identify, Background Operation Status and Abort, Get
+and Set Timestamp, Get Supported Logs, Get Log, Identify Switch Device,
+Get Physical Port State, Physical Port Control and Tunnel Management
+Command, which reaches the FM-owned LD of a Type 3 device below a
+downstream port.
+
 CXL Memory Devices - Type 3
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~
 CXL type 3 devices use a PCI class code and are intended to be supported
@@ -422,6 +440,78 @@ Volatile Memory device::
   -device cxl-rp,port=0,bus=cxl.1,id=root_port13,chassis=0,slot=2 \
   -device cxl-type3,bus=root_port13,volatile-memdev=vmem0,id=cxl-vmem0 \
   -M cxl-fmw.0.targets.0=cxl.1,cxl-fmw.0.size=4G
+
+PBR fabrics
+-----------
+A CXL fabric may route by the PBR ID (PID) of its ports rather than by
+the PCIe hierarchy (Port Based Routing, PBR, CXL r4.0 Section 7.7). A
+Fabric Manager (FM) claims each PBR component of the fabric and assigns
+it a PID. QEMU models a PBR switch as seen by a single host. The host
+sees the same switch as without PBR. The FM uses the switch's Switch
+Mailbox CCI.
+
+A PBR switch is created with cxl-pbr-switch, which sits on no bus.
+Its upstream port names it with ``pbr-switch``, and so it must come
+before that port on the command line::
+
+  qemu-system-x86_64 -M q35,cxl=on -m 4G,maxmem=8G,slots=8 -smp 4 \
+  ...
+  -object memory-backend-ram,id=vmem0,share=on,size=256M \
+  -object memory-backend-ram,id=vmem1,share=on,size=256M \
+  -device cxl-pbr-switch,id=pbr0,sn=0x5000 \
+  -device pxb-cxl,bus_nr=12,bus=pcie.0,id=cxl.1 \
+  -device cxl-rp,port=0,bus=cxl.1,id=root_port0,chassis=0,slot=2 \
+  -device cxl-upstream,port=2,sn=0x1234,bus=root_port0,id=us0,addr=0.0,multifunction=on,pbr-switch=pbr0 \
+  -device cxl-switch-mailbox-cci,bus=root_port0,addr=0.1,target=us0 \
+  -device cxl-downstream,port=0,bus=us0,id=swport0,chassis=0,slot=4 \
+  -device cxl-downstream,port=1,bus=us0,id=swport1,chassis=0,slot=5 \
+  -device cxl-type3,bus=swport0,volatile-memdev=vmem0,id=cxl-vmem0,sn=0x1 \
+  -device cxl-type3,bus=swport1,volatile-memdev=vmem1,id=cxl-vmem1,sn=0x2 \
+  -M cxl-fmw.0.targets.0=cxl.1,cxl-fmw.0.size=4G
+
+A PBR switch has one upstream port, which must be connected to a CXL
+root port (CXL r4.0 Section 7.7.5), and so a single VCS.
+
+Its Switch Mailbox CCI carries the PBR Component Command Set (CXL r4.0
+Section 8.2.10.8) as well as the commands of any switch:
+
+* Identify PBR Component reports the PID of the switch and the FMs
+  registered with it, FFFh where none.
+* Claim Ownership registers the primary and secondary FMs, assigns the
+  PID of the switch, and promotes the secondary FM.
+* Read CDAT returns, for Target PID FFFh or the PID of the switch, the
+  CDAT of its upstream port, as the host reads it over DOE. No GAE is
+  modeled, so any other Target PID is Invalid Input.
+
+The PID and the FM registrations belong to the switch, and apply to all
+its CCIs (CXL r4.0 Section 8.2.10.8.2). Type 3 devices are not PBR
+components: through a Tunnel Management Command, they report no PID and
+no FM.
+
+The spec does not say how a switch tells which FM sent a request that
+did not arrive over a PBR link. QEMU takes each CCI of the switch to be
+used by one FM: the one that last registered as, or was promoted to,
+primary FM through it.
+FMs sharing a CCI cannot be told apart. Only one cxl-switch-mailbox-cci
+may target the upstream port of a PBR switch, as all the functions
+targeting a port share its CCI, and it cannot be hotplugged, though the
+guest may unplug it by powering off its slot. Its
+``x-ingress-fm-pid`` property, for testing only, sets the PID of the FM
+taken to use the CCI after reset.
+
+The PID and FM registrations are cleared when the machine is reset, but
+not when the guest resets the switch or the devices below it. The spec
+does not say whether they survive a reset. They are in the migration
+stream of the cxl-pbr-switch device.
+
+Not modeled yet:
+
+* The restriction of the commands accepted from FMs other than the
+  primary FM (CXL r4.0 Section 7.7.12.2): any command is accepted from
+  any FM.
+* The PBR switch commands (opcodes 57xxh), PBR links between switches,
+  routing tables, Fabric Crawl Out and GFDs.
+* A PBR switch with more than one VCS, or with none visible to a host.
 
 Deprecations
 ------------

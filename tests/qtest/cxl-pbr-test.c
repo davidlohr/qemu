@@ -204,6 +204,7 @@ static void test_hbr_timestamp(const void *cmdline)
  */
 static void test_hbr_no_pbr_commands(const void *cmdline)
 {
+    uint8_t claim_in[0x15] = { 0 };
     uint8_t read_cdat_in[0x14] = { 0 };
     SwitchState s;
 
@@ -211,6 +212,9 @@ static void test_hbr_no_pbr_commands(const void *cmdline)
 
     g_assert_cmphex(cxl_mbox_cmd(&s.mb, CXL_OP_IDENTIFY_PBR_COMPONENT,
                                  NULL, 0, NULL, NULL),
+                    ==, CXL_MBOX_RC_UNSUPPORTED);
+    g_assert_cmphex(cxl_mbox_cmd(&s.mb, CXL_OP_CLAIM_OWNERSHIP,
+                                 claim_in, sizeof(claim_in), NULL, NULL),
                     ==, CXL_MBOX_RC_UNSUPPORTED);
     g_assert_cmphex(cxl_mbox_cmd(&s.mb, CXL_OP_READ_CDAT,
                                  read_cdat_in, sizeof(read_cdat_in),
@@ -587,6 +591,7 @@ static void test_hbr_cel(const void *cmdline)
     g_assert_true(cel_has(ops, CXL_OP_IDENTIFY));
     g_assert_true(cel_has(ops, CXL_OP_IDENTIFY_SWITCH_DEVICE));
     g_assert_false(cel_has(ops, CXL_OP_IDENTIFY_PBR_COMPONENT));
+    g_assert_false(cel_has(ops, CXL_OP_CLAIM_OWNERSHIP));
     g_assert_false(cel_has(ops, CXL_OP_READ_CDAT));
 
     switch_shutdown(&s);
@@ -669,6 +674,7 @@ static void test_pbr_cel(void)
     g_assert_true(cel_has(ops, CXL_OP_IDENTIFY));
     g_assert_true(cel_has(ops, CXL_OP_IDENTIFY_SWITCH_DEVICE));
     g_assert_true(cel_has(ops, CXL_OP_IDENTIFY_PBR_COMPONENT));
+    g_assert_true(cel_has(ops, CXL_OP_CLAIM_OWNERSHIP));
     g_assert_true(cel_has(ops, CXL_OP_READ_CDAT));
 
     switch_shutdown(&s);
@@ -702,6 +708,358 @@ static void test_pbr_read_cdat(void)
                               &got), ==, CXL_MBOX_RC_INVALID_INPUT);
     g_assert_cmphex(read_cdat(&s, CDAT_DIRECT, 0, 0, 0x10, &total, NULL,
                               &got), ==, CXL_MBOX_RC_INVALID_INPUT);
+
+    switch_shutdown(&s);
+}
+
+/* CXL r4.0 Section 8.2.10.8.2: Claim Ownership operations, Table 8-304 */
+#define CLAIM_REGISTER_PRIMARY      0x0
+#define CLAIM_REGISTER_SECONDARY    0x1
+#define CLAIM_UPDATE_PID            0x2
+#define CLAIM_PROMOTE_SECONDARY     0x3
+
+#define FM_P_PID                    0x100
+#define FM_S_PID                    0x200
+#define SW_PID                      0x010
+#define SW_PID2                     0x011
+
+static const uint8_t fm_p_uuid[0x10] = {
+    0x50, 0x52, 0x49, 0x4d, 0x41, 0x52, 0x59, 0x20,
+    0x46, 0x4d, 0x20, 0x55, 0x55, 0x49, 0x44, 0x31,
+};
+static const uint8_t fm_s_uuid[0x10] = {
+    0x53, 0x45, 0x43, 0x4f, 0x4e, 0x44, 0x41, 0x52,
+    0x59, 0x20, 0x46, 0x4d, 0x55, 0x55, 0x49, 0x44,
+};
+static const uint8_t zero_uuid[0x10];
+
+/*
+ * Send Claim Ownership. On success, check that the response (Table 8-305)
+ * reports the registrations that Identify PBR Component then reports.
+ */
+static uint16_t claim(SwitchState *s, uint8_t op, uint16_t fm_pid,
+                      const uint8_t *uuid, uint16_t assigned_pid)
+{
+    uint8_t in[0x15] = { 0 }, out[0x24];
+    size_t outlen = sizeof(out);
+    PBRIdentify id;
+    uint16_t rc;
+
+    in[0x0] = op;
+    stw_le_p(in + 0x1, fm_pid);
+    if (uuid) {
+        memcpy(in + 0x3, uuid, 0x10);
+    }
+    stw_le_p(in + 0x13, assigned_pid);
+
+    rc = cxl_mbox_cmd(&s->mb, CXL_OP_CLAIM_OWNERSHIP, in, sizeof(in),
+                      out, &outlen);
+    if (rc != CXL_MBOX_RC_SUCCESS) {
+        return rc;
+    }
+
+    g_assert_cmpuint(outlen, ==, sizeof(out));
+    identify_pbr(s, &id);
+    g_assert_cmphex(lduw_le_p(out + 0x0), ==, id.primary_pid);
+    g_assert_cmpmem(out + 0x2, 0x10, id.primary_uuid, 0x10);
+    g_assert_cmphex(lduw_le_p(out + 0x12), ==, id.secondary_pid);
+    g_assert_cmpmem(out + 0x14, 0x10, id.secondary_uuid, 0x10);
+
+    return rc;
+}
+
+/* Check the state of the switch with Identify PBR Component */
+static void check_pbr(SwitchState *s, uint16_t pid,
+                      uint16_t primary_pid, const uint8_t *primary_uuid,
+                      uint16_t secondary_pid, const uint8_t *secondary_uuid)
+{
+    PBRIdentify id;
+
+    identify_pbr(s, &id);
+    g_assert_cmphex(id.pid, ==, pid);
+    g_assert_cmphex(id.primary_pid, ==, primary_pid);
+    g_assert_cmpmem(id.primary_uuid, 0x10, primary_uuid, 0x10);
+    g_assert_cmphex(id.secondary_pid, ==, secondary_pid);
+    g_assert_cmpmem(id.secondary_uuid, 0x10, secondary_uuid, 0x10);
+}
+
+/* Claim the switch as FM P, assigning it SW_PID */
+static void claim_primary(SwitchState *s)
+{
+    g_assert_cmphex(claim(s, CLAIM_REGISTER_PRIMARY, FM_P_PID, fm_p_uuid,
+                          SW_PID), ==, CXL_MBOX_RC_SUCCESS);
+    check_pbr(s, SW_PID, FM_P_PID, fm_p_uuid, CXL_PBR_PID_NONE, zero_uuid);
+}
+
+/*
+ * Operation 0 registers the primary FM and assigns the PID, which then
+ * apply to all the CCIs of the switch: Identify PBR Component reports
+ * them, while the Type 3 device below the switch, not a PBR component,
+ * still has none.
+ */
+static void test_pbr_claim_primary(void)
+{
+    uint8_t in[0x15] = { 0 };
+    uint8_t out[0x26];
+    size_t outlen = sizeof(out);
+    SwitchState s;
+    uint16_t rc;
+
+    switch_boot(&s, QEMU_PBR_SWITCH);
+    claim_primary(&s);
+
+    g_assert_cmphex(cxl_mbox_tunnel(&s.mb, 0, CXL_OP_IDENTIFY_PBR_COMPONENT,
+                                    NULL, 0, out, &outlen, &rc),
+                    ==, CXL_MBOX_RC_SUCCESS);
+    g_assert_cmphex(rc, ==, CXL_MBOX_RC_SUCCESS);
+    g_assert_cmphex(lduw_le_p(out + 0x0), ==, CXL_PBR_PID_NONE);
+    g_assert_cmphex(lduw_le_p(out + 0x2), ==, CXL_PBR_PID_NONE);
+
+    /* Nor can it be claimed */
+    in[0x0] = CLAIM_REGISTER_PRIMARY;
+    stw_le_p(in + 0x1, FM_P_PID);
+    stw_le_p(in + 0x13, SW_PID);
+    g_assert_cmphex(cxl_mbox_tunnel(&s.mb, 0, CXL_OP_CLAIM_OWNERSHIP,
+                                    in, sizeof(in), NULL, NULL, &rc),
+                    ==, CXL_MBOX_RC_SUCCESS);
+    g_assert_cmphex(rc, ==, CXL_MBOX_RC_UNSUPPORTED);
+
+    switch_shutdown(&s);
+}
+
+/* Operation 0 fails with Invalid Input if a primary FM is registered */
+static void test_pbr_claim_primary_twice(void)
+{
+    SwitchState s;
+
+    switch_boot(&s, QEMU_PBR_SWITCH);
+    claim_primary(&s);
+
+    /* Neither the registration nor the PID changes */
+    g_assert_cmphex(claim(&s, CLAIM_REGISTER_PRIMARY, FM_S_PID, fm_s_uuid,
+                          SW_PID2), ==, CXL_MBOX_RC_INVALID_INPUT);
+    g_assert_cmphex(claim(&s, CLAIM_REGISTER_PRIMARY, FM_P_PID, fm_p_uuid,
+                          SW_PID2), ==, CXL_MBOX_RC_INVALID_INPUT);
+    check_pbr(&s, SW_PID, FM_P_PID, fm_p_uuid, CXL_PBR_PID_NONE, zero_uuid);
+
+    switch_shutdown(&s);
+}
+
+/*
+ * Registering or assigning PID FFFh is Invalid Input, and the PID is
+ * updated only if the registration succeeds. Bits[15:12] of the PIDs are
+ * reserved, so PID FFFFh is PID FFFh.
+ */
+static void test_pbr_claim_pid_none(void)
+{
+    SwitchState s;
+
+    switch_boot(&s, QEMU_PBR_SWITCH);
+
+    g_assert_cmphex(claim(&s, CLAIM_REGISTER_PRIMARY, CXL_PBR_PID_NONE,
+                          fm_p_uuid, SW_PID), ==, CXL_MBOX_RC_INVALID_INPUT);
+    g_assert_cmphex(claim(&s, CLAIM_REGISTER_PRIMARY, 0xffff,
+                          fm_p_uuid, SW_PID), ==, CXL_MBOX_RC_INVALID_INPUT);
+    g_assert_cmphex(claim(&s, CLAIM_REGISTER_PRIMARY, FM_P_PID, fm_p_uuid,
+                          CXL_PBR_PID_NONE), ==, CXL_MBOX_RC_INVALID_INPUT);
+    g_assert_cmphex(claim(&s, CLAIM_REGISTER_PRIMARY, FM_P_PID, fm_p_uuid,
+                          0xffff), ==, CXL_MBOX_RC_INVALID_INPUT);
+    check_unclaimed(&s);
+
+    /* Reserved bits are ignored */
+    g_assert_cmphex(claim(&s, CLAIM_REGISTER_PRIMARY, 0xf000 | FM_P_PID,
+                          fm_p_uuid, 0xf000 | SW_PID),
+                    ==, CXL_MBOX_RC_SUCCESS);
+    check_pbr(&s, SW_PID, FM_P_PID, fm_p_uuid, CXL_PBR_PID_NONE, zero_uuid);
+
+    g_assert_cmphex(claim(&s, CLAIM_REGISTER_SECONDARY, CXL_PBR_PID_NONE,
+                          fm_s_uuid, 0), ==, CXL_MBOX_RC_INVALID_INPUT);
+    g_assert_cmphex(claim(&s, CLAIM_UPDATE_PID, 0, NULL, CXL_PBR_PID_NONE),
+                    ==, CXL_MBOX_RC_INVALID_INPUT);
+    check_pbr(&s, SW_PID, FM_P_PID, fm_p_uuid, CXL_PBR_PID_NONE, zero_uuid);
+
+    switch_shutdown(&s);
+}
+
+/* The other encodings of Operation are reserved */
+static void test_pbr_claim_reserved_op(void)
+{
+    SwitchState s;
+
+    switch_boot(&s, QEMU_PBR_SWITCH);
+
+    g_assert_cmphex(claim(&s, 0x4, FM_P_PID, fm_p_uuid, SW_PID),
+                    ==, CXL_MBOX_RC_INVALID_INPUT);
+    g_assert_cmphex(claim(&s, 0xff, FM_P_PID, fm_p_uuid, SW_PID),
+                    ==, CXL_MBOX_RC_INVALID_INPUT);
+    check_unclaimed(&s);
+
+    switch_shutdown(&s);
+}
+
+/*
+ * Operations 1, 2 and 3 are valid only from a registered FM: on an
+ * unclaimed switch, the requester, whose PID is unknown, is none of them.
+ *
+ * Operations 1 and 2 from an FM other than a registered primary FM cannot
+ * be tested yet: the switch has a single CCI, and once a primary FM is
+ * registered, it is the FM using that CCI. That needs a second CCI.
+ */
+static void test_pbr_claim_unclaimed(void)
+{
+    SwitchState s;
+
+    switch_boot(&s, QEMU_PBR_SWITCH);
+
+    g_assert_cmphex(claim(&s, CLAIM_REGISTER_SECONDARY, FM_S_PID, fm_s_uuid,
+                          0), ==, CXL_MBOX_RC_INVALID_INPUT);
+    g_assert_cmphex(claim(&s, CLAIM_UPDATE_PID, 0, NULL, SW_PID),
+                    ==, CXL_MBOX_RC_INVALID_INPUT);
+    g_assert_cmphex(claim(&s, CLAIM_PROMOTE_SECONDARY, 0, NULL, 0),
+                    ==, CXL_MBOX_RC_INVALID_INPUT);
+    check_unclaimed(&s);
+
+    switch_shutdown(&s);
+}
+
+/* Operation 2, from the primary FM, updates the PID */
+static void test_pbr_claim_update_pid(void)
+{
+    SwitchState s;
+
+    switch_boot(&s, QEMU_PBR_SWITCH);
+    claim_primary(&s);
+
+    g_assert_cmphex(claim(&s, CLAIM_UPDATE_PID, 0, NULL, SW_PID2),
+                    ==, CXL_MBOX_RC_SUCCESS);
+    check_pbr(&s, SW_PID2, FM_P_PID, fm_p_uuid, CXL_PBR_PID_NONE, zero_uuid);
+
+    switch_shutdown(&s);
+}
+
+/*
+ * Operation 1, from the primary FM, registers the secondary FM, and fails
+ * with Invalid Input if a secondary FM is registered. Operation 3 from an
+ * FM other than the secondary FM is Invalid Input.
+ */
+static void test_pbr_claim_secondary(void)
+{
+    SwitchState s;
+
+    switch_boot(&s, QEMU_PBR_SWITCH);
+    claim_primary(&s);
+
+    g_assert_cmphex(claim(&s, CLAIM_REGISTER_SECONDARY, FM_S_PID, fm_s_uuid,
+                          0), ==, CXL_MBOX_RC_SUCCESS);
+    check_pbr(&s, SW_PID, FM_P_PID, fm_p_uuid, FM_S_PID, fm_s_uuid);
+
+    g_assert_cmphex(claim(&s, CLAIM_REGISTER_SECONDARY, 0x300, fm_p_uuid,
+                          0), ==, CXL_MBOX_RC_INVALID_INPUT);
+    check_pbr(&s, SW_PID, FM_P_PID, fm_p_uuid, FM_S_PID, fm_s_uuid);
+
+    /* The primary FM, FM P, is not the secondary FM */
+    g_assert_cmphex(claim(&s, CLAIM_PROMOTE_SECONDARY, 0, NULL, 0),
+                    ==, CXL_MBOX_RC_INVALID_INPUT);
+    check_pbr(&s, SW_PID, FM_P_PID, fm_p_uuid, FM_S_PID, fm_s_uuid);
+
+    switch_shutdown(&s);
+}
+
+/*
+ * Operation 3 from the secondary FM promotes it, leaving the secondary FM
+ * position unregistered.
+ *
+ * The FM using a CCI is identified by its PID, and the only CCI of the
+ * switch is used by the primary FM. The secondary FM registered here has
+ * the same PID as the primary FM, so that the requester is also the
+ * secondary FM, and is told apart by its UUID. For the same reason, that
+ * the promoted FM then uses the CCI it was promoted through cannot be
+ * seen: that needs a second CCI.
+ */
+static void test_pbr_claim_promote(void)
+{
+    SwitchState s;
+
+    switch_boot(&s, QEMU_PBR_SWITCH);
+    claim_primary(&s);
+
+    g_assert_cmphex(claim(&s, CLAIM_REGISTER_SECONDARY, FM_P_PID, fm_s_uuid,
+                          0), ==, CXL_MBOX_RC_SUCCESS);
+    check_pbr(&s, SW_PID, FM_P_PID, fm_p_uuid, FM_P_PID, fm_s_uuid);
+
+    g_assert_cmphex(claim(&s, CLAIM_PROMOTE_SECONDARY, 0, NULL, 0),
+                    ==, CXL_MBOX_RC_SUCCESS);
+    check_pbr(&s, SW_PID, FM_P_PID, fm_s_uuid, CXL_PBR_PID_NONE, zero_uuid);
+
+    /* There is no secondary FM left to promote */
+    g_assert_cmphex(claim(&s, CLAIM_PROMOTE_SECONDARY, 0, NULL, 0),
+                    ==, CXL_MBOX_RC_INVALID_INPUT);
+
+    /* The promoted FM is the primary FM */
+    g_assert_cmphex(claim(&s, CLAIM_UPDATE_PID, 0, NULL, SW_PID2),
+                    ==, CXL_MBOX_RC_SUCCESS);
+    check_pbr(&s, SW_PID2, FM_P_PID, fm_s_uuid, CXL_PBR_PID_NONE, zero_uuid);
+
+    switch_shutdown(&s);
+}
+
+/*
+ * The switch forgets its PID and FMs on machine reset, and the FM that
+ * used the CCI with them.
+ */
+static void test_pbr_claim_reset(void)
+{
+    SwitchState s;
+
+    switch_boot(&s, QEMU_PBR_SWITCH);
+    claim_primary(&s);
+    g_assert_cmphex(claim(&s, CLAIM_REGISTER_SECONDARY, FM_S_PID, fm_s_uuid,
+                          0), ==, CXL_MBOX_RC_SUCCESS);
+
+    /* Resetting the PCI functions resets their BARs: map them again */
+    cxl_mbox_uninit(&s.mb);
+    qtest_system_reset(s.qs->qts);
+    cxl_mbox_init(&s.mb, s.qs->pcibus, SWCCI_VENDOR_ID, SWCCI_DEVICE_ID,
+                  SWCCI_BAR);
+
+    check_unclaimed(&s);
+    g_assert_cmphex(claim(&s, CLAIM_UPDATE_PID, 0, NULL, SW_PID2),
+                    ==, CXL_MBOX_RC_INVALID_INPUT);
+    check_unclaimed(&s);
+
+    /* The switch can be claimed again, by another FM */
+    g_assert_cmphex(claim(&s, CLAIM_REGISTER_PRIMARY, FM_S_PID, fm_s_uuid,
+                          SW_PID2), ==, CXL_MBOX_RC_SUCCESS);
+    check_pbr(&s, SW_PID2, FM_S_PID, fm_s_uuid, CXL_PBR_PID_NONE, zero_uuid);
+
+    switch_shutdown(&s);
+}
+
+/*
+ * Read CDAT by the PID assigned to the switch returns the same CDAT as by
+ * FFFh. Its former PID is no longer the switch.
+ */
+static void test_pbr_claim_read_cdat(void)
+{
+    g_autofree uint8_t *cdat = NULL;
+    g_autofree uint8_t *own = NULL;
+    uint64_t total, own_total, got;
+    SwitchState s;
+
+    switch_boot(&s, QEMU_PBR_SWITCH);
+    claim_primary(&s);
+
+    cdat = read_check_cdat(&s, CDAT_DIRECT, CXL_PBR_PID_NONE, &total);
+    own = read_check_cdat(&s, CDAT_DIRECT, SW_PID, &own_total);
+    g_assert_cmpmem(own, own_total, cdat, total);
+
+    g_assert_cmphex(claim(&s, CLAIM_UPDATE_PID, 0, NULL, SW_PID2),
+                    ==, CXL_MBOX_RC_SUCCESS);
+    g_assert_cmphex(read_cdat(&s, CDAT_DIRECT, SW_PID, 0, 0x10, &total, NULL,
+                              &got), ==, CXL_MBOX_RC_INVALID_INPUT);
+    g_free(own);
+    own = read_check_cdat(&s, CDAT_DIRECT, SW_PID2, &own_total);
+    g_assert_cmpmem(own, own_total, cdat, total);
 
     switch_shutdown(&s);
 }
@@ -989,6 +1347,19 @@ int main(int argc, char **argv)
     qtest_add_func("/cxl/pbr/pbr/cel", test_pbr_cel);
     qtest_add_func("/cxl/pbr/pbr/read-cdat", test_pbr_read_cdat);
     qtest_add_func("/cxl/pbr/pbr/ingress-fm-pid", test_pbr_ingress_fm_pid);
+    qtest_add_func("/cxl/pbr/pbr/claim/primary", test_pbr_claim_primary);
+    qtest_add_func("/cxl/pbr/pbr/claim/primary-twice",
+                   test_pbr_claim_primary_twice);
+    qtest_add_func("/cxl/pbr/pbr/claim/pid-none", test_pbr_claim_pid_none);
+    qtest_add_func("/cxl/pbr/pbr/claim/reserved-op",
+                   test_pbr_claim_reserved_op);
+    qtest_add_func("/cxl/pbr/pbr/claim/unclaimed", test_pbr_claim_unclaimed);
+    qtest_add_func("/cxl/pbr/pbr/claim/update-pid",
+                   test_pbr_claim_update_pid);
+    qtest_add_func("/cxl/pbr/pbr/claim/secondary", test_pbr_claim_secondary);
+    qtest_add_func("/cxl/pbr/pbr/claim/promote", test_pbr_claim_promote);
+    qtest_add_func("/cxl/pbr/pbr/claim/reset", test_pbr_claim_reset);
+    qtest_add_func("/cxl/pbr/pbr/claim/read-cdat", test_pbr_claim_read_cdat);
     qtest_add_func("/cxl/pbr/pbr/mailbox-no-hotplug",
                    test_pbr_mailbox_no_hotplug);
     qtest_add_func("/cxl/pbr/pbr/mailbox-unplug", test_pbr_mailbox_unplug);

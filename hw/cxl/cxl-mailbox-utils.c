@@ -94,6 +94,7 @@ enum {
         #define PERFORM 0x0
     PBR_COMPONENT = 0x07,
         #define IDENTIFY_PBR_COMPONENT 0x0
+        #define CLAIM_OWNERSHIP 0x1
         #define READ_CDAT 0x2
     IDENTIFY    = 0x40,
         #define MEMORY_DEVICE 0x0
@@ -2250,6 +2251,126 @@ static CXLRetCode cmd_pbr_identify_component(const struct cxl_cmd *cmd,
     cxl_pbr_fill_identify(cxl_pbr_state_from_cci(cci), out);
 
     *len_out = sizeof(*out);
+    return CXL_MBOX_SUCCESS;
+}
+
+/* CXL r4.0 Section 8.2.10.8.2, Table 8-304 */
+typedef struct CXLPBRClaimOwnershipIn {
+    uint8_t op;
+    uint16_t fm_pid;
+    uint8_t fm_uuid[0x10];
+    uint16_t assigned_pid;
+} QEMU_PACKED CXLPBRClaimOwnershipIn;
+QEMU_BUILD_BUG_ON(sizeof(CXLPBRClaimOwnershipIn) != 0x15);
+
+/* CXL r4.0 Section 8.2.10.8.2, Table 8-305 */
+typedef struct CXLPBRClaimOwnershipOut {
+    uint16_t primary_fm_pid;
+    uint8_t primary_fm_uuid[0x10];
+    uint16_t secondary_fm_pid;
+    uint8_t secondary_fm_uuid[0x10];
+} QEMU_PACKED CXLPBRClaimOwnershipOut;
+QEMU_BUILD_BUG_ON(sizeof(CXLPBRClaimOwnershipOut) != 0x24);
+
+enum {
+    CXL_PBR_CLAIM_REGISTER_PRIMARY = 0x0,
+    CXL_PBR_CLAIM_REGISTER_SECONDARY = 0x1,
+    CXL_PBR_CLAIM_UPDATE_PID = 0x2,
+    CXL_PBR_CLAIM_PROMOTE_SECONDARY = 0x3,
+};
+
+/*
+ * CXL r4.0 Section 8.2.10.8.2: Claim Ownership (Opcode 0701h)
+ *
+ * The registrations and the PID are those of the PBR component, shared by
+ * all its CCIs. The requesting FM is the FM using the CCI (see
+ * cxl_pbr_requester()), which becomes the primary FM when it registers as
+ * such, or is promoted, through it.
+ */
+static CXLRetCode cmd_pbr_claim_ownership(const struct cxl_cmd *cmd,
+                                          uint8_t *payload_in, size_t len_in,
+                                          uint8_t *payload_out,
+                                          size_t *len_out, CXLCCI *cci)
+{
+    CXLPBRClaimOwnershipIn *in = (void *)payload_in;
+    CXLPBRClaimOwnershipOut *out = (void *)payload_out;
+    CXLPBRComponentState *s = cxl_pbr_state_from_cci(cci);
+    uint16_t fm_pid, assigned_pid, req;
+
+    if (!s) {
+        return CXL_MBOX_UNSUPPORTED;
+    }
+
+    fm_pid = lduw_le_p(&in->fm_pid) & CXL_PBR_PID_MASK;
+    assigned_pid = lduw_le_p(&in->assigned_pid) & CXL_PBR_PID_MASK;
+    req = cxl_pbr_requester(s, cci);
+
+    /*
+     * Every check is made before anything changes: the PID is only updated
+     * if the registration succeeds. Registering or assigning PID FFFh is
+     * Invalid Input.
+     */
+    switch (in->op) {
+    case CXL_PBR_CLAIM_REGISTER_PRIMARY:
+        /* Fails if a primary FM is registered */
+        if (s->primary.pid != CXL_PBR_PID_NONE ||
+            fm_pid == CXL_PBR_PID_NONE || assigned_pid == CXL_PBR_PID_NONE) {
+            return CXL_MBOX_INVALID_INPUT;
+        }
+        s->primary.pid = fm_pid;
+        memcpy(s->primary.uuid.data, in->fm_uuid, sizeof(in->fm_uuid));
+        s->pid = assigned_pid;
+        cxl_pbr_ingress_set_fm(s, cci, fm_pid);
+        break;
+    case CXL_PBR_CLAIM_REGISTER_SECONDARY:
+        /*
+         * Fails if a secondary FM is registered, or if not requested by
+         * the primary FM. The FM PID and UUID are those of the secondary
+         * FM: the spec describes them as those of the FM requesting
+         * ownership, which the primary FM does here on its behalf.
+         */
+        if (!cxl_pbr_is_primary(s, req) ||
+            s->secondary.pid != CXL_PBR_PID_NONE ||
+            fm_pid == CXL_PBR_PID_NONE) {
+            return CXL_MBOX_INVALID_INPUT;
+        }
+        s->secondary.pid = fm_pid;
+        memcpy(s->secondary.uuid.data, in->fm_uuid, sizeof(in->fm_uuid));
+        break;
+    case CXL_PBR_CLAIM_UPDATE_PID:
+        /* Valid only from the primary FM */
+        if (!cxl_pbr_is_primary(s, req) ||
+            assigned_pid == CXL_PBR_PID_NONE) {
+            return CXL_MBOX_INVALID_INPUT;
+        }
+        s->pid = assigned_pid;
+        break;
+    case CXL_PBR_CLAIM_PROMOTE_SECONDARY:
+        /*
+         * Valid only from the secondary FM, which leaves the secondary FM
+         * position unregistered.
+         */
+        if (!cxl_pbr_is_secondary(s, req)) {
+            return CXL_MBOX_INVALID_INPUT;
+        }
+        s->primary = s->secondary;
+        s->secondary.pid = CXL_PBR_PID_NONE;
+        memset(&s->secondary.uuid, 0, sizeof(s->secondary.uuid));
+        cxl_pbr_ingress_set_fm(s, cci, s->primary.pid);
+        break;
+    default:
+        /* Reserved */
+        return CXL_MBOX_INVALID_INPUT;
+    }
+
+    stw_le_p(&out->primary_fm_pid, s->primary.pid);
+    memcpy(out->primary_fm_uuid, s->primary.uuid.data,
+           sizeof(out->primary_fm_uuid));
+    stw_le_p(&out->secondary_fm_pid, s->secondary.pid);
+    memcpy(out->secondary_fm_uuid, s->secondary.uuid.data,
+           sizeof(out->secondary_fm_uuid));
+    *len_out = sizeof(*out);
+
     return CXL_MBOX_SUCCESS;
 }
 
@@ -4779,6 +4900,8 @@ static const struct cxl_cmd cxl_cmd_set_pbr_component[256][256] = {
     [PBR_COMPONENT][IDENTIFY_PBR_COMPONENT] = {
         "PBR_COMPONENT_IDENTIFY_PBR_COMPONENT", cmd_pbr_identify_component,
         0, 0 },
+    [PBR_COMPONENT][CLAIM_OWNERSHIP] = { "PBR_COMPONENT_CLAIM_OWNERSHIP",
+                                         cmd_pbr_claim_ownership, 0x15, 0 },
     [PBR_COMPONENT][READ_CDAT] = { "PBR_COMPONENT_READ_CDAT",
                                    cmd_pbr_read_cdat, 0x14, 0 },
 };
