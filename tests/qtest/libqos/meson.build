@@ -9,6 +9,7 @@ libqos_srcs = files(
         'libqos-malloc.c',
         'libqos.c',
         'sdhci-cmd.c',
+        'cxl-mbox.c',
 
         # spapr
         'malloc-spapr.c',
