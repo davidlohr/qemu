@@ -504,11 +504,17 @@ not when the guest resets the switch or the devices below it. The spec
 does not say whether they survive a reset. They are in the migration
 stream of the cxl-pbr-switch device.
 
+From any FM other than the primary FM, and so from every FM until one
+claims the switch, a CCI of the switch accepts only Identify, Get
+Supported Logs, Get Log, Identify PBR Component and Claim Ownership
+(CXL r4.0 Section 7.7.12.2). Any other command, Tunnel Management
+Command included, fails with Unsupported.
+
 Not modeled yet:
 
-* The restriction of the commands accepted from FMs other than the
-  primary FM (CXL r4.0 Section 7.7.12.2): any command is accepted from
-  any FM.
+* Get Supported Logs and the Command Effects Log reporting only those
+  commands to FMs other than the primary FM (CXL r4.0 Section
+  7.7.12.2).
 * The PBR switch commands (opcodes 57xxh), PBR links between switches,
   routing tables, Fabric Crawl Out and GFDs.
 * A PBR switch with more than one VCS, or with none visible to a host.

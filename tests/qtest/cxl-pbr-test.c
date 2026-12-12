@@ -79,6 +79,7 @@
 #define CXL_OP_CLAIM_OWNERSHIP          0x0701
 #define CXL_OP_READ_CDAT                0x0702
 #define CXL_OP_IDENTIFY_SWITCH_DEVICE   0x5100
+#define CXL_OP_TUNNEL                   0x5300
 
 /* CXL r4.0 Table 8-303: PID field value for none assigned or no FM */
 #define CXL_PBR_PID_NONE                0xfff
@@ -101,6 +102,26 @@ static void switch_shutdown(SwitchState *s)
     qtest_shutdown(s->qs);
 }
 
+/* A switch for the tests that run on HBR and PBR switches alike */
+typedef struct SwitchConfig {
+    const char *cmdline;
+    /*
+     * Claim the switch as the primary FM once booted: a PBR switch
+     * accepts only a few commands until then (CXL r4.0 Section 7.7.12.2).
+     */
+    bool claim;
+} SwitchConfig;
+
+static void claim_primary(SwitchState *s);
+
+static void switch_boot_config(SwitchState *s, const SwitchConfig *c)
+{
+    switch_boot(s, c->cmdline);
+    if (c->claim) {
+        claim_primary(s);
+    }
+}
+
 /* CXL r4.0 Section 8.2.10.1.1: Identify (Opcode 0001h), Table 8-216 */
 static void check_identify(const uint8_t *out, size_t outlen, uint16_t vid,
                            uint64_t sn, uint8_t component_type)
@@ -111,13 +132,13 @@ static void check_identify(const uint8_t *out, size_t outlen, uint16_t vid,
     g_assert_cmphex(out[0x11], ==, component_type);
 }
 
-static void test_hbr_identify(const void *cmdline)
+static void test_hbr_identify(const void *data)
 {
     SwitchState s;
     uint8_t out[0x12];
     size_t outlen = sizeof(out);
 
-    switch_boot(&s, cmdline);
+    switch_boot_config(&s, data);
 
     g_assert_cmphex(cxl_mbox_cmd(&s.mb, CXL_OP_IDENTIFY, NULL, 0,
                                  out, &outlen), ==, CXL_MBOX_RC_SUCCESS);
@@ -130,13 +151,13 @@ static void test_hbr_identify(const void *cmdline)
  * CXL r4.0 Section 7.6.7.1.1: Identify Switch Device (Opcode 5100h),
  * Table 7-18
  */
-static void test_hbr_identify_switch_device(const void *cmdline)
+static void test_hbr_identify_switch_device(const void *data)
 {
     SwitchState s;
     uint8_t out[0x49];
     size_t outlen = sizeof(out);
 
-    switch_boot(&s, cmdline);
+    switch_boot_config(&s, data);
 
     g_assert_cmphex(cxl_mbox_cmd(&s.mb, CXL_OP_IDENTIFY_SWITCH_DEVICE,
                                  NULL, 0, out, &outlen),
@@ -154,11 +175,26 @@ static void test_hbr_identify_switch_device(const void *cmdline)
     switch_shutdown(&s);
 }
 
+/* An input payload of the wrong length is Invalid Payload Length */
+static void test_hbr_payload_length(const void *data)
+{
+    uint8_t in[1] = { 0 };
+    SwitchState s;
+
+    switch_boot_config(&s, data);
+
+    g_assert_cmphex(cxl_mbox_cmd(&s.mb, CXL_OP_IDENTIFY_SWITCH_DEVICE,
+                                 in, sizeof(in), NULL, NULL),
+                    ==, CXL_MBOX_RC_INVALID_PAYLOAD_LEN);
+
+    switch_shutdown(&s);
+}
+
 /*
  * CXL r4.0 Section 8.2.10.4: Get Timestamp (Opcode 0300h) and Set
  * Timestamp (Opcode 0301h), optional on a switch (Table 8-215).
  */
-static void test_hbr_timestamp(const void *cmdline)
+static void test_hbr_timestamp(const void *data)
 {
     const uint64_t ts = 0x1000000000ULL;
     uint8_t in[8], out[8];
@@ -166,7 +202,7 @@ static void test_hbr_timestamp(const void *cmdline)
     SwitchState s;
     uint16_t rc;
 
-    switch_boot(&s, cmdline);
+    switch_boot_config(&s, data);
 
     /* Never set: 0 */
     g_assert_cmphex(cxl_mbox_cmd(&s.mb, CXL_OP_GET_TIMESTAMP, NULL, 0,
@@ -202,13 +238,13 @@ static void test_hbr_timestamp(const void *cmdline)
  * The PBR Component Command Set (CXL r4.0 Section 8.2.10.8) is not
  * implemented on the CCI of an HBR switch.
  */
-static void test_hbr_no_pbr_commands(const void *cmdline)
+static void test_hbr_no_pbr_commands(const void *data)
 {
     uint8_t claim_in[0x15] = { 0 };
     uint8_t read_cdat_in[0x14] = { 0 };
     SwitchState s;
 
-    switch_boot(&s, cmdline);
+    switch_boot_config(&s, data);
 
     g_assert_cmphex(cxl_mbox_cmd(&s.mb, CXL_OP_IDENTIFY_PBR_COMPONENT,
                                  NULL, 0, NULL, NULL),
@@ -225,14 +261,14 @@ static void test_hbr_no_pbr_commands(const void *cmdline)
 }
 
 /* CXL r4.0 Section 7.6.7.3.1: Tunnel Management Command (Opcode 5300h) */
-static void test_hbr_tunnel(const void *cmdline)
+static void test_hbr_tunnel(const void *data)
 {
     SwitchState s;
     uint8_t out[0x12];
     size_t outlen = sizeof(out);
     uint16_t rc;
 
-    switch_boot(&s, cmdline);
+    switch_boot_config(&s, data);
 
     /* The Type 3 device below DSP port 0 */
     g_assert_cmphex(cxl_mbox_tunnel(&s.mb, 0, CXL_OP_IDENTIFY, NULL, 0,
@@ -257,7 +293,7 @@ static void test_hbr_tunnel(const void *cmdline)
  * CXL r4.0 Section 8.2.10.8.1: Identify PBR Component (Opcode 0700h).
  * A Type 3 device is not a PBR component: no PID, no FM registered.
  */
-static void test_hbr_tunnel_t3_identify_pbr(const void *cmdline)
+static void test_hbr_tunnel_t3_identify_pbr(const void *data)
 {
     SwitchState s;
     uint8_t out[0x26];
@@ -265,7 +301,7 @@ static void test_hbr_tunnel_t3_identify_pbr(const void *cmdline)
     size_t outlen = sizeof(out);
     uint16_t rc;
 
-    switch_boot(&s, cmdline);
+    switch_boot_config(&s, data);
 
     g_assert_cmphex(cxl_mbox_tunnel(&s.mb, 0, CXL_OP_IDENTIFY_PBR_COMPONENT,
                                     NULL, 0, out, &outlen, &rc),
@@ -380,14 +416,14 @@ static uint8_t *read_check_cdat(SwitchState *s, int port, uint16_t target_pid,
     return cdat;
 }
 
-static void test_hbr_tunnel_t3_read_cdat(const void *cmdline)
+static void test_hbr_tunnel_t3_read_cdat(const void *data)
 {
     g_autofree uint8_t *cdat = NULL;
     g_autofree uint8_t *other = NULL;
     uint64_t total, other_total;
     SwitchState s;
 
-    switch_boot(&s, cmdline);
+    switch_boot_config(&s, data);
 
     cdat = read_check_cdat(&s, 0, CXL_PBR_PID_NONE, &total);
 
@@ -580,12 +616,12 @@ static bool cel_has(GArray *ops, uint16_t op)
 }
 
 /* The PBR Component Command Set is not in the CEL of an HBR switch CCI */
-static void test_hbr_cel(const void *cmdline)
+static void test_hbr_cel(const void *data)
 {
     g_autoptr(GArray) ops = NULL;
     SwitchState s;
 
-    switch_boot(&s, cmdline);
+    switch_boot_config(&s, data);
 
     ops = get_cel(&s);
     g_assert_true(cel_has(ops, CXL_OP_IDENTIFY));
@@ -677,7 +713,7 @@ static void check_cel_chunks(SwitchState *s, const uint8_t *cel,
  * Length fields attempt to access beyond the size of the log as reported
  * by Get Supported Logs".
  */
-static void test_hbr_cel_get_log(const void *cmdline)
+static void test_hbr_cel_get_log(const void *data)
 {
     g_autofree uint8_t *cel = NULL;
     uint8_t out[8];
@@ -685,7 +721,7 @@ static void test_hbr_cel_get_log(const void *cmdline)
     uint32_t size;
     SwitchState s;
 
-    switch_boot(&s, cmdline);
+    switch_boot_config(&s, data);
 
     cel = read_cel(&s, &size);
     g_assert_cmpuint(size, >, 4);
@@ -714,14 +750,16 @@ static void test_hbr_cel_get_log(const void *cmdline)
 /*
  * The HBR switch tests that do not involve the PBR Component Command Set
  * pass on the same switch as a PBR switch: the switch is seen the same
- * through its CCI, but for the commands added.
+ * through its CCI, but for the commands added. Most of these commands are
+ * accepted only from the primary FM, so the switch is claimed first.
  */
 static const struct {
     const char *name;
-    void (*fn)(const void *cmdline);
+    void (*fn)(const void *data);
 } hbr_pbr_tests[] = {
     { "identify", test_hbr_identify },
     { "identify-switch-device", test_hbr_identify_switch_device },
+    { "payload-length", test_hbr_payload_length },
     { "timestamp", test_hbr_timestamp },
     { "tunnel", test_hbr_tunnel },
     { "tunnel-t3-identify-pbr", test_hbr_tunnel_t3_identify_pbr },
@@ -776,13 +814,18 @@ static void test_pbr_identify(void)
     switch_shutdown(&s);
 }
 
-/* The PBR Component Command Set is in the CEL (CXL r4.0 Table 8-215) */
+/*
+ * The PBR Component Command Set is in the CEL (CXL r4.0 Table 8-215). The
+ * CEL lists every command only for the primary FM (CXL r4.0 Section
+ * 7.7.12.2), so the switch is claimed first.
+ */
 static void test_pbr_cel(void)
 {
     g_autoptr(GArray) ops = NULL;
     SwitchState s;
 
     switch_boot(&s, QEMU_PBR_SWITCH);
+    claim_primary(&s);
 
     ops = get_cel(&s);
     g_assert_true(cel_has(ops, CXL_OP_IDENTIFY));
@@ -796,7 +839,8 @@ static void test_pbr_cel(void)
 
 /*
  * Read CDAT on a PBR switch returns, for the switch itself, the CDAT of
- * its upstream port. Any other Target PID is invalid.
+ * its upstream port. Any other Target PID is invalid. Read CDAT is
+ * accepted only from the primary FM.
  */
 static void test_pbr_read_cdat(void)
 {
@@ -806,6 +850,7 @@ static void test_pbr_read_cdat(void)
     SwitchState s;
 
     switch_boot(&s, QEMU_PBR_SWITCH);
+    claim_primary(&s);
 
     cdat = read_check_cdat(&s, CDAT_DIRECT, CXL_PBR_PID_NONE, &total);
     /* Not the Type 3 device's */
@@ -1178,6 +1223,180 @@ static void test_pbr_claim_read_cdat(void)
     switch_shutdown(&s);
 }
 
+/*
+ * CXL r4.0 Section 7.7.12.2: from an FM that is not registered as the
+ * primary FM, a PBR device accepts only Identify, Get Supported Logs, Get
+ * Log, Identify PBR Component and Claim Ownership, and any other command
+ * fails with Unsupported, whatever its payload: the check is made before
+ * that of the payload length.
+ */
+static void check_gated(SwitchState *s)
+{
+    uint8_t in[0x14] = { 0 };
+    uint16_t rc;
+
+    /* Read CDAT of the switch itself, none of it */
+    stw_le_p(in + 0x0, CXL_PBR_PID_NONE);
+
+    g_assert_cmphex(cxl_mbox_cmd(&s->mb, CXL_OP_IDENTIFY_SWITCH_DEVICE,
+                                 NULL, 0, NULL, NULL),
+                    ==, CXL_MBOX_RC_UNSUPPORTED);
+    g_assert_cmphex(cxl_mbox_cmd(&s->mb, CXL_OP_IDENTIFY_SWITCH_DEVICE,
+                                 in, 1, NULL, NULL),
+                    ==, CXL_MBOX_RC_UNSUPPORTED);
+    g_assert_cmphex(cxl_mbox_cmd(&s->mb, CXL_OP_GET_TIMESTAMP, NULL, 0,
+                                 NULL, NULL),
+                    ==, CXL_MBOX_RC_UNSUPPORTED);
+    g_assert_cmphex(cxl_mbox_cmd(&s->mb, CXL_OP_READ_CDAT, in, sizeof(in),
+                                 NULL, NULL),
+                    ==, CXL_MBOX_RC_UNSUPPORTED);
+    g_assert_cmphex(cxl_mbox_cmd(&s->mb, CXL_OP_READ_CDAT, NULL, 0,
+                                 NULL, NULL),
+                    ==, CXL_MBOX_RC_UNSUPPORTED);
+    /* Nor is the command tunnelled */
+    g_assert_cmphex(cxl_mbox_tunnel(&s->mb, 0, CXL_OP_IDENTIFY, NULL, 0,
+                                    NULL, NULL, &rc),
+                    ==, CXL_MBOX_RC_UNSUPPORTED);
+    g_assert_cmphex(cxl_mbox_cmd(&s->mb, CXL_OP_TUNNEL, in, 1, NULL, NULL),
+                    ==, CXL_MBOX_RC_UNSUPPORTED);
+}
+
+/* The commands check_gated() sends, accepted from the primary FM */
+static void check_not_gated(SwitchState *s)
+{
+    uint8_t in[0x14] = { 0 };
+    uint16_t rc;
+
+    stw_le_p(in + 0x0, CXL_PBR_PID_NONE);
+
+    g_assert_cmphex(cxl_mbox_cmd(&s->mb, CXL_OP_IDENTIFY_SWITCH_DEVICE,
+                                 NULL, 0, NULL, NULL),
+                    ==, CXL_MBOX_RC_SUCCESS);
+    g_assert_cmphex(cxl_mbox_cmd(&s->mb, CXL_OP_IDENTIFY_SWITCH_DEVICE,
+                                 in, 1, NULL, NULL),
+                    ==, CXL_MBOX_RC_INVALID_PAYLOAD_LEN);
+    g_assert_cmphex(cxl_mbox_cmd(&s->mb, CXL_OP_GET_TIMESTAMP, NULL, 0,
+                                 NULL, NULL),
+                    ==, CXL_MBOX_RC_SUCCESS);
+    g_assert_cmphex(cxl_mbox_cmd(&s->mb, CXL_OP_READ_CDAT, in, sizeof(in),
+                                 NULL, NULL),
+                    ==, CXL_MBOX_RC_SUCCESS);
+    g_assert_cmphex(cxl_mbox_cmd(&s->mb, CXL_OP_READ_CDAT, NULL, 0,
+                                 NULL, NULL),
+                    ==, CXL_MBOX_RC_INVALID_PAYLOAD_LEN);
+    g_assert_cmphex(cxl_mbox_tunnel(&s->mb, 0, CXL_OP_IDENTIFY, NULL, 0,
+                                    NULL, NULL, &rc),
+                    ==, CXL_MBOX_RC_SUCCESS);
+    g_assert_cmphex(rc, ==, CXL_MBOX_RC_SUCCESS);
+    g_assert_cmphex(cxl_mbox_cmd(&s->mb, CXL_OP_TUNNEL, in, 1, NULL, NULL),
+                    ==, CXL_MBOX_RC_INVALID_PAYLOAD_LEN);
+}
+
+/*
+ * On an unclaimed switch no FM is the primary FM: only the five commands
+ * are accepted, until an FM claims the switch.
+ */
+static void test_pbr_gate_unclaimed(void)
+{
+    g_autoptr(GArray) ops = NULL;
+    uint8_t out[0x12];
+    size_t outlen = sizeof(out);
+    SwitchState s;
+
+    switch_boot(&s, QEMU_PBR_SWITCH);
+
+    check_gated(&s);
+
+    /* Identify */
+    g_assert_cmphex(cxl_mbox_cmd(&s.mb, CXL_OP_IDENTIFY, NULL, 0,
+                                 out, &outlen), ==, CXL_MBOX_RC_SUCCESS);
+    check_identify(out, outlen, USP_VENDOR_ID, USP_SN, 0x0 /* Switch */);
+    /* Get Supported Logs and Get Log */
+    ops = get_cel(&s);
+    g_assert_true(cel_has(ops, CXL_OP_IDENTIFY));
+    /* Identify PBR Component, which still checks the payload length */
+    check_unclaimed(&s);
+    g_assert_cmphex(cxl_mbox_cmd(&s.mb, CXL_OP_IDENTIFY_PBR_COMPONENT,
+                                 out, 1, NULL, NULL),
+                    ==, CXL_MBOX_RC_INVALID_PAYLOAD_LEN);
+    /* Claim Ownership, here an operation that is not valid yet */
+    g_assert_cmphex(claim(&s, CLAIM_UPDATE_PID, 0, NULL, SW_PID),
+                    ==, CXL_MBOX_RC_INVALID_INPUT);
+    check_gated(&s);
+
+    claim_primary(&s);
+    check_not_gated(&s);
+
+    switch_shutdown(&s);
+}
+
+/*
+ * The primary FM is still the primary FM once it has updated the PID of
+ * the switch or registered a secondary FM.
+ *
+ * That the secondary FM is restricted as well, being "not registered as
+ * the primary FM", cannot be tested yet: the switch has a single CCI, and
+ * once a primary FM is registered, it is the FM using that CCI. That needs
+ * a second CCI.
+ */
+static void test_pbr_gate_registrations(void)
+{
+    SwitchState s;
+
+    switch_boot(&s, QEMU_PBR_SWITCH);
+    claim_primary(&s);
+
+    g_assert_cmphex(claim(&s, CLAIM_UPDATE_PID, 0, NULL, SW_PID2),
+                    ==, CXL_MBOX_RC_SUCCESS);
+    check_not_gated(&s);
+
+    g_assert_cmphex(claim(&s, CLAIM_REGISTER_SECONDARY, FM_S_PID, fm_s_uuid,
+                          0), ==, CXL_MBOX_RC_SUCCESS);
+    check_pbr(&s, SW_PID2, FM_P_PID, fm_p_uuid, FM_S_PID, fm_s_uuid);
+    check_not_gated(&s);
+
+    switch_shutdown(&s);
+}
+
+/* Machine reset unregisters the primary FM, which then has to claim again */
+static void test_pbr_gate_reset(void)
+{
+    SwitchState s;
+
+    switch_boot(&s, QEMU_PBR_SWITCH);
+    claim_primary(&s);
+    check_not_gated(&s);
+
+    cxl_mbox_uninit(&s.mb);
+    qtest_system_reset(s.qs->qts);
+    cxl_mbox_init(&s.mb, s.qs->pcibus, SWCCI_VENDOR_ID, SWCCI_DEVICE_ID,
+                  SWCCI_BAR);
+
+    check_unclaimed(&s);
+    check_gated(&s);
+    claim_primary(&s);
+    check_not_gated(&s);
+
+    switch_shutdown(&s);
+}
+
+/*
+ * The FM preset to use the CCI is not the primary FM until it claims the
+ * switch, even if it has the PID it then registers with.
+ */
+static void test_pbr_gate_ingress_fm_pid(void)
+{
+    SwitchState s;
+
+    switch_boot(&s, QEMU_PBR_SWITCH_DEV " " QEMU_SWITCH(",pbr-switch=pbr0")
+                " -global cxl-switch-mailbox-cci.x-ingress-fm-pid="
+                stringify(FM_P_PID));
+    check_gated(&s);
+    claim_primary(&s);
+    check_not_gated(&s);
+    switch_shutdown(&s);
+}
+
 /* Command lines QEMU must refuse to start with */
 typedef struct BadConfig {
     const char *name;
@@ -1410,10 +1629,11 @@ static void test_pbr_mailbox_unplug(void)
 
 static const struct {
     const char *name;
-    void (*fn)(const void *cmdline);
+    void (*fn)(const void *data);
 } hbr_tests[] = {
     { "identify", test_hbr_identify },
     { "identify-switch-device", test_hbr_identify_switch_device },
+    { "payload-length", test_hbr_payload_length },
     { "timestamp", test_hbr_timestamp },
     { "no-pbr-commands", test_hbr_no_pbr_commands },
     { "tunnel", test_hbr_tunnel },
@@ -1422,6 +1642,12 @@ static const struct {
     { "cel", test_hbr_cel },
     { "cel-get-log", test_hbr_cel_get_log },
 };
+
+static const SwitchConfig hbr_switch = { QEMU_HBR_SWITCH, false };
+static const SwitchConfig hbr_switch_unlinked_pbr = {
+    QEMU_HBR_SWITCH_UNLINKED_PBR, false
+};
+static const SwitchConfig pbr_switch_claimed = { QEMU_PBR_SWITCH, true };
 
 int main(int argc, char **argv)
 {
@@ -1436,15 +1662,16 @@ int main(int argc, char **argv)
             g_strdup_printf("/cxl/pbr/hbr-unlinked-pbr-switch/%s",
                             hbr_tests[i].name);
 
-        qtest_add_data_func(hbr, QEMU_HBR_SWITCH, hbr_tests[i].fn);
-        qtest_add_data_func(unlinked, QEMU_HBR_SWITCH_UNLINKED_PBR,
+        qtest_add_data_func(hbr, &hbr_switch, hbr_tests[i].fn);
+        qtest_add_data_func(unlinked, &hbr_switch_unlinked_pbr,
                             hbr_tests[i].fn);
     }
     for (i = 0; i < ARRAY_SIZE(hbr_pbr_tests); i++) {
         g_autofree char *path = g_strdup_printf("/cxl/pbr/pbr/hbr-%s",
                                                 hbr_pbr_tests[i].name);
 
-        qtest_add_data_func(path, QEMU_PBR_SWITCH, hbr_pbr_tests[i].fn);
+        qtest_add_data_func(path, &pbr_switch_claimed,
+                            hbr_pbr_tests[i].fn);
     }
     for (i = 0; i < ARRAY_SIZE(bad_configs); i++) {
         g_autofree char *path = g_strdup_printf("/cxl/pbr/bad-config/%s",
@@ -1475,6 +1702,12 @@ int main(int argc, char **argv)
     qtest_add_func("/cxl/pbr/pbr/claim/promote", test_pbr_claim_promote);
     qtest_add_func("/cxl/pbr/pbr/claim/reset", test_pbr_claim_reset);
     qtest_add_func("/cxl/pbr/pbr/claim/read-cdat", test_pbr_claim_read_cdat);
+    qtest_add_func("/cxl/pbr/pbr/gate/unclaimed", test_pbr_gate_unclaimed);
+    qtest_add_func("/cxl/pbr/pbr/gate/registrations",
+                   test_pbr_gate_registrations);
+    qtest_add_func("/cxl/pbr/pbr/gate/reset", test_pbr_gate_reset);
+    qtest_add_func("/cxl/pbr/pbr/gate/ingress-fm-pid",
+                   test_pbr_gate_ingress_fm_pid);
     qtest_add_func("/cxl/pbr/pbr/mailbox-no-hotplug",
                    test_pbr_mailbox_no_hotplug);
     qtest_add_func("/cxl/pbr/pbr/mailbox-unplug", test_pbr_mailbox_unplug);

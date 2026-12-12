@@ -4953,6 +4953,7 @@ int cxl_process_cci_message(CXLCCI *cci, uint8_t set, uint8_t cmd,
     const struct cxl_cmd *cxl_cmd;
     opcode_handler h;
     CXLDeviceState *cxl_dstate;
+    CXLPBRComponentState *pbr;
 
     *len_out = 0;
     cxl_cmd = &cci->cxl_cmd_set[set][cmd];
@@ -4960,6 +4961,20 @@ int cxl_process_cci_message(CXLCCI *cci, uint8_t set, uint8_t cmd,
     if (!h) {
         qemu_log_mask(LOG_UNIMP, "Command %04xh not implemented\n",
                       set << 8 | cmd);
+        return CXL_MBOX_UNSUPPORTED;
+    }
+
+    /*
+     * Management of a PBR component requires that a primary FM is
+     * registered: it accepts only a few commands from any other FM (CXL
+     * r4.0 Section 7.7.12.2). The others "shall fail with Unsupported
+     * Request", here the Unsupported return code (Table 8-208). Refuse
+     * them before any other check, so that they fail the same way
+     * whatever their payload.
+     */
+    pbr = cxl_pbr_state_from_cci(cci);
+    if (pbr && !cxl_pbr_is_primary(pbr, cxl_pbr_requester(pbr, cci)) &&
+        !cxl_pbr_cmd_allowed_unowned(set, cmd)) {
         return CXL_MBOX_UNSUPPORTED;
     }
 

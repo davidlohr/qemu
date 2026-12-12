@@ -176,6 +176,28 @@ bool cxl_pbr_is_secondary(const CXLPBRComponentState *s, uint16_t req)
     return s->secondary.pid != CXL_PBR_PID_NONE && req == s->secondary.pid;
 }
 
+/*
+ * Whether command @set:@cmd is accepted from an FM that is not registered
+ * as the primary FM. CXL r4.0 Section 7.7.12.2: "A PBR device shall accept
+ * only the following commands from an FM that is not registered as the
+ * primary FM: Identify, Get Supported Logs, Get Log, Identify PBR
+ * Component, Claim Ownership. All other commands shall fail with
+ * Unsupported Request."
+ */
+bool cxl_pbr_cmd_allowed_unowned(uint8_t set, uint8_t cmd)
+{
+    switch (set << 8 | cmd) {
+    case 0x0001: /* Identify */
+    case 0x0400: /* Get Supported Logs */
+    case 0x0401: /* Get Log */
+    case 0x0700: /* Identify PBR Component */
+    case 0x0701: /* Claim Ownership */
+        return true;
+    default:
+        return false;
+    }
+}
+
 static const VMStateDescription vmstate_cxl_pbr_fm_reg = {
     .name = "cxl-pbr-fm-reg",
     .version_id = 1,
