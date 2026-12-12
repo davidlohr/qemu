@@ -15,6 +15,7 @@
 #include "hw/cxl/cxl.h"
 #include "hw/cxl/cxl_events.h"
 #include "hw/cxl/cxl_mailbox.h"
+#include "hw/cxl/cxl_pbr.h"
 #include "hw/cxl/cxl_port.h"
 #include "hw/pci/pci.h"
 #include "hw/pci-bridge/cxl_downstream_port.h"
@@ -2197,8 +2198,33 @@ static CXLRetCode cmd_media_perform_maintenance(const struct cxl_cmd *cmd,
     return CXL_MBOX_SUCCESS;
 }
 
-/* PID field value for no PID assigned, or no FM registered */
-#define CXL_PBR_PID_NONE 0xfff
+/* CXL r4.0 Section 8.2.10.8.1, Table 8-303 */
+typedef struct CXLPBRIdentifyComponentOut {
+    uint16_t pid;
+    uint16_t primary_fm_pid;
+    uint8_t primary_fm_uuid[0x10];
+    uint16_t secondary_fm_pid;
+    uint8_t secondary_fm_uuid[0x10];
+} QEMU_PACKED CXLPBRIdentifyComponentOut;
+QEMU_BUILD_BUG_ON(sizeof(CXLPBRIdentifyComponentOut) != 0x26);
+
+/*
+ * Fill in the Identify PBR Component response of the PBR component @s, or,
+ * if @s is NULL, of a device that is not a PBR component. No PBR component
+ * is modeled yet, so @s is always NULL.
+ */
+static void cxl_pbr_fill_identify(const CXLPBRComponentState *s,
+                                  CXLPBRIdentifyComponentOut *out)
+{
+    /*
+     * Not a PBR component: no PID has been assigned to the device and no FM
+     * has registered with it, so the UUIDs are left zero.
+     */
+    memset(out, 0, sizeof(*out));
+    stw_le_p(&out->pid, CXL_PBR_PID_NONE);
+    stw_le_p(&out->primary_fm_pid, CXL_PBR_PID_NONE);
+    stw_le_p(&out->secondary_fm_pid, CXL_PBR_PID_NONE);
+}
 
 /* CXL r4.0 Section 8.2.10.8.1: Identify PBR Component (Opcode 0700h) */
 static CXLRetCode cmd_pbr_identify_component(const struct cxl_cmd *cmd,
@@ -2208,24 +2234,9 @@ static CXLRetCode cmd_pbr_identify_component(const struct cxl_cmd *cmd,
                                              size_t *len_out,
                                              CXLCCI *cci)
 {
-    /* Table 8-303 */
-    struct {
-        uint16_t pid;
-        uint16_t primary_fm_pid;
-        uint8_t primary_fm_uuid[0x10];
-        uint16_t secondary_fm_pid;
-        uint8_t secondary_fm_uuid[0x10];
-    } QEMU_PACKED *out = (void *)payload_out;
-    QEMU_BUILD_BUG_ON(sizeof(*out) != 0x26);
+    CXLPBRIdentifyComponentOut *out = (void *)payload_out;
 
-    /*
-     * No PBR fabric is modeled: no PID has been assigned to the device and
-     * no FM has registered with it, so the UUIDs are left zero.
-     */
-    memset(out, 0, sizeof(*out));
-    stw_le_p(&out->pid, CXL_PBR_PID_NONE);
-    stw_le_p(&out->primary_fm_pid, CXL_PBR_PID_NONE);
-    stw_le_p(&out->secondary_fm_pid, CXL_PBR_PID_NONE);
+    cxl_pbr_fill_identify(NULL, out);
 
     *len_out = sizeof(*out);
     return CXL_MBOX_SUCCESS;
