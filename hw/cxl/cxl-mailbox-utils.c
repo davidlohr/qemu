@@ -29,6 +29,7 @@
 #include "system/hostmem.h"
 #include "qemu/range.h"
 #include "qapi/qapi-types-cxl.h"
+#include "trace.h"
 
 #define CXL_CAPACITY_MULTIPLIER   (256 * MiB)
 #define CXL_DC_EVENT_LOG_SIZE 8
@@ -2988,10 +2989,11 @@ static CXLRetCode cmd_pbr_identify_switch(const struct cxl_cmd *cmd,
     }
 
     /*
-     * No GAE is modeled, in the USP of any VCS. The routing tables are
-     * only stored: "PBR switches that implement RGTs shall support at
-     * least one of the three architected dynamic routing modes" (Section
-     * 7.7.6.3), and of those, Random is the one reported.
+     * No GAE is modeled, in the USP of any VCS. Only Fabric Crawl Out is
+     * routed by the routing tables, statically, but "PBR switches that
+     * implement RGTs shall support at least one of the three architected
+     * dynamic routing modes" (Section 7.7.6.3), and of those, Random is
+     * the one reported.
      */
     memset(out, 0, sizeof(*out));
     out->num_drts = s->num_drts;
@@ -3024,6 +3026,7 @@ QEMU_BUILD_BUG_ON(sizeof(CXLPBRCrawlOutOut) != 0x4);
 
 /* Target Type of Fabric Crawl Out, CXL r4.0 Table 7-115 */
 #define CXL_PBR_CRAWL_PORT                  0x0
+#define CXL_PBR_CRAWL_PID                   0x1
 
 /*
  * The CCI that a command crawled out of port @port of the PBR switch @s
@@ -3049,6 +3052,124 @@ static CXLCCI *cxl_pbr_crawl_port(CXLPBRSwitch *s, uint8_t port)
     link = s->port_link[port];
 
     return cxl_pbr_get_fm_cci(OBJECT(link->a == s ? link->b : link->a));
+}
+
+/*
+ * The PBR links that a command crawled out by PID may cross. PBR has no
+ * hop limit, so a loop in the DRTs would route it for ever: QEMU drops it
+ * at this one (PBR design, section 8.5).
+ */
+#define CXL_PBR_CRAWL_MAX_HOPS              32
+
+/*
+ * The egress port that DRT @drt of the PBR switch @s gives for DPID
+ * @dpid, -1 if none. An entry gives a physical port, or an RGT entry,
+ * whose first egress port QEMU uses, as for static routing: "Cases that
+ * require static routing must always use the first list entry" (CXL r4.0
+ * Section 7.7.6.3). Dynamic routing is not modeled. An RGT entry has no
+ * invalid encoding: one that was never set gives port 0.
+ */
+static int cxl_pbr_route(CXLPBRSwitch *s, uint8_t drt, uint16_t dpid)
+{
+    const CXLPBRDRTEntry *e = &cxl_pbr_switch_drt(s, drt)[dpid];
+    uint8_t rgt;
+
+    switch (e->type) {
+    case CXL_PBR_DRT_PORT:
+        return e->target;
+    case CXL_PBR_DRT_RGT:
+        rgt = cxl_pbr_switch_drt_rgt(s, drt);
+        if (rgt == CXL_PBR_RGT_NONE || e->target >= s->rgt_size) {
+            return -1;
+        }
+        return cxl_pbr_switch_rgt(s, rgt)[e->target].egress[0];
+    default:
+        return -1;
+    }
+}
+
+/*
+ * The CCI that a command crawled out by PID @dpid from the PBR switch @s,
+ * received on its CCI @cci, reaches, in *@target: the CCI that the switch
+ * with PID @dpid has for its PBR links (CXL r4.0 Section 7.7.11.6), that
+ * of @s if it is @s.
+ *
+ * "Switch shall determine egress port using DRT" (Section 7.7.13.2): the
+ * DRT of the port the command arrived on. A Fabric Crawl Out on the Switch
+ * Mailbox CCI arrived on the upstream port the CCI is a function of. One
+ * on the MCTP-based CCI is processed by the switch itself, and the command
+ * it carries leaves from the switch rather than from a port: the spec
+ * does not say which DRT routes it, and it is DRT 0 (PBR design, section
+ * 17, S14). The switches that the command reaches over Fabric Ports route
+ * it on with the DRTs of these ports.
+ *
+ * "This command fails with Invalid Input if the target specifies ... a
+ * PID with no valid entry in the DRT", as at @s it does. A switch further
+ * on drops it (Section 7.7.12.6.3), and the command, which QEMU completes
+ * at once, fails with Internal Error (PBR design, section 8.5). An egress
+ * port that is no Fabric Port leads to no valid target, as for Target
+ * Type 0, and so does PID FFFh, which is reserved, and which no PBR
+ * component has (Section 7.7.6.5).
+ */
+static CXLRetCode cxl_pbr_crawl_pid(CXLPBRSwitch *s, CXLCCI *cci,
+                                    uint16_t dpid, CXLCCI **target)
+{
+    CXLPBRSwitch *sw = s;
+    const char *why;
+    uint8_t drt;
+    int hop;
+
+    if (dpid == CXL_PBR_PID_NONE) {
+        return CXL_MBOX_INVALID_INPUT;
+    }
+    if (object_dynamic_cast(OBJECT(cci->d), TYPE_CXL_USP)) {
+        drt = cxl_pbr_switch_port_drt(s, PCIE_PORT(cci->d)->port);
+    } else {
+        drt = 0;
+    }
+
+    for (hop = 0; dpid != sw->comp.pid; hop++) {
+        int port = cxl_pbr_route(sw, drt, dpid);
+        CXLPBRSwitch *peer;
+        CXLPBRLink *link;
+        uint8_t peer_port;
+
+        if (port < 0 || sw->port_role[port] != CXL_PBR_PORT_FABRIC) {
+            if (!hop) {
+                return CXL_MBOX_INVALID_INPUT;
+            }
+            why = port < 0 ? "no valid DRT entry" : "egress port is no "
+                "Fabric Port";
+            goto drop;
+        }
+        if (hop == CXL_PBR_CRAWL_MAX_HOPS) {
+            why = "too many hops";
+            goto drop;
+        }
+
+        link = sw->port_link[port];
+        peer = link->a == sw ? link->b : link->a;
+        peer_port = link->a == sw ? link->b_port : link->a_port;
+        trace_cxl_pbr_crawl_out_hop(
+            object_get_canonical_path_component(OBJECT(sw)), dpid, port,
+            object_get_canonical_path_component(OBJECT(peer)), peer_port);
+        sw = peer;
+        drt = cxl_pbr_switch_port_drt(sw, peer_port);
+    }
+
+    trace_cxl_pbr_crawl_out_reached(
+        object_get_canonical_path_component(OBJECT(sw)), dpid);
+    *target = cxl_pbr_get_fm_cci(OBJECT(sw));
+    return *target ? CXL_MBOX_SUCCESS : CXL_MBOX_INVALID_INPUT;
+
+drop:
+    trace_cxl_pbr_crawl_out_drop(
+        object_get_canonical_path_component(OBJECT(sw)), dpid, why);
+    qemu_log_mask(LOG_GUEST_ERROR, "%s: Fabric Crawl Out to PID 0x%03x "
+                  "dropped: %s\n",
+                  object_get_canonical_path_component(OBJECT(sw)), dpid,
+                  why);
+    return CXL_MBOX_INTERNAL_ERROR;
 }
 
 /*
@@ -3100,6 +3221,14 @@ static CXLRetCode cmd_pbr_fabric_crawl_out(const struct cxl_cmd *cmd,
     case CXL_PBR_CRAWL_PORT:
         /* Bits[15:8] of Target are reserved */
         target_cci = cxl_pbr_crawl_port(s, target & 0xff);
+        break;
+    case CXL_PBR_CRAWL_PID:
+        /* Bits[15:12] of Target are reserved */
+        rc = cxl_pbr_crawl_pid(s, cci, target & CXL_PBR_PID_MASK,
+                               &target_cci);
+        if (rc != CXL_MBOX_SUCCESS) {
+            return rc;
+        }
         break;
     default:
         target_cci = NULL;
@@ -3694,8 +3823,8 @@ static CXLRetCode cmd_pbr_get_drt(const struct cxl_cmd *cmd,
  * An entry may route to a physical port the switch has, or to an entry of
  * the RGT the DRT uses. Entry Type 11b is reserved. The entries are set
  * either all or, if any is invalid, none: the spec does not say (PBR
- * design, section 17, S10). The routing tables are only stored: QEMU does
- * not route by them.
+ * design, section 17, S10). QEMU routes only Fabric Crawl Out by the
+ * routing tables.
  */
 static CXLRetCode cmd_pbr_set_drt(const struct cxl_cmd *cmd,
                                   uint8_t *payload_in, size_t len_in,

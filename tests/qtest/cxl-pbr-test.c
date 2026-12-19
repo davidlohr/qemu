@@ -3980,6 +3980,7 @@ static void test_pbr_link_migrate(void)
 
 /* Fabric Crawl Out, CXL r4.0 Section 7.7.13.2, Table 7-115: Target Type */
 #define CRAWL_PORT                      0x0
+#define CRAWL_PID                       0x1
 #define CRAWL(type, target) { CXL_OP_FABRIC_CRAWL_OUT, type, target }
 
 #define CXL_OP_GET_RESPONSE_MSG_LIMIT   0x0003
@@ -4449,6 +4450,278 @@ static void test_pbr_crawl_promote(void)
 
     cxl_mbox_uninit(&s1.mb);
     switch_shutdown(&s0);
+}
+
+/* Set entry @pid of DRT @drt of the switch @r reaches to route to @port */
+static void route(SwitchState *r, uint8_t drt, uint16_t pid, uint8_t port)
+{
+    const DRTEntry e[] = { { DRT_PORT, port } };
+
+    g_assert_cmphex(set_drt(r, drt, pid, e, 1), ==, CXL_MBOX_RC_SUCCESS);
+}
+
+/*
+ * Fabric Crawl Out by PID (CXL r4.0 Section 7.7.13.2): the switch finds
+ * the egress port in its DRT, and fails with Invalid Input for a PID with
+ * no valid entry there. The PID of the switch itself is that of its own
+ * MCTP-based CCI. An entry routing out an edge port is Invalid Input, as
+ * for a crawl out of the port (PBR design, section 17, S13), and so is
+ * PID FFFh, which is reserved (CXL r4.0 Section 7.7.6.5). The DRT is
+ * what routes: once PID_A moves from pbr1 to pbr2, and its entry with
+ * it, PID_A reaches pbr2.
+ */
+static void test_pbr_crawl_pid(void)
+{
+    const QCXLTunnel self[] = { CRAWL(CRAWL_PID, SW_PID) };
+    const QCXLTunnel pid_a[] = { CRAWL(CRAWL_PID, PID_A) };
+    const QCXLTunnel none[] = { CRAWL(CRAWL_PID, CXL_PBR_PID_NONE) };
+    /* Bits[15:12] of a PID are reserved */
+    const QCXLTunnel rsvd[] = { CRAWL(CRAWL_PID, 0xf000 | PID_A) };
+    const QCXLTunnel pbr1[] = { CRAWL(CRAWL_PORT, PBR0_FPORT1) };
+    const QCXLTunnel pbr2[] = { CRAWL(CRAWL_PORT, PBR0_FPORT2) };
+    SwitchState s, r;
+    int level;
+
+    switch_boot(&s, QEMU_PBR_FABRIC(""));
+    claim_primary(&s);
+
+    /* The CCI of the switch that is no function of its upstream port */
+    r = SWITCH_VIA(&s, self);
+    check_identify_sn(&r, PBR_SN);
+    g_assert_cmphex(tunnel_rc(&s, none, 1, CXL_OP_IDENTIFY, &level),
+                    ==, CXL_MBOX_RC_INVALID_INPUT);
+    g_assert_cmpint(level, ==, 0);
+
+    r = SWITCH_VIA(&s, pbr1);
+    claim_remote(&r, PID_A);
+    g_assert_cmphex(tunnel_rc(&s, pid_a, 1, CXL_OP_IDENTIFY, &level),
+                    ==, CXL_MBOX_RC_INVALID_INPUT);
+    g_assert_cmpint(level, ==, 0);
+
+    route(&s, 0, PID_A, PBR0_FPORT1);
+    r = SWITCH_VIA(&s, pid_a);
+    check_identify_sn(&r, PBR1_SN);
+    check_pbr(&r, PID_A, FM_P_PID, fm_p_uuid, CXL_PBR_PID_NONE, zero_uuid);
+    r = SWITCH_VIA(&s, rsvd);
+    check_identify_sn(&r, PBR1_SN);
+
+    /* Out an edge port, or the upstream port */
+    route(&s, 0, PID_A, 0);
+    g_assert_cmphex(tunnel_rc(&s, pid_a, 1, CXL_OP_IDENTIFY, &level),
+                    ==, CXL_MBOX_RC_INVALID_INPUT);
+    g_assert_cmpint(level, ==, 0);
+    route(&s, 0, PID_A, 2);
+    g_assert_cmphex(tunnel_rc(&s, pid_a, 1, CXL_OP_IDENTIFY, &level),
+                    ==, CXL_MBOX_RC_INVALID_INPUT);
+    g_assert_cmpint(level, ==, 0);
+
+    /* PID_A moves to pbr2 */
+    r = SWITCH_VIA(&s, pbr1);
+    g_assert_cmphex(claim(&r, CLAIM_UPDATE_PID, 0, NULL, PID_B),
+                    ==, CXL_MBOX_RC_SUCCESS);
+    r = SWITCH_VIA(&s, pbr2);
+    claim_remote(&r, PID_A);
+    route(&s, 0, PID_A, PBR0_FPORT2);
+    r = SWITCH_VIA(&s, pid_a);
+    check_identify_sn(&r, PBR2_SN);
+
+    switch_shutdown(&s);
+}
+
+/*
+ * A switch that a crawled-out request reaches, but not as its target,
+ * routes it on with the DRT of the port it arrived on. Where it cannot,
+ * the request is dropped (CXL r4.0 Section 7.7.12.6.3), and Fabric Crawl
+ * Out fails with Internal Error: for no valid DRT entry, an entry routing
+ * out an edge port, or a loop, which ends when the request has crossed
+ * as many links as QEMU allows.
+ */
+static void test_pbr_crawl_pid_hops(void)
+{
+    const QCXLTunnel pbr1[] = { CRAWL(CRAWL_PORT, PBR0_FPORT1) };
+    const QCXLTunnel pbr2[] = { CRAWL(CRAWL_PORT, PBR0_FPORT2) };
+    const QCXLTunnel pid_b[] = { CRAWL(CRAWL_PID, PID_B) };
+    const QCXLTunnel pid_c[] = { CRAWL(CRAWL_PID, PID_C) };
+    /* Figure 7-56: by PID to pbr1, then out its port to pbr2 */
+    const QCXLTunnel two[] = {
+        CRAWL(CRAWL_PID, PID_A), CRAWL(CRAWL_PORT, PBR1_FPORT2),
+    };
+    SwitchState s, r1, r2, r;
+    PBRIdentify id;
+    int level;
+
+    switch_boot(&s, QEMU_PBR_FABRIC(""));
+    claim_primary(&s);
+    r1 = SWITCH_VIA(&s, pbr1);
+    claim_remote(&r1, PID_A);
+    r2 = SWITCH_VIA(&s, pbr2);
+    claim_remote(&r2, PID_B);
+
+    /* To pbr2 through pbr1 */
+    route(&s, 0, PID_B, PBR0_FPORT1);
+    route(&r1, 0, PID_B, PBR1_FPORT2);
+    r = SWITCH_VIA(&s, pid_b);
+    check_identify_sn(&r, PBR2_SN);
+
+    route(&s, 0, PID_A, PBR0_FPORT1);
+    r = SWITCH_VIA(&s, two);
+    identify_pbr(&r, &id);
+    g_assert_cmphex(id.pid, ==, PID_B);
+
+    /* No DRT entry on pbr1 */
+    route(&s, 0, PID_C, PBR0_FPORT1);
+    g_assert_cmphex(tunnel_rc(&s, pid_c, 1, CXL_OP_IDENTIFY, &level),
+                    ==, CXL_MBOX_RC_INTERNAL_ERROR);
+    g_assert_cmpint(level, ==, 0);
+
+    /* pbr1 and pbr2 send PID_C to each other */
+    route(&r1, 0, PID_C, PBR1_FPORT2);
+    route(&r2, 0, PID_C, PBR2_FPORT1);
+    g_assert_cmphex(tunnel_rc(&s, pid_c, 1, CXL_OP_IDENTIFY, &level),
+                    ==, CXL_MBOX_RC_INTERNAL_ERROR);
+    g_assert_cmpint(level, ==, 0);
+
+    /* pbr2 sends PID_C back to the switch, which has another PID */
+    route(&r2, 0, PID_C, PBR2_FPORT0);
+    g_assert_cmphex(tunnel_rc(&s, pid_c, 1, CXL_OP_IDENTIFY, &level),
+                    ==, CXL_MBOX_RC_INTERNAL_ERROR);
+    g_assert_cmpint(level, ==, 0);
+
+    switch_shutdown(&s);
+}
+
+/*
+ * pbr1, with an upstream port, drops a request it would route out of it:
+ * that is no PBR component (PBR design, section 17, S13)
+ */
+static void test_pbr_crawl_pid_edge(void)
+{
+    const QCXLTunnel pbr1[] = { CRAWL(CRAWL_PORT, PBR0_FPORT1) };
+    const QCXLTunnel pid_c[] = { CRAWL(CRAWL_PID, PID_C) };
+    SwitchState s = {}, r;
+    int level;
+
+    s.qs = qtest_pc_boot("%s", QEMU_PBR_TWO_HOSTS);
+    cxl_mbox_init_at(&s.mb, s.qs->pcibus, SWCCI0_DEVFN, SWCCI_BAR);
+    claim_primary(&s);
+    r = SWITCH_VIA(&s, pbr1);
+    claim_remote(&r, PID_A);
+
+    route(&s, 0, PID_C, PBR0_FPORT1);
+    route(&r, 0, PID_C, PBR1_USP_PORT);
+    g_assert_cmphex(tunnel_rc(&s, pid_c, 1, CXL_OP_IDENTIFY, &level),
+                    ==, CXL_MBOX_RC_INTERNAL_ERROR);
+    g_assert_cmpint(level, ==, 0);
+
+    switch_shutdown(&s);
+}
+
+/*
+ * A DRT entry may give an RGT entry, whose first egress port routes the
+ * request: a management request is routed statically, and "cases that
+ * require static routing must always use the first list entry" (CXL r4.0
+ * Section 7.7.6.3).
+ */
+static void test_pbr_crawl_pid_rgt(void)
+{
+    const QCXLTunnel pbr2[] = { CRAWL(CRAWL_PORT, PBR0_FPORT2) };
+    const QCXLTunnel pid_a[] = { CRAWL(CRAWL_PID, PID_A) };
+    const RGTEntry rgt[] = {
+        { { PBR0_FPORT2, PBR0_FPORT1 }, RGT_VALID_PRIMARY(1, 1),
+          RGT_MODE_MIX(RGT_MODE_RANDOM, 0) },
+    };
+    const DRTEntry e[] = { { DRT_RGT, 3 } };
+    SwitchState s, r;
+
+    switch_boot(&s, QEMU_PBR_FABRIC(",num-rgts=1,rgt-size=16"));
+    claim_primary(&s);
+    r = SWITCH_VIA(&s, pbr2);
+    claim_remote(&r, PID_A);
+
+    g_assert_cmphex(set_rgt(&s, 0, 3, rgt, ARRAY_SIZE(rgt)),
+                    ==, CXL_MBOX_RC_SUCCESS);
+    g_assert_cmphex(set_drt(&s, 0, PID_A, e, ARRAY_SIZE(e)),
+                    ==, CXL_MBOX_RC_SUCCESS);
+    r = SWITCH_VIA(&s, pid_a);
+    check_identify_sn(&r, PBR2_SN);
+
+    switch_shutdown(&s);
+}
+
+/*
+ * The DRT a request is routed with is that of the port it arrived on:
+ * here DRT 1, that x-port-drt gives the upstream port, port 2, for a
+ * request on the Switch Mailbox CCI. A request from the switch itself,
+ * crawled out of its MCTP-based CCI, which no port leads to, is routed
+ * with DRT 0 (PBR design, section 17, S14). pbr1 and pbr2 both have
+ * PID_A, which DRT 1 routes to pbr1 and DRT 0 to pbr2.
+ */
+static void test_pbr_crawl_pid_port_drt(void)
+{
+    const QCXLTunnel pbr1[] = { CRAWL(CRAWL_PORT, PBR0_FPORT1) };
+    const QCXLTunnel pbr2[] = { CRAWL(CRAWL_PORT, PBR0_FPORT2) };
+    const QCXLTunnel pid_a[] = { CRAWL(CRAWL_PID, PID_A) };
+    const QCXLTunnel self_pid_a[] = {
+        CRAWL(CRAWL_PID, SW_PID), CRAWL(CRAWL_PID, PID_A),
+    };
+    SwitchState s, r;
+
+    switch_boot(&s, QEMU_PBR_FABRIC(",num-drts=2,x-port-drt=0:0:1"));
+    claim_primary(&s);
+    r = SWITCH_VIA(&s, pbr1);
+    claim_remote(&r, PID_A);
+    r = SWITCH_VIA(&s, pbr2);
+    claim_remote(&r, PID_A);
+
+    route(&s, 1, PID_A, PBR0_FPORT1);
+    route(&s, 0, PID_A, PBR0_FPORT2);
+    r = SWITCH_VIA(&s, pid_a);
+    check_identify_sn(&r, PBR1_SN);
+    r = SWITCH_VIA(&s, self_pid_a);
+    check_identify_sn(&r, PBR2_SN);
+
+    switch_shutdown(&s);
+}
+
+/*
+ * As QEMU_PBR_FABRIC(""), with pbr1 having two DRTs: its Fabric Port to
+ * pbr0, port 0, uses DRT 1, its Fabric Port to pbr2 DRT 0
+ */
+#define QEMU_PBR_FABRIC_PBR1_DRTS \
+    QEMU_PBR_SWITCH_FMAPI("") " " \
+    QEMU_PBR_SWITCH1_DEV ",num-drts=2,x-port-drt=1 " \
+    QEMU_PBR_SWITCH2_DEV " " \
+    QEMU_PBR_LINK("isl0", "pbr0", PBR0_FPORT1, "pbr1", PBR1_FPORT0) " " \
+    QEMU_PBR_LINK("isl1", "pbr0", PBR0_FPORT2, "pbr2", PBR2_FPORT0) " " \
+    QEMU_PBR_LINK("isl2", "pbr1", PBR1_FPORT2, "pbr2", PBR2_FPORT1)
+
+/*
+ * A switch that a crawled-out request reaches over a Fabric Port routes it
+ * on with the DRT of that port (PBR design, section 8.5): here DRT 1 of
+ * pbr1, which routes PID_B on to pbr2, where DRT 0 of pbr1 would send it
+ * back to pbr0.
+ */
+static void test_pbr_crawl_pid_peer_drt(void)
+{
+    const QCXLTunnel pbr1[] = { CRAWL(CRAWL_PORT, PBR0_FPORT1) };
+    const QCXLTunnel pbr2[] = { CRAWL(CRAWL_PORT, PBR0_FPORT2) };
+    const QCXLTunnel pid_b[] = { CRAWL(CRAWL_PID, PID_B) };
+    SwitchState s, r1, r2, r;
+
+    switch_boot(&s, QEMU_PBR_FABRIC_PBR1_DRTS);
+    claim_primary(&s);
+    r1 = SWITCH_VIA(&s, pbr1);
+    claim_remote(&r1, PID_A);
+    r2 = SWITCH_VIA(&s, pbr2);
+    claim_remote(&r2, PID_B);
+
+    route(&s, 0, PID_B, PBR0_FPORT1);
+    route(&r1, 0, PID_B, PBR1_FPORT0);
+    route(&r1, 1, PID_B, PBR1_FPORT2);
+    r = SWITCH_VIA(&s, pid_b);
+    check_identify_sn(&r, PBR2_SN);
+
+    switch_shutdown(&s);
 }
 
 /* A PBR link is part of the topology, which is fixed at startup */
@@ -4995,6 +5268,14 @@ int main(int argc, char **argv)
     qtest_add_func("/cxl/pbr/crawl/identify-switch-device",
                    test_pbr_crawl_identify_switch_device);
     qtest_add_func("/cxl/pbr/crawl/promote", test_pbr_crawl_promote);
+    qtest_add_func("/cxl/pbr/crawl/pid", test_pbr_crawl_pid);
+    qtest_add_func("/cxl/pbr/crawl/pid-hops", test_pbr_crawl_pid_hops);
+    qtest_add_func("/cxl/pbr/crawl/pid-edge", test_pbr_crawl_pid_edge);
+    qtest_add_func("/cxl/pbr/crawl/pid-rgt", test_pbr_crawl_pid_rgt);
+    qtest_add_func("/cxl/pbr/crawl/pid-port-drt",
+                   test_pbr_crawl_pid_port_drt);
+    qtest_add_func("/cxl/pbr/crawl/pid-peer-drt",
+                   test_pbr_crawl_pid_peer_drt);
     qtest_add_func("/cxl/pbr/pbr/mailbox-no-hotplug",
                    test_pbr_mailbox_no_hotplug);
     qtest_add_func("/cxl/pbr/pbr/mailbox-unplug", test_pbr_mailbox_unplug);

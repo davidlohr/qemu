@@ -1,0 +1,8 @@
+# See docs/devel/tracing.rst for syntax documentation.
+#
+# SPDX-License-Identifier: GPL-2.0-or-later
+
+# cxl-mailbox-utils.c
+cxl_pbr_crawl_out_hop(const char *sw, uint16_t dpid, uint8_t port, const char *peer, uint8_t peer_port) "%s: DPID 0x%03x out port %u to %s port %u"
+cxl_pbr_crawl_out_reached(const char *sw, uint16_t dpid) "%s: DPID 0x%03x reached"
+cxl_pbr_crawl_out_drop(const char *sw, uint16_t dpid, const char *why) "%s: DPID 0x%03x dropped: %s"
