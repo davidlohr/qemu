@@ -19,6 +19,7 @@
 
 /* cxl-upstream and cxl-type3 */
 #define USP_VENDOR_ID       0x19e5
+#define USP_DEVICE_ID       0xa128
 #define USP_SN              0x1234
 #define T3_VENDOR_ID        0x8086
 #define T3_SN               0x3
@@ -211,6 +212,28 @@ static void get_port_state(SwitchState *s, uint8_t port, uint8_t *info)
     memcpy(info, out + 4, 0x10);
 }
 
+/*
+ * The request of Get Physical Port State is Number of Ports, then as
+ * many port IDs (CXL r4.0 Table 7-19): one of another length is Invalid
+ * Payload Length, a shorter one included, whose port IDs are not there.
+ */
+static void check_port_state_length(SwitchState *s)
+{
+    uint8_t in[64] = { 63 };
+
+    g_assert_cmphex(cxl_mbox_cmd(&s->mb, CXL_OP_GET_PHYSICAL_PORT_STATE,
+                                 in, 1, NULL, NULL),
+                    ==, CXL_MBOX_RC_INVALID_PAYLOAD_LEN);
+    in[0] = 2;
+    g_assert_cmphex(cxl_mbox_cmd(&s->mb, CXL_OP_GET_PHYSICAL_PORT_STATE,
+                                 in, 2, NULL, NULL),
+                    ==, CXL_MBOX_RC_INVALID_PAYLOAD_LEN);
+    in[0] = 1;
+    g_assert_cmphex(cxl_mbox_cmd(&s->mb, CXL_OP_GET_PHYSICAL_PORT_STATE,
+                                 in, 3, NULL, NULL),
+                    ==, CXL_MBOX_RC_INVALID_PAYLOAD_LEN);
+}
+
 /* Table 7-21 */
 #define PORT_STATE_DSP                  0x3
 #define PORT_STATE_USP                  0x4
@@ -234,6 +257,7 @@ static void test_hbr_port_state(const void *data)
         g_assert_cmphex(info[0x1] & PORT_GAE_SUPPORT, ==, 0);
         g_assert_cmphex(info[0x5] & PORT_SUPPORTS_PBR, ==, 0);
     }
+    check_port_state_length(&s);
 
     switch_shutdown(&s);
 }
@@ -636,6 +660,18 @@ static void test_pbr_switch_create(void)
                                   "rgt-size"), ==, 256);
     g_assert_cmpuint(qom_get_uint(qts, "/machine/peripheral/pbr1",
                                   "host-pids"), ==, 1);
+    /*
+     * The PCIe IDs Identify reports on a CCI of the switch that is not a
+     * function of its upstream port: by default those of the upstream port
+     */
+    g_assert_cmphex(qom_get_uint(qts, "/machine/peripheral/pbr1", "vid"),
+                    ==, USP_VENDOR_ID);
+    g_assert_cmphex(qom_get_uint(qts, "/machine/peripheral/pbr1", "did"),
+                    ==, USP_DEVICE_ID);
+    g_assert_cmphex(qom_get_uint(qts, "/machine/peripheral/pbr1", "ssvid"),
+                    ==, 0);
+    g_assert_cmphex(qom_get_uint(qts, "/machine/peripheral/pbr1", "ssid"),
+                    ==, 0);
 
     qtest_quit(qts);
 }
@@ -3162,6 +3198,7 @@ static void check_pbr_port_state(const char *cmdline, bool usp_flit)
                     usp_flit ? PORT_SUPPORTS_256B : 0);
     g_assert_cmphex(info[0x5] & PORT_SUPPORTS_PBR, ==,
                     usp_flit ? PORT_SUPPORTS_PBR : 0);
+    check_port_state_length(&s);
 
     switch_shutdown(&s);
 }

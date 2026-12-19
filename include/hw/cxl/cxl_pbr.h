@@ -194,6 +194,14 @@ struct CXLPBRSwitch {
 
     /*< public >*/
     uint64_t sn;
+    /*
+     * The PCIe IDs that Identify reports on a CCI of the switch that is
+     * not a function of its upstream port (CXL r4.0 Table 8-216)
+     */
+    uint16_t vid;
+    uint16_t did;
+    uint16_t ssvid;
+    uint16_t ssid;
     uint8_t num_drts;
     uint8_t num_rgts;
     uint16_t rgt_size;

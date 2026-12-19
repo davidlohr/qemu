@@ -27,17 +27,16 @@
 #define UI64_NULL (~0ULL)
 
 /*
- * Check that @usp may be an upstream port of the PBR switch @s: a PBR USP
- * may be connected only to a host root port (CXL r4.0 Section 7.7.5).
- * Only one VCS is modeled, so the switch has a single upstream port.
- */
-/*
  * The PBR switch hosting @cci, NULL if the device hosting it is not a PBR
  * switch. The CCI of a Switch Mailbox CCI function is hosted by the
- * upstream port it targets.
+ * upstream port it targets, and a CCI that is no function of the switch
+ * by the switch itself.
  */
 CXLPBRSwitch *cxl_pbr_switch_from_cci(CXLCCI *cci)
 {
+    if (object_dynamic_cast(OBJECT(cci->d), TYPE_CXL_PBR_SWITCH)) {
+        return CXL_PBR_SWITCH(cci->d);
+    }
     if (object_dynamic_cast(OBJECT(cci->d), TYPE_CXL_USP)) {
         return CXL_USP(cci->d)->pbr;
     }
@@ -45,6 +44,11 @@ CXLPBRSwitch *cxl_pbr_switch_from_cci(CXLCCI *cci)
     return NULL;
 }
 
+/*
+ * Check that @usp may be an upstream port of the PBR switch @s: a PBR USP
+ * may be connected only to a host root port (CXL r4.0 Section 7.7.5).
+ * Only one VCS is modeled, so the switch has a single upstream port.
+ */
 bool cxl_pbr_switch_check_usp(CXLPBRSwitch *s, PCIDevice *usp, Error **errp)
 {
     PCIDevice *parent = pci_bridge_get_device(pci_get_bus(usp));
@@ -467,6 +471,14 @@ static const VMStateDescription vmstate_cxl_pbr_switch = {
 
 static const Property cxl_pbr_switch_props[] = {
     DEFINE_PROP_UINT64("sn", CXLPBRSwitch, sn, UI64_NULL),
+    /*
+     * By default the IDs that Identify reports on the Switch Mailbox CCI,
+     * those of the upstream port (hw/pci-bridge/cxl_upstream.c)
+     */
+    DEFINE_PROP_UINT16("vid", CXLPBRSwitch, vid, 0x19e5),
+    DEFINE_PROP_UINT16("did", CXLPBRSwitch, did, 0xa128),
+    DEFINE_PROP_UINT16("ssvid", CXLPBRSwitch, ssvid, 0),
+    DEFINE_PROP_UINT16("ssid", CXLPBRSwitch, ssid, 0),
     DEFINE_PROP_UINT8("num-drts", CXLPBRSwitch, num_drts, 1),
     DEFINE_PROP_UINT8("num-rgts", CXLPBRSwitch, num_rgts, 0),
     DEFINE_PROP_UINT16("rgt-size", CXLPBRSwitch, rgt_size,

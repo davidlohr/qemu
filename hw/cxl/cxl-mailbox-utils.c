@@ -410,7 +410,68 @@ static CXLRetCode cmd_events_set_interrupt_policy(const struct cxl_cmd *cmd,
     return CXL_MBOX_SUCCESS;
 }
 
-/* CXL r3.1 section 8.2.9.1.1: Identify (Opcode 0001h) */
+/* CXL r4.0 Section 8.2.10.1.1, Table 8-216 */
+typedef struct CXLIdentifyOut {
+    uint16_t pcie_vid;
+    uint16_t pcie_did;
+    uint16_t pcie_subsys_vid;
+    uint16_t pcie_subsys_id;
+    uint64_t sn;
+    uint8_t max_message_size;
+    uint8_t component_type;
+} QEMU_PACKED CXLIdentifyOut;
+QEMU_BUILD_BUG_ON(sizeof(CXLIdentifyOut) != 18);
+
+/* Component Type, Table 8-216 */
+#define CXL_IDENTIFY_SWITCH     0x0
+#define CXL_IDENTIFY_TYPE3      0x3
+
+/*
+ * Fill in the Identify response on @cci. A PBR switch, hosting a CCI that
+ * is no PCI function, has PCIe IDs of its own.
+ */
+static void cxl_cci_fill_identify(CXLCCI *cci, CXLIdentifyOut *out)
+{
+    memset(out, 0, sizeof(*out));
+    if (object_dynamic_cast(OBJECT(cci->d), TYPE_CXL_PBR_SWITCH)) {
+        CXLPBRSwitch *s = CXL_PBR_SWITCH(cci->d);
+
+        stw_le_p(&out->pcie_vid, s->vid);
+        stw_le_p(&out->pcie_did, s->did);
+        stw_le_p(&out->pcie_subsys_vid, s->ssvid);
+        stw_le_p(&out->pcie_subsys_id, s->ssid);
+        stq_le_p(&out->sn, s->sn);
+        out->component_type = CXL_IDENTIFY_SWITCH;
+    } else if (object_dynamic_cast(OBJECT(cci->d), TYPE_CXL_USP)) {
+        PCIDeviceClass *class = PCI_DEVICE_GET_CLASS(cci->d);
+
+        stw_le_p(&out->pcie_vid, class->vendor_id);
+        stw_le_p(&out->pcie_did, class->device_id);
+        stq_le_p(&out->sn, CXL_USP(cci->d)->sn);
+        /* Subsystem info not defined for a USP */
+        out->component_type = CXL_IDENTIFY_SWITCH;
+    } else if (object_dynamic_cast(OBJECT(cci->d), TYPE_CXL_TYPE3)) {
+        PCIDeviceClass *class = PCI_DEVICE_GET_CLASS(cci->d);
+        PCIDevice *pci_dev = PCI_DEVICE(cci->d);
+
+        stw_le_p(&out->pcie_vid, class->vendor_id);
+        stw_le_p(&out->pcie_did, class->device_id);
+        stq_le_p(&out->sn, CXL_TYPE3(cci->d)->sn);
+        /*
+         * We can't always use class->subsystem_vendor_id as
+         * it is not set if the defaults are used.
+         */
+        stw_le_p(&out->pcie_subsys_vid,
+                 pci_get_word(pci_dev->config + PCI_SUBSYSTEM_VENDOR_ID));
+        stw_le_p(&out->pcie_subsys_id,
+                 pci_get_word(pci_dev->config + PCI_SUBSYSTEM_ID));
+        out->component_type = CXL_IDENTIFY_TYPE3;
+    }
+
+    out->max_message_size = (uint8_t)log2(cci->payload_max);
+}
+
+/* CXL r4.0 Section 8.2.10.1.1: Identify (Opcode 0001h) */
 static CXLRetCode cmd_infostat_identify(const struct cxl_cmd *cmd,
                                         uint8_t *payload_in,
                                         size_t len_in,
@@ -418,44 +479,8 @@ static CXLRetCode cmd_infostat_identify(const struct cxl_cmd *cmd,
                                         size_t *len_out,
                                         CXLCCI *cci)
 {
-    PCIDeviceClass *class = PCI_DEVICE_GET_CLASS(cci->d);
-    struct {
-        uint16_t pcie_vid;
-        uint16_t pcie_did;
-        uint16_t pcie_subsys_vid;
-        uint16_t pcie_subsys_id;
-        uint64_t sn;
-        uint8_t max_message_size;
-        uint8_t component_type;
-    } QEMU_PACKED *is_identify;
-    QEMU_BUILD_BUG_ON(sizeof(*is_identify) != 18);
-
-    is_identify = (void *)payload_out;
-    is_identify->pcie_vid = class->vendor_id;
-    is_identify->pcie_did = class->device_id;
-    if (object_dynamic_cast(OBJECT(cci->d), TYPE_CXL_USP)) {
-        is_identify->sn = CXL_USP(cci->d)->sn;
-        /* Subsystem info not defined for a USP */
-        is_identify->pcie_subsys_vid = 0;
-        is_identify->pcie_subsys_id = 0;
-        is_identify->component_type = 0x0; /* Switch */
-    } else if (object_dynamic_cast(OBJECT(cci->d), TYPE_CXL_TYPE3)) {
-        PCIDevice *pci_dev = PCI_DEVICE(cci->d);
-
-        is_identify->sn = CXL_TYPE3(cci->d)->sn;
-        /*
-         * We can't always use class->subsystem_vendor_id as
-         * it is not set if the defaults are used.
-         */
-        is_identify->pcie_subsys_vid =
-            pci_get_word(pci_dev->config + PCI_SUBSYSTEM_VENDOR_ID);
-        is_identify->pcie_subsys_id =
-            pci_get_word(pci_dev->config + PCI_SUBSYSTEM_ID);
-        is_identify->component_type = 0x3; /* Type 3 */
-    }
-
-    is_identify->max_message_size = (uint8_t)log2(cci->payload_max);
-    *len_out = sizeof(*is_identify);
+    cxl_cci_fill_identify(cci, (CXLIdentifyOut *)payload_out);
+    *len_out = sizeof(CXLIdentifyOut);
     return CXL_MBOX_SUCCESS;
 }
 
@@ -516,7 +541,57 @@ static void cxl_set_dsp_active_bm(PCIBus *b, PCIDevice *d,
     }
 }
 
-/* CXL r3.1 Section 7.6.7.1.1: Identify Switch Device (Opcode 5100h) */
+/* CXL r4.0 Section 7.6.7.1.1, Table 7-18 */
+typedef struct CXLIdentifySwitchDeviceOut {
+    uint8_t ingress_port_id;
+    uint8_t rsvd;
+    uint8_t num_physical_ports;
+    uint8_t num_vcss;
+    uint8_t active_port_bitmask[0x20];
+    uint8_t active_vcs_bitmask[0x20];
+    uint16_t total_vppbs;
+    uint16_t bound_vppbs;
+    uint8_t num_hdm_decoders_per_usp;
+} QEMU_PACKED CXLIdentifySwitchDeviceOut;
+QEMU_BUILD_BUG_ON(sizeof(CXLIdentifySwitchDeviceOut) != 0x49);
+
+/*
+ * The ports, VCSs and vPPBs of the PBR switch @s, from the roles of its
+ * physical ports: the switch may have ports that are no PCI device, and
+ * no upstream port at all.
+ */
+static void cxl_pbr_identify_switch_ports(const CXLPBRSwitch *s,
+                                          CXLIdentifySwitchDeviceOut *out)
+{
+    uint16_t vppbs = 0;
+    int port;
+
+    for (port = 0; port < CXL_PBR_MAX_PORTS; port++) {
+        switch (s->port_role[port]) {
+        case CXL_PBR_PORT_HOST_EDGE:
+        case CXL_PBR_PORT_DS_EDGE:
+            vppbs++;
+            break;
+        default:
+            continue;
+        }
+        out->num_physical_ports++;
+        out->active_port_bitmask[port / 8] |= 1 << (port % 8);
+    }
+
+    /*
+     * Number of VCSs is the most the switch supports (Table 7-18): one,
+     * VCS 0, that of the upstream port, active if the switch has one
+     */
+    out->num_vcss = 1;
+    if (s->usp) {
+        out->active_vcs_bitmask[0] = 0x1;
+    }
+    stw_le_p(&out->total_vppbs, vppbs);
+    stw_le_p(&out->bound_vppbs, vppbs);
+}
+
+/* CXL r4.0 Section 7.6.7.1.1: Identify Switch Device (Opcode 5100h) */
 static CXLRetCode cmd_identify_switch_device(const struct cxl_cmd *cmd,
                                              uint8_t *payload_in,
                                              size_t len_in,
@@ -524,30 +599,10 @@ static CXLRetCode cmd_identify_switch_device(const struct cxl_cmd *cmd,
                                              size_t *len_out,
                                              CXLCCI *cci)
 {
-    PCIEPort *usp = PCIE_PORT(cci->d);
-    PCIBus *bus = &PCI_BRIDGE(cci->d)->sec_bus;
-    int num_phys_ports = pcie_count_ds_ports(bus);
+    CXLIdentifySwitchDeviceOut *out = (void *)payload_out;
+    CXLPBRSwitch *pbr = cxl_pbr_switch_from_cci(cci);
 
-    struct cxl_fmapi_ident_switch_dev_resp_pl {
-        uint8_t ingress_port_id;
-        uint8_t rsvd;
-        uint8_t num_physical_ports;
-        uint8_t num_vcss;
-        uint8_t active_port_bitmask[0x20];
-        uint8_t active_vcs_bitmask[0x20];
-        uint16_t total_vppbs;
-        uint16_t bound_vppbs;
-        uint8_t num_hdm_decoders_per_usp;
-    } QEMU_PACKED *out;
-    QEMU_BUILD_BUG_ON(sizeof(*out) != 0x49);
-
-    out = (struct cxl_fmapi_ident_switch_dev_resp_pl *)payload_out;
-    *out = (struct cxl_fmapi_ident_switch_dev_resp_pl) {
-        .num_physical_ports = num_phys_ports + 1, /* 1 USP */
-        .num_vcss = 1, /* Not yet support multiple VCS - potentially tricky */
-        .active_vcs_bitmask[0] = 0x1,
-        .total_vppbs = num_phys_ports + 1,
-        .bound_vppbs = num_phys_ports + 1,
+    *out = (CXLIdentifySwitchDeviceOut) {
         .num_hdm_decoders_per_usp = 4,
     };
 
@@ -559,16 +614,227 @@ static CXLRetCode cmd_identify_switch_device(const struct cxl_cmd *cmd,
         out->ingress_port_id = 0;
     }
 
-    pci_for_each_device_under_bus(bus, cxl_set_dsp_active_bm,
-                                  out->active_port_bitmask);
-    out->active_port_bitmask[usp->port / 8] |= (1 << usp->port % 8);
+    if (pbr) {
+        cxl_pbr_identify_switch_ports(pbr, out);
+    } else {
+        PCIEPort *usp = PCIE_PORT(cci->d);
+        PCIBus *bus = &PCI_BRIDGE(cci->d)->sec_bus;
+        int num_phys_ports = pcie_count_ds_ports(bus);
+
+        out->num_physical_ports = num_phys_ports + 1; /* 1 USP */
+        /* Not yet support multiple VCS - potentially tricky */
+        out->num_vcss = 1;
+        out->active_vcs_bitmask[0] = 0x1;
+        stw_le_p(&out->total_vppbs, num_phys_ports + 1);
+        stw_le_p(&out->bound_vppbs, num_phys_ports + 1);
+        pci_for_each_device_under_bus(bus, cxl_set_dsp_active_bm,
+                                      out->active_port_bitmask);
+        out->active_port_bitmask[usp->port / 8] |= (1 << usp->port % 8);
+    }
 
     *len_out = sizeof(*out);
 
     return CXL_MBOX_SUCCESS;
 }
 
-/* CXL r3.1 Section 7.6.7.1.2: Get Physical Port State (Opcode 5101h) */
+/*
+ * CXL r4.0 Table 7-21: Get Physical Port State Port Information Block
+ * Format
+ */
+typedef struct CXLPortStateInfo {
+    uint8_t port_id;
+    uint8_t config_state;
+    uint8_t connected_device_mode;
+    uint8_t rsv1;
+    uint8_t connected_device_type;
+    uint8_t supported_cxl_mode_bitmask;
+    uint8_t max_link_width;
+    uint8_t negotiated_link_width;
+    uint8_t supported_link_speeds_vector;
+    uint8_t max_link_speed;
+    uint8_t current_link_speed;
+    uint8_t ltssm_state;
+    uint8_t first_lane_num;
+    uint16_t link_state;
+    uint8_t supported_ld_count;
+} QEMU_PACKED CXLPortStateInfo;
+QEMU_BUILD_BUG_ON(sizeof(CXLPortStateInfo) != 0x10);
+
+/* The state of the downstream port @port_dev of a switch */
+static CXLRetCode cxl_port_state_dsp(PCIDevice *port_dev, bool pbr,
+                                     CXLPortStateInfo *port)
+{
+    PCIDevice *ds_dev = pci_bridge_get_sec_bus(PCI_BRIDGE(port_dev))
+        ->devices[0];
+
+    port->config_state = CXL_PORT_CONFIG_STATE_DSP;
+    if (ds_dev) {
+        if (object_dynamic_cast(OBJECT(ds_dev), TYPE_CXL_TYPE3)) {
+            uint16_t lnksta2;
+
+            if (!port_dev->exp.exp_cap) {
+                return CXL_MBOX_INTERNAL_ERROR;
+            }
+
+            lnksta2 = port_dev->config_read(port_dev,
+                          port_dev->exp.exp_cap + PCI_EXP_LNKSTA2,
+                          sizeof(lnksta2));
+
+            /* Assume MLD for now */
+            port->connected_device_type = CXL_PORT_CONNECTED_DEV_TYPE_3_MLD;
+            if (lnksta2 & PCI_EXP_LNKSTA2_FLIT) {
+                port->connected_device_mode =
+                    CXL_PORT_CONNECTED_DEV_MODE_256B;
+            } else {
+                port->connected_device_mode =
+                    CXL_PORT_CONNECTED_DEV_MODE_68B_VH;
+            }
+        } else {
+            port->connected_device_type = CXL_PORT_CONNECTED_DEV_TYPE_PCIE;
+            port->connected_device_mode =
+                CXL_PORT_CONNECTED_DEV_MODE_NOT_CXL_OR_DISCONN;
+        }
+    } else {
+        port->connected_device_type = CXL_PORT_CONNECTED_DEV_TYPE_NONE;
+        port->connected_device_mode =
+            CXL_PORT_CONNECTED_DEV_MODE_NOT_CXL_OR_DISCONN;
+    }
+    /* DSP currently always support modes implemented in QEMU */
+    port->supported_cxl_mode_bitmask = CXL_PORT_SUPPORTS_68B_VH |
+        CXL_PORT_SUPPORTS_256B;
+    /* The ports of a PBR switch are PBR capable */
+    if (pbr) {
+        port->supported_cxl_mode_bitmask |= CXL_PORT_SUPPORTS_PBR;
+    }
+    port->supported_ld_count = 3;
+
+    return CXL_MBOX_SUCCESS;
+}
+
+/* The state of the upstream port @port_dev of a switch */
+static void cxl_port_state_usp(PCIDevice *port_dev, bool pbr,
+                               CXLPortStateInfo *port)
+{
+    CXLUpstreamPort *usp = CXL_USP(port_dev);
+
+    port->config_state = CXL_PORT_CONFIG_STATE_USP;
+    port->connected_device_type = 0; /* Reserved for USP */
+    port->connected_device_mode = 0; /* Reserved for USP */
+    port->supported_cxl_mode_bitmask = CXL_PORT_SUPPORTS_68B_VH |
+        (usp->flitmode ? CXL_PORT_SUPPORTS_256B : 0);
+    /*
+     * PBR Flit mode relies on PCIe Flit mode (CXL r4.0 Section 7.7.11.1,
+     * Table 6-13), so the USP of a PBR switch is PBR capable only if it is
+     * 256B Flit capable. No GAE is modeled, so GAE Support, valid for the
+     * USP of a PBR switch, is 0.
+     */
+    if (pbr && usp->flitmode) {
+        port->supported_cxl_mode_bitmask |= CXL_PORT_SUPPORTS_PBR;
+    }
+}
+
+/*
+ * The link of the switch port @port_dev, from its PCIe Capability, and
+ * the reset state @perst of the port, if it has one
+ */
+static CXLRetCode cxl_port_state_link(PCIDevice *port_dev,
+                                      CXLPhyPortPerst *perst,
+                                      CXLPortStateInfo *port)
+{
+    uint16_t lnkcap, lnkcap2, lnksta;
+
+    /* Information on status of this port in lnksta, lnkcap */
+    if (!port_dev->exp.exp_cap) {
+        return CXL_MBOX_INTERNAL_ERROR;
+    }
+    lnksta = port_dev->config_read(port_dev,
+                                   port_dev->exp.exp_cap + PCI_EXP_LNKSTA,
+                                   sizeof(lnksta));
+    lnkcap = port_dev->config_read(port_dev,
+                                   port_dev->exp.exp_cap + PCI_EXP_LNKCAP,
+                                   sizeof(lnkcap));
+    lnkcap2 = port_dev->config_read(port_dev,
+                                    port_dev->exp.exp_cap + PCI_EXP_LNKCAP2,
+                                    sizeof(lnkcap2));
+
+    port->max_link_width = (lnkcap & PCI_EXP_LNKCAP_MLW) >> 4;
+    port->negotiated_link_width = (lnksta & PCI_EXP_LNKSTA_NLW) >> 4;
+    /* No definition for SLS field in linux/pci_regs.h */
+    port->supported_link_speeds_vector = (lnkcap2 & 0xFE) >> 1;
+    port->max_link_speed = lnkcap & PCI_EXP_LNKCAP_SLS;
+    port->current_link_speed = lnksta & PCI_EXP_LNKSTA_CLS;
+    /* TODO: Track down if we can get the rest of the info */
+    port->ltssm_state = 0x7;
+    port->first_lane_num = 0;
+    stw_le_p(&port->link_state,
+             perst ? CXL_PORT_LINK_STATE_FLAG_PERST_ASSERTED : 0);
+
+    return CXL_MBOX_SUCCESS;
+}
+
+/*
+ * The state of physical port @pn of the PBR switch @s, from the role of
+ * the port: the switch may have ports that are no PCI device, and no
+ * upstream port at all. Invalid Input for a port the switch does not
+ * have.
+ */
+static CXLRetCode cxl_pbr_port_state(CXLPBRSwitch *s, uint8_t pn,
+                                     CXLPortStateInfo *port)
+{
+    PCIDevice *port_dev;
+    CXLPhyPortPerst *perst;
+    CXLRetCode ret;
+
+    switch (s->port_role[pn]) {
+    case CXL_PBR_PORT_HOST_EDGE:
+        port_dev = s->usp;
+        cxl_port_state_usp(port_dev, true, port);
+        perst = &CXL_USP(port_dev)->perst;
+        break;
+    case CXL_PBR_PORT_DS_EDGE:
+        port_dev = pcie_find_port_by_pn(&PCI_BRIDGE(s->usp)->sec_bus, pn);
+        if (!object_dynamic_cast(OBJECT(port_dev), TYPE_CXL_DSP)) {
+            return CXL_MBOX_INTERNAL_ERROR;
+        }
+        ret = cxl_port_state_dsp(port_dev, true, port);
+        if (ret != CXL_MBOX_SUCCESS) {
+            return ret;
+        }
+        perst = cxl_dsp_get_perst(CXL_DSP(port_dev));
+        break;
+    default:
+        return CXL_MBOX_INVALID_INPUT;
+    }
+
+    return cxl_port_state_link(port_dev, perst, port);
+}
+
+/* The state of physical port @pn of the HBR switch of upstream port @usp */
+static CXLRetCode cxl_hbr_port_state(PCIDevice *usp, uint8_t pn,
+                                     CXLPortStateInfo *port)
+{
+    PCIDevice *port_dev = pcie_find_port_by_pn(&PCI_BRIDGE(usp)->sec_bus, pn);
+    CXLPhyPortPerst *perst;
+    CXLRetCode ret;
+
+    if (port_dev) { /* DSP */
+        ret = cxl_port_state_dsp(port_dev, false, port);
+        if (ret != CXL_MBOX_SUCCESS) {
+            return ret;
+        }
+        perst = cxl_dsp_get_perst(CXL_DSP(port_dev));
+    } else if (PCIE_PORT(usp)->port == pn) { /* USP */
+        port_dev = usp;
+        cxl_port_state_usp(port_dev, false, port);
+        perst = &CXL_USP(usp)->perst;
+    } else {
+        return CXL_MBOX_INVALID_INPUT;
+    }
+
+    return cxl_port_state_link(port_dev, perst, port);
+}
+
+/* CXL r4.0 Section 7.6.7.1.2: Get Physical Port State (Opcode 5101h) */
 static CXLRetCode cmd_get_physical_port_state(const struct cxl_cmd *cmd,
                                               uint8_t *payload_in,
                                               size_t len_in,
@@ -576,42 +842,18 @@ static CXLRetCode cmd_get_physical_port_state(const struct cxl_cmd *cmd,
                                               size_t *len_out,
                                               CXLCCI *cci)
 {
-    /* CXL r3.1 Table 7-17: Get Physical Port State Request Payload */
+    /* CXL r4.0 Table 7-19: Get Physical Port State Request Payload */
     struct cxl_fmapi_get_phys_port_state_req_pl {
         uint8_t num_ports;
         uint8_t ports[];
     } QEMU_PACKED *in;
 
-    /*
-     * CXL r3.2 Table 7-19: Get Physical Port State Port Information Block
-     * Format
-     */
-    struct cxl_fmapi_port_state_info_block {
-        uint8_t port_id;
-        uint8_t config_state;
-        uint8_t connected_device_mode;
-        uint8_t rsv1;
-        uint8_t connected_device_type;
-        uint8_t supported_cxl_mode_bitmask;
-        uint8_t max_link_width;
-        uint8_t negotiated_link_width;
-        uint8_t supported_link_speeds_vector;
-        uint8_t max_link_speed;
-        uint8_t current_link_speed;
-        uint8_t ltssm_state;
-        uint8_t first_lane_num;
-        uint16_t link_state;
-        uint8_t supported_ld_count;
-    } QEMU_PACKED;
-
-    /* CXL r3.1 Table 7-18: Get Physical Port State Response Payload */
+    /* CXL r4.0 Table 7-20: Get Physical Port State Response Payload */
     struct cxl_fmapi_get_phys_port_state_resp_pl {
         uint8_t num_ports;
         uint8_t rsv1[3];
-        struct cxl_fmapi_port_state_info_block ports[];
+        CXLPortStateInfo ports[];
     } QEMU_PACKED *out;
-    PCIBus *bus = &PCI_BRIDGE(cci->d)->sec_bus;
-    PCIEPort *usp = PCIE_PORT(cci->d);
     CXLPBRSwitch *pbr = cxl_pbr_switch_from_cci(cci);
     size_t pl_size;
     int i;
@@ -619,7 +861,9 @@ static CXLRetCode cmd_get_physical_port_state(const struct cxl_cmd *cmd,
     in = (struct cxl_fmapi_get_phys_port_state_req_pl *)payload_in;
     out = (struct cxl_fmapi_get_phys_port_state_resp_pl *)payload_out;
 
-    if (len_in < sizeof(*in)) {
+    /* Number of Ports, then as many port IDs (Table 7-19) */
+    if (len_in < sizeof(*in) ||
+        len_in != sizeof(*in) + in->num_ports * sizeof(in->ports[0])) {
         return CXL_MBOX_INVALID_PAYLOAD_LENGTH;
     }
     /* Check if what was requested can fit */
@@ -631,108 +875,19 @@ static CXLRetCode cmd_get_physical_port_state(const struct cxl_cmd *cmd,
     out->num_ports = in->num_ports;
 
     for (i = 0; i < in->num_ports; i++) {
-        struct cxl_fmapi_port_state_info_block *port;
-        /* First try to match on downstream port */
-        PCIDevice *port_dev;
-        CXLPhyPortPerst *perst;
-        uint16_t lnkcap, lnkcap2, lnksta;
+        CXLPortStateInfo *port = &out->ports[i];
+        CXLRetCode ret;
 
-        port = &out->ports[i];
-
-        port_dev = pcie_find_port_by_pn(bus, in->ports[i]);
-        if (port_dev) { /* DSP */
-            PCIDevice *ds_dev = pci_bridge_get_sec_bus(PCI_BRIDGE(port_dev))
-                ->devices[0];
-            port->config_state = CXL_PORT_CONFIG_STATE_DSP;
-            if (ds_dev) {
-                if (object_dynamic_cast(OBJECT(ds_dev), TYPE_CXL_TYPE3)) {
-                    uint16_t lnksta2;
-
-                    if (!port_dev->exp.exp_cap) {
-                        return CXL_MBOX_INTERNAL_ERROR;
-                    }
-
-                    lnksta2 = port_dev->config_read(port_dev,
-                                  port_dev->exp.exp_cap + PCI_EXP_LNKSTA2,
-                                  sizeof(lnksta2));
-
-                    /* Assume MLD for now */
-                    port->connected_device_type =
-                        CXL_PORT_CONNECTED_DEV_TYPE_3_MLD;
-                    if (lnksta2 & PCI_EXP_LNKSTA2_FLIT) {
-                        port->connected_device_mode =
-                            CXL_PORT_CONNECTED_DEV_MODE_256B;
-                    } else {
-                        port->connected_device_mode =
-                            CXL_PORT_CONNECTED_DEV_MODE_68B_VH;
-                    }
-                } else {
-                    port->connected_device_type =
-                        CXL_PORT_CONNECTED_DEV_TYPE_PCIE;
-                    port->connected_device_mode =
-                        CXL_PORT_CONNECTED_DEV_MODE_NOT_CXL_OR_DISCONN;
-
-                }
-            } else {
-                port->connected_device_type = CXL_PORT_CONNECTED_DEV_TYPE_NONE;
-                port->connected_device_mode =
-                    CXL_PORT_CONNECTED_DEV_MODE_NOT_CXL_OR_DISCONN;
-            }
-            /* DSP currently always support modes implemented in QEMU */
-            port->supported_cxl_mode_bitmask = CXL_PORT_SUPPORTS_68B_VH |
-                CXL_PORT_SUPPORTS_256B;
-            /* The ports of a PBR switch are PBR capable */
-            if (pbr) {
-                port->supported_cxl_mode_bitmask |= CXL_PORT_SUPPORTS_PBR;
-            }
-            port->supported_ld_count = 3;
-            perst = cxl_dsp_get_perst(CXL_DSP(port_dev));
-        } else if (usp->port == in->ports[i]) { /* USP */
-            port_dev = PCI_DEVICE(usp);
-            port->config_state = CXL_PORT_CONFIG_STATE_USP;
-            port->connected_device_type = 0; /* Reserved for USP */
-            port->connected_device_mode = 0; /* Reserved for USP */
-            port->supported_cxl_mode_bitmask = CXL_PORT_SUPPORTS_68B_VH |
-                (CXL_USP(usp)->flitmode ? CXL_PORT_SUPPORTS_256B : 0);
-            /*
-             * PBR Flit mode relies on PCIe Flit mode (CXL r4.0 Section
-             * 7.7.11.1, Table 6-13), so the USP of a PBR switch is PBR
-             * capable only if it is 256B Flit capable. No GAE is modeled,
-             * so GAE Support, valid for the USP of a PBR switch, is 0.
-             */
-            if (pbr && CXL_USP(usp)->flitmode) {
-                port->supported_cxl_mode_bitmask |= CXL_PORT_SUPPORTS_PBR;
-            }
-            perst = &CXL_USP(usp)->perst;
+        memset(port, 0, sizeof(*port));
+        if (pbr) {
+            ret = cxl_pbr_port_state(pbr, in->ports[i], port);
         } else {
-            return CXL_MBOX_INVALID_INPUT;
+            ret = cxl_hbr_port_state(PCI_DEVICE(cci->d), in->ports[i], port);
         }
-
+        if (ret != CXL_MBOX_SUCCESS) {
+            return ret;
+        }
         port->port_id = in->ports[i];
-        /* Information on status of this port in lnksta, lnkcap */
-        if (!port_dev->exp.exp_cap) {
-            return CXL_MBOX_INTERNAL_ERROR;
-        }
-        lnksta = port_dev->config_read(port_dev,
-                                       port_dev->exp.exp_cap + PCI_EXP_LNKSTA,
-                                       sizeof(lnksta));
-        lnkcap = port_dev->config_read(port_dev,
-                                       port_dev->exp.exp_cap + PCI_EXP_LNKCAP,
-                                       sizeof(lnkcap));
-        lnkcap2 = port_dev->config_read(port_dev,
-                                        port_dev->exp.exp_cap + PCI_EXP_LNKCAP2,
-                                        sizeof(lnkcap2));
-
-        port->max_link_width = (lnkcap & PCI_EXP_LNKCAP_MLW) >> 4;
-        port->negotiated_link_width = (lnksta & PCI_EXP_LNKSTA_NLW) >> 4;
-        /* No definition for SLS field in linux/pci_regs.h */
-        port->supported_link_speeds_vector = (lnkcap2 & 0xFE) >> 1;
-        port->max_link_speed = lnkcap & PCI_EXP_LNKCAP_SLS;
-        port->current_link_speed = lnksta & PCI_EXP_LNKSTA_CLS;
-        /* TODO: Track down if we can get the rest of the info */
-        port->ltssm_state = 0x7;
-        port->first_lane_num = 0;
-        port->link_state = perst ? CXL_PORT_LINK_STATE_FLAG_PERST_ASSERTED : 0;
     }
 
     pl_size = sizeof(*out) + sizeof(*out->ports) * in->num_ports;
