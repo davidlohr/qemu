@@ -149,6 +149,41 @@ typedef struct CXLPBRTarget {
     uint16_t pid[CXL_PBR_MAX_HOST_PIDS];
 } CXLPBRTarget;
 
+/* A DPID Routing Table has an entry per DPID (CXL r4.0 Section 7.7.6.3) */
+#define CXL_PBR_DRT_ENTRIES 4096
+
+/* Entry Type of a DRT entry, CXL r4.0 Section 7.7.13.9, Table 7-133 */
+#define CXL_PBR_DRT_INVALID                 0x0
+#define CXL_PBR_DRT_PORT                    0x1
+#define CXL_PBR_DRT_RGT                     0x2
+
+/*
+ * A DRT entry, as in CXL r4.0 Table 7-133: its Entry Type, and its
+ * Routing Target, a physical port number or an RGT entry index. Bytes
+ * only, so that the tables migrate as they are.
+ */
+typedef struct CXLPBRDRTEntry {
+    uint8_t type;
+    uint8_t target;
+} CXLPBRDRTEntry;
+
+/* An RGT entry lists up to eight egress ports (CXL r4.0 Table 7-137) */
+#define CXL_PBR_RGT_PORTS 8
+
+/*
+ * An RGT entry, bytes 0h to 9h of CXL r4.0 Table 7-137: the egress
+ * ports, Highest Valid Entry and Highest Primary Entry, and Dynamic
+ * Routing Mode and Mix Setting.
+ */
+typedef struct CXLPBRRGTEntry {
+    uint8_t egress[CXL_PBR_RGT_PORTS];
+    uint8_t valid_primary;
+    uint8_t mode_mix;
+} CXLPBRRGTEntry;
+
+/* Associated RGT Index of a DRT that has no RGT */
+#define CXL_PBR_RGT_NONE 0xff
+
 /* A PBR switch, a cxl-pbr-component */
 #define TYPE_CXL_PBR_SWITCH "cxl-pbr-switch"
 OBJECT_DECLARE_SIMPLE_TYPE(CXLPBRSwitch, CXL_PBR_SWITCH)
@@ -169,8 +204,27 @@ struct CXLPBRSwitch {
      * where CXL r4.0 Table 8-397 prohibits it.
      */
     bool x_mailbox_fmapi;
+    /*
+     * Test only: the DRT that each physical port uses, by port number, as
+     * a list of DRT indices separated by ':', DRT 0 for the ports past the
+     * end of the list. No command sets it (CXL r4.0 Section 7.7.13.8 only
+     * reports it). Parsed into port_drt at realize.
+     */
+    char *x_port_drt;
+    uint16_t num_port_drt;
+    uint8_t port_drt[CXL_PBR_MAX_PORTS];
 
     CXLPBRComponentState comp;
+    /*
+     * The routing tables, FM-programmed state: num_drts DRTs of
+     * CXL_PBR_DRT_ENTRIES entries, then num_rgts RGTs of rgt_size entries,
+     * as CXLPBRDRTEntry and CXLPBRRGTEntry. Byte buffers, with their sizes
+     * in bytes, for migration.
+     */
+    uint8_t *drt;
+    uint32_t drt_bytes;
+    uint8_t *rgt;
+    uint32_t rgt_bytes;
     /* The upstream port of the switch's one VCS, NULL until it is realized */
     PCIDevice *usp;
 
@@ -190,5 +244,9 @@ CXLPBRSwitch *cxl_pbr_switch_from_cci(CXLCCI *cci);
 bool cxl_pbr_switch_check_usp(CXLPBRSwitch *s, PCIDevice *usp, Error **errp);
 void cxl_pbr_switch_del_usp(CXLPBRSwitch *s, PCIDevice *usp);
 bool cxl_pbr_switch_target_has_pid(const CXLPBRSwitch *s, uint16_t pid);
+CXLPBRDRTEntry *cxl_pbr_switch_drt(CXLPBRSwitch *s, uint8_t drt);
+CXLPBRRGTEntry *cxl_pbr_switch_rgt(CXLPBRSwitch *s, uint8_t rgt);
+uint8_t cxl_pbr_switch_port_drt(const CXLPBRSwitch *s, uint8_t port);
+uint8_t cxl_pbr_switch_drt_rgt(const CXLPBRSwitch *s, uint8_t drt);
 
 #endif /* CXL_PBR_H */

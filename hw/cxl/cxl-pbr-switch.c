@@ -12,6 +12,7 @@
 #include "qapi/error.h"
 #include "qemu/error-report.h"
 #include "qemu/host-utils.h"
+#include "qemu/cutils.h"
 #include "qemu/module.h"
 #include "migration/vmstate.h"
 #include "hw/core/qdev-properties.h"
@@ -115,6 +116,48 @@ bool cxl_pbr_switch_target_has_pid(const CXLPBRSwitch *s, uint16_t pid)
     return false;
 }
 
+/* The entries of DRT @drt of the switch */
+CXLPBRDRTEntry *cxl_pbr_switch_drt(CXLPBRSwitch *s, uint8_t drt)
+{
+    assert(drt < s->num_drts);
+    return (CXLPBRDRTEntry *)s->drt + drt * CXL_PBR_DRT_ENTRIES;
+}
+
+/* The entries of RGT @rgt of the switch */
+CXLPBRRGTEntry *cxl_pbr_switch_rgt(CXLPBRSwitch *s, uint8_t rgt)
+{
+    assert(rgt < s->num_rgts);
+    return (CXLPBRRGTEntry *)s->rgt + rgt * s->rgt_size;
+}
+
+/*
+ * The DRT used by physical port @port. No command sets it, so it is a
+ * property (PBR design, section 17, S14).
+ */
+uint8_t cxl_pbr_switch_port_drt(const CXLPBRSwitch *s, uint8_t port)
+{
+    return port < s->num_port_drt ? s->port_drt[port] : 0;
+}
+
+/*
+ * The RGT used by DRT @drt, the RGT of the same index, or
+ * CXL_PBR_RGT_NONE if there is none. No command sets it (PBR design,
+ * section 17, S14).
+ */
+uint8_t cxl_pbr_switch_drt_rgt(const CXLPBRSwitch *s, uint8_t drt)
+{
+    return drt < s->num_rgts ? drt : CXL_PBR_RGT_NONE;
+}
+
+/* Every DRT entry Invalid, and every RGT entry 0 */
+static void cxl_pbr_switch_reset_tables(CXLPBRSwitch *s)
+{
+    memset(s->drt, 0, s->drt_bytes);
+    if (s->rgt) {
+        memset(s->rgt, 0, s->rgt_bytes);
+    }
+}
+
 typedef struct CXLPBRPortScan {
     CXLPBRSwitch *s;
     /* The device having each physical port number, while scanning */
@@ -209,6 +252,45 @@ static CXLPBRComponentState *cxl_pbr_switch_get_state(Object *obj)
     return &CXL_PBR_SWITCH(obj)->comp;
 }
 
+/*
+ * Parse x-port-drt, the DRT of each physical port, by port number: DRT
+ * indices separated by ':', as a list property could not be set with the
+ * -device options that the ports naming the switch are created after.
+ */
+static bool cxl_pbr_switch_parse_port_drt(CXLPBRSwitch *s, Error **errp)
+{
+    g_auto(GStrv) drts = NULL;
+    unsigned int drt;
+    int i;
+
+    s->num_port_drt = 0;
+    if (!s->x_port_drt) {
+        return true;
+    }
+
+    drts = g_strsplit(s->x_port_drt, ":", -1);
+    if (g_strv_length(drts) > CXL_PBR_MAX_PORTS) {
+        error_setg(errp, "x-port-drt has more than %d ports",
+                   CXL_PBR_MAX_PORTS);
+        return false;
+    }
+    for (i = 0; drts[i]; i++) {
+        if (qemu_strtoui(drts[i], NULL, 0, &drt)) {
+            error_setg(errp, "x-port-drt: '%s' is not a DRT index", drts[i]);
+            return false;
+        }
+        if (drt >= s->num_drts) {
+            error_setg(errp, "x-port-drt: port %d uses DRT %u, but the "
+                       "switch has %u", i, drt, s->num_drts);
+            return false;
+        }
+        s->port_drt[i] = drt;
+    }
+    s->num_port_drt = i;
+
+    return true;
+}
+
 static void cxl_pbr_switch_realize(DeviceState *dev, Error **errp)
 {
     CXLPBRSwitch *s = CXL_PBR_SWITCH(dev);
@@ -234,6 +316,15 @@ static void cxl_pbr_switch_realize(DeviceState *dev, Error **errp)
                    CXL_PBR_MAX_HOST_PIDS);
         return;
     }
+    if (!cxl_pbr_switch_parse_port_drt(s, errp)) {
+        return;
+    }
+
+    /* "A DRT has 4096 entries" (CXL r4.0 Section 7.7.6.3) */
+    s->drt_bytes = s->num_drts * CXL_PBR_DRT_ENTRIES * sizeof(CXLPBRDRTEntry);
+    s->drt = g_malloc0(s->drt_bytes);
+    s->rgt_bytes = s->num_rgts * s->rgt_size * sizeof(CXLPBRRGTEntry);
+    s->rgt = s->rgt_bytes ? g_malloc0(s->rgt_bytes) : NULL;
 
     /*
      * The ports of the switch refer to it, and so are realized after it:
@@ -257,6 +348,10 @@ static void cxl_pbr_switch_unrealize(DeviceState *dev)
 
     qemu_unregister_resettable(OBJECT(dev));
     qemu_remove_machine_init_done_notifier(&s->machine_done);
+    g_free(s->drt);
+    s->drt = NULL;
+    g_free(s->rgt);
+    s->rgt = NULL;
 }
 
 static void cxl_pbr_switch_reset_hold(Object *obj, ResetType type)
@@ -265,6 +360,7 @@ static void cxl_pbr_switch_reset_hold(Object *obj, ResetType type)
 
     cxl_pbr_component_reset(&s->comp);
     cxl_pbr_switch_reset_targets(s);
+    cxl_pbr_switch_reset_tables(s);
 }
 
 static void cxl_pbr_switch_instance_init(Object *obj)
@@ -317,6 +413,42 @@ static const VMStateDescription vmstate_cxl_pbr_switch_targets = {
     },
 };
 
+/* Sent only once the FM has set an entry of a DRT or an RGT */
+static bool cxl_pbr_switch_tables_needed(void *opaque)
+{
+    CXLPBRSwitch *s = opaque;
+
+    return !buffer_is_zero(s->drt, s->drt_bytes) ||
+        (s->rgt && !buffer_is_zero(s->rgt, s->rgt_bytes));
+}
+
+static bool cxl_pbr_switch_has_rgts(void *opaque, int version_id)
+{
+    return CXL_PBR_SWITCH(opaque)->num_rgts;
+}
+
+/*
+ * The tables are allocated at realize, as large as the properties make
+ * them, which must be the same on the destination. Which DRT each port
+ * uses, and which RGT each DRT uses, follow from the properties, and are
+ * not migrated.
+ */
+static const VMStateDescription vmstate_cxl_pbr_switch_tables = {
+    .name = TYPE_CXL_PBR_SWITCH "/tables",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .needed = cxl_pbr_switch_tables_needed,
+    .fields = (const VMStateField[]) {
+        VMSTATE_UINT8_EQUAL(num_drts, CXLPBRSwitch),
+        VMSTATE_UINT8_EQUAL(num_rgts, CXLPBRSwitch),
+        VMSTATE_UINT16_EQUAL(rgt_size, CXLPBRSwitch),
+        VMSTATE_VBUFFER_UINT32(drt, CXLPBRSwitch, 1, NULL, drt_bytes),
+        VMSTATE_VBUFFER_UINT32(rgt, CXLPBRSwitch, 1, cxl_pbr_switch_has_rgts,
+                               rgt_bytes),
+        VMSTATE_END_OF_LIST()
+    },
+};
+
 static const VMStateDescription vmstate_cxl_pbr_switch = {
     .name = TYPE_CXL_PBR_SWITCH,
     .version_id = 1,
@@ -328,6 +460,7 @@ static const VMStateDescription vmstate_cxl_pbr_switch = {
     },
     .subsections = (const VMStateDescription * const []) {
         &vmstate_cxl_pbr_switch_targets,
+        &vmstate_cxl_pbr_switch_tables,
         NULL
     },
 };
@@ -340,6 +473,7 @@ static const Property cxl_pbr_switch_props[] = {
                        CXL_PBR_RGT_MAX_SIZE),
     DEFINE_PROP_UINT8("host-pids", CXLPBRSwitch, host_pids, 1),
     DEFINE_PROP_BOOL("x-mailbox-fmapi", CXLPBRSwitch, x_mailbox_fmapi, false),
+    DEFINE_PROP_STRING("x-port-drt", CXLPBRSwitch, x_port_drt),
 };
 
 static void cxl_pbr_switch_class_init(ObjectClass *oc, const void *data)

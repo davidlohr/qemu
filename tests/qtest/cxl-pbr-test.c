@@ -2363,6 +2363,15 @@ static const BadConfig bad_configs[] = {
         "-device cxl-pbr-switch,id=pbr0,host-pids=9",
         "*host-pids must be between 1 and 8*",
     }, {
+        /* x-port-drt names DRTs the switch has */
+        "x-port-drt-no-drt",
+        "-device cxl-pbr-switch,id=pbr0,num-drts=2,x-port-drt=0:2",
+        "*x-port-drt: port 1 uses DRT 2, but the switch has 2*",
+    }, {
+        "x-port-drt-not-a-drt",
+        "-device cxl-pbr-switch,id=pbr0,num-drts=2,x-port-drt=0::1",
+        "*x-port-drt: '' is not a DRT index*",
+    }, {
         /* The physical ports of a switch have one number each */
         "port-number-usp-dsp",
         QEMU_PBR_SWITCH " "
@@ -2387,6 +2396,24 @@ static void test_hbr_port_number_twice(void)
     qtest_quit(qtest_init(QEMU_HBR_SWITCH " "
                           "-device cxl-downstream,id=dsp2,bus=us0,port=1,"
                           "chassis=0,slot=6"));
+}
+
+/* x-port-drt lists a DRT for each physical port, of which there are 256 */
+static BadConfig *bad_config_port_drt_too_long(void)
+{
+    BadConfig *c = g_new0(BadConfig, 1);
+    GString *cmdline = g_string_new("-device cxl-pbr-switch,id=pbr0,"
+                                    "x-port-drt=0");
+    int i;
+
+    for (i = 1; i < 257; i++) {
+        g_string_append(cmdline, ":0");
+    }
+
+    c->name = "x-port-drt-too-long";
+    c->cmdline = g_string_free(cmdline, false);
+    c->err = "*x-port-drt has more than 256 ports*";
+    return c;
 }
 
 static void test_bad_config(const void *data)
@@ -2619,6 +2646,8 @@ int main(int argc, char **argv)
 
         qtest_add_data_func(path, &bad_configs[i], test_bad_config);
     }
+    qtest_add_data_func("/cxl/pbr/bad-config/x-port-drt-too-long",
+                        bad_config_port_drt_too_long(), test_bad_config);
 
     qtest_add_func("/cxl/pbr/hbr/tunnel-t3-read-cdat-limit",
                    test_hbr_tunnel_t3_read_cdat_limit);
