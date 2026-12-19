@@ -66,4 +66,30 @@ uint16_t cxl_mbox_tunnel(QCXLMbox *mb, uint8_t port, uint16_t opcode,
                          const void *in, size_t inlen,
                          void *out, size_t *outlen, uint16_t *inner_rc);
 
+/*
+ * A tunnelling command that carries a request to another CCI: the Tunnel
+ * Management Command (Opcode 5300h, CXL r4.0 Section 7.6.7.3.1) or Fabric
+ * Crawl Out (Opcode 5701h, Section 7.7.13.2).
+ */
+typedef struct QCXLTunnel {
+    uint16_t opcode;
+    /* Target Type: Tables 7-39 and 7-115 */
+    uint8_t target_type;
+    /* Port or LD ID for 5300h; Target, a port or a PID, for 5701h */
+    uint16_t target;
+} QCXLTunnel;
+
+/*
+ * Send @opcode with the @inlen bytes of @in through the @n tunnelling
+ * commands @via, outermost first, each carrying the next.
+ *
+ * Returns the return code of the first of these commands, or of @opcode,
+ * that did not succeed, or that of @opcode, and sets *@level to its
+ * depth: 0 for the outermost tunnelling command, @n for @opcode. Its
+ * output payload is copied to @out as cxl_mbox_cmd() does.
+ */
+uint16_t cxl_mbox_tunnel_via(QCXLMbox *mb, const QCXLTunnel *via, int n,
+                             uint16_t opcode, const void *in, size_t inlen,
+                             void *out, size_t *outlen, int *level);
+
 #endif

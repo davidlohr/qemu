@@ -140,13 +140,43 @@
 typedef struct SwitchState {
     QOSState *qs;
     QCXLMbox mb;
+    /*
+     * The tunnelling commands, outermost first, that carry commands from
+     * the mailbox to the switch, when it is not the switch of the mailbox
+     */
+    const QCXLTunnel *via;
+    int nvia;
 } SwitchState;
 
 static void switch_boot(SwitchState *s, const char *cmdline)
 {
+    s->via = NULL;
+    s->nvia = 0;
     s->qs = qtest_pc_boot("%s", cmdline);
     cxl_mbox_init(&s->mb, s->qs->pcibus, SWCCI_VENDOR_ID, SWCCI_DEVICE_ID,
                   SWCCI_BAR);
+}
+
+/*
+ * Send @opcode to the switch @s as cxl_mbox_cmd() does, through the
+ * tunnelling commands of @s if any, which must succeed
+ */
+static uint16_t switch_cmd(SwitchState *s, uint16_t opcode,
+                           const void *in, size_t inlen,
+                           void *out, size_t *outlen)
+{
+    uint16_t rc;
+    int level;
+
+    if (!s->nvia) {
+        return cxl_mbox_cmd(&s->mb, opcode, in, inlen, out, outlen);
+    }
+
+    rc = cxl_mbox_tunnel_via(&s->mb, s->via, s->nvia, opcode, in, inlen,
+                             out, outlen, &level);
+    g_assert_cmpint(level, ==, s->nvia);
+
+    return rc;
 }
 
 static void switch_shutdown(SwitchState *s)
@@ -238,8 +268,8 @@ static void get_port_state(SwitchState *s, uint8_t port, uint8_t *info)
     uint8_t out[4 + 0x10];
     size_t outlen = sizeof(out);
 
-    g_assert_cmphex(cxl_mbox_cmd(&s->mb, CXL_OP_GET_PHYSICAL_PORT_STATE,
-                                 in, sizeof(in), out, &outlen),
+    g_assert_cmphex(switch_cmd(s, CXL_OP_GET_PHYSICAL_PORT_STATE,
+                               in, sizeof(in), out, &outlen),
                     ==, CXL_MBOX_RC_SUCCESS);
     g_assert_cmpuint(outlen, ==, sizeof(out));
     g_assert_cmpuint(out[0], ==, 1);
@@ -535,8 +565,8 @@ static uint16_t read_cdat(SwitchState *s, int port, uint16_t target_pid,
     stq_le_p(in + 0xc, num);
 
     if (port == CDAT_DIRECT) {
-        rc = cxl_mbox_cmd(&s->mb, CXL_OP_READ_CDAT, in, sizeof(in),
-                          out, &outlen);
+        rc = switch_cmd(s, CXL_OP_READ_CDAT, in, sizeof(in),
+                        out, &outlen);
     } else {
         g_assert_cmphex(cxl_mbox_tunnel(&s->mb, port, CXL_OP_READ_CDAT,
                                         in, sizeof(in), out, &outlen, &rc),
@@ -789,8 +819,8 @@ static GArray *get_cel(SwitchState *s)
     uint32_t size;
     int i;
 
-    g_assert_cmphex(cxl_mbox_cmd(&s->mb, CXL_OP_GET_SUPPORTED_LOGS, NULL, 0,
-                                 logs, &outlen), ==, CXL_MBOX_RC_SUCCESS);
+    g_assert_cmphex(switch_cmd(s, CXL_OP_GET_SUPPORTED_LOGS, NULL, 0,
+                               logs, &outlen), ==, CXL_MBOX_RC_SUCCESS);
     g_assert_cmpuint(outlen, ==, sizeof(logs));
     /* The CEL is the one log */
     g_assert_cmpuint(lduw_le_p(logs), ==, 1);
@@ -803,8 +833,8 @@ static GArray *get_cel(SwitchState *s)
     stl_le_p(in + 0x14, size);
     cel = g_malloc0(size);
     outlen = size;
-    g_assert_cmphex(cxl_mbox_cmd(&s->mb, CXL_OP_GET_LOG, in, sizeof(in),
-                                 cel, &outlen), ==, CXL_MBOX_RC_SUCCESS);
+    g_assert_cmphex(switch_cmd(s, CXL_OP_GET_LOG, in, sizeof(in),
+                               cel, &outlen), ==, CXL_MBOX_RC_SUCCESS);
     g_assert_cmpuint(outlen, ==, size);
 
     /* Table 8-233: an Opcode and its Command Effect, 4 bytes each */
@@ -864,7 +894,7 @@ static uint16_t get_log(SwitchState *s, const uint8_t *uuid, uint32_t offset,
     stl_le_p(in + 0x10, offset);
     stl_le_p(in + 0x14, length);
 
-    return cxl_mbox_cmd(&s->mb, CXL_OP_GET_LOG, in, sizeof(in), out, outlen);
+    return switch_cmd(s, CXL_OP_GET_LOG, in, sizeof(in), out, outlen);
 }
 
 /*
@@ -876,8 +906,8 @@ static uint32_t get_cel_size(SwitchState *s)
     uint8_t logs[0x1c];
     size_t outlen = sizeof(logs);
 
-    g_assert_cmphex(cxl_mbox_cmd(&s->mb, CXL_OP_GET_SUPPORTED_LOGS, NULL, 0,
-                                 logs, &outlen), ==, CXL_MBOX_RC_SUCCESS);
+    g_assert_cmphex(switch_cmd(s, CXL_OP_GET_SUPPORTED_LOGS, NULL, 0,
+                               logs, &outlen), ==, CXL_MBOX_RC_SUCCESS);
     g_assert_cmpuint(outlen, ==, sizeof(logs));
     g_assert_cmpuint(lduw_le_p(logs), ==, 1);
     g_assert_cmpmem(logs + 0x8, 0x10, cel_uuid, sizeof(cel_uuid));
@@ -994,8 +1024,8 @@ static void identify_pbr(SwitchState *s, PBRIdentify *id)
     uint8_t out[0x26];
     size_t outlen = sizeof(out);
 
-    g_assert_cmphex(cxl_mbox_cmd(&s->mb, CXL_OP_IDENTIFY_PBR_COMPONENT,
-                                 NULL, 0, out, &outlen),
+    g_assert_cmphex(switch_cmd(s, CXL_OP_IDENTIFY_PBR_COMPONENT,
+                               NULL, 0, out, &outlen),
                     ==, CXL_MBOX_RC_SUCCESS);
     g_assert_cmpuint(outlen, ==, sizeof(out));
     id->pid = lduw_le_p(out + 0x0);
@@ -1132,8 +1162,8 @@ static uint16_t claim(SwitchState *s, uint8_t op, uint16_t fm_pid,
     }
     stw_le_p(in + 0x13, assigned_pid);
 
-    rc = cxl_mbox_cmd(&s->mb, CXL_OP_CLAIM_OWNERSHIP, in, sizeof(in),
-                      out, &outlen);
+    rc = switch_cmd(s, CXL_OP_CLAIM_OWNERSHIP, in, sizeof(in),
+                    out, &outlen);
     if (rc != CXL_MBOX_RC_SUCCESS) {
         return rc;
     }
@@ -1453,26 +1483,26 @@ static void check_gated(SwitchState *s)
     /* Read CDAT of the switch itself, none of it */
     stw_le_p(in + 0x0, CXL_PBR_PID_NONE);
 
-    g_assert_cmphex(cxl_mbox_cmd(&s->mb, CXL_OP_IDENTIFY_SWITCH_DEVICE,
-                                 NULL, 0, NULL, NULL),
+    g_assert_cmphex(switch_cmd(s, CXL_OP_IDENTIFY_SWITCH_DEVICE,
+                               NULL, 0, NULL, NULL),
                     ==, CXL_MBOX_RC_UNSUPPORTED);
-    g_assert_cmphex(cxl_mbox_cmd(&s->mb, CXL_OP_IDENTIFY_SWITCH_DEVICE,
-                                 in, 1, NULL, NULL),
+    g_assert_cmphex(switch_cmd(s, CXL_OP_IDENTIFY_SWITCH_DEVICE,
+                               in, 1, NULL, NULL),
                     ==, CXL_MBOX_RC_UNSUPPORTED);
-    g_assert_cmphex(cxl_mbox_cmd(&s->mb, CXL_OP_GET_TIMESTAMP, NULL, 0,
-                                 NULL, NULL),
+    g_assert_cmphex(switch_cmd(s, CXL_OP_GET_TIMESTAMP, NULL, 0,
+                               NULL, NULL),
                     ==, CXL_MBOX_RC_UNSUPPORTED);
-    g_assert_cmphex(cxl_mbox_cmd(&s->mb, CXL_OP_READ_CDAT, in, sizeof(in),
-                                 NULL, NULL),
+    g_assert_cmphex(switch_cmd(s, CXL_OP_READ_CDAT, in, sizeof(in),
+                               NULL, NULL),
                     ==, CXL_MBOX_RC_UNSUPPORTED);
-    g_assert_cmphex(cxl_mbox_cmd(&s->mb, CXL_OP_READ_CDAT, NULL, 0,
-                                 NULL, NULL),
+    g_assert_cmphex(switch_cmd(s, CXL_OP_READ_CDAT, NULL, 0,
+                               NULL, NULL),
                     ==, CXL_MBOX_RC_UNSUPPORTED);
     /* Nor is the command tunnelled */
     g_assert_cmphex(cxl_mbox_tunnel(&s->mb, 0, CXL_OP_IDENTIFY, NULL, 0,
                                     NULL, NULL, &rc),
                     ==, CXL_MBOX_RC_UNSUPPORTED);
-    g_assert_cmphex(cxl_mbox_cmd(&s->mb, CXL_OP_TUNNEL, in, 1, NULL, NULL),
+    g_assert_cmphex(switch_cmd(s, CXL_OP_TUNNEL, in, 1, NULL, NULL),
                     ==, CXL_MBOX_RC_UNSUPPORTED);
 }
 
@@ -1484,26 +1514,26 @@ static void check_not_gated(SwitchState *s)
 
     stw_le_p(in + 0x0, CXL_PBR_PID_NONE);
 
-    g_assert_cmphex(cxl_mbox_cmd(&s->mb, CXL_OP_IDENTIFY_SWITCH_DEVICE,
-                                 NULL, 0, NULL, NULL),
+    g_assert_cmphex(switch_cmd(s, CXL_OP_IDENTIFY_SWITCH_DEVICE,
+                               NULL, 0, NULL, NULL),
                     ==, CXL_MBOX_RC_SUCCESS);
-    g_assert_cmphex(cxl_mbox_cmd(&s->mb, CXL_OP_IDENTIFY_SWITCH_DEVICE,
-                                 in, 1, NULL, NULL),
+    g_assert_cmphex(switch_cmd(s, CXL_OP_IDENTIFY_SWITCH_DEVICE,
+                               in, 1, NULL, NULL),
                     ==, CXL_MBOX_RC_INVALID_PAYLOAD_LEN);
-    g_assert_cmphex(cxl_mbox_cmd(&s->mb, CXL_OP_GET_TIMESTAMP, NULL, 0,
-                                 NULL, NULL),
+    g_assert_cmphex(switch_cmd(s, CXL_OP_GET_TIMESTAMP, NULL, 0,
+                               NULL, NULL),
                     ==, CXL_MBOX_RC_SUCCESS);
-    g_assert_cmphex(cxl_mbox_cmd(&s->mb, CXL_OP_READ_CDAT, in, sizeof(in),
-                                 NULL, NULL),
+    g_assert_cmphex(switch_cmd(s, CXL_OP_READ_CDAT, in, sizeof(in),
+                               NULL, NULL),
                     ==, CXL_MBOX_RC_SUCCESS);
-    g_assert_cmphex(cxl_mbox_cmd(&s->mb, CXL_OP_READ_CDAT, NULL, 0,
-                                 NULL, NULL),
+    g_assert_cmphex(switch_cmd(s, CXL_OP_READ_CDAT, NULL, 0,
+                               NULL, NULL),
                     ==, CXL_MBOX_RC_INVALID_PAYLOAD_LEN);
     /* An SLD, not a valid target */
     g_assert_cmphex(cxl_mbox_tunnel(&s->mb, 0, CXL_OP_IDENTIFY, NULL, 0,
                                     NULL, NULL, &rc),
                     ==, CXL_MBOX_RC_INVALID_INPUT);
-    g_assert_cmphex(cxl_mbox_cmd(&s->mb, CXL_OP_TUNNEL, in, 1, NULL, NULL),
+    g_assert_cmphex(switch_cmd(s, CXL_OP_TUNNEL, in, 1, NULL, NULL),
                     ==, CXL_MBOX_RC_INVALID_PAYLOAD_LEN);
 }
 
@@ -1864,8 +1894,8 @@ static void check_identify_pbr_switch(SwitchState *s, uint8_t num_drts,
     uint8_t out[0x0c];
     size_t outlen = sizeof(out);
 
-    g_assert_cmphex(cxl_mbox_cmd(&s->mb, CXL_OP_IDENTIFY_PBR_SWITCH, NULL, 0,
-                                 out, &outlen), ==, CXL_MBOX_RC_SUCCESS);
+    g_assert_cmphex(switch_cmd(s, CXL_OP_IDENTIFY_PBR_SWITCH, NULL, 0,
+                               out, &outlen), ==, CXL_MBOX_RC_SUCCESS);
     g_assert_cmpuint(outlen, ==, 0x0c);
     /* GAE Support Map: no GAE in the USP of VCS 0 */
     g_assert_cmphex(ldq_le_p(out + 0x0), ==, 0);
@@ -1939,8 +1969,8 @@ static uint16_t get_pid_targets(SwitchState *s, uint16_t start, uint16_t num,
 
     stw_le_p(in + 0x0, start);
     stw_le_p(in + 0x2, num);
-    rc = cxl_mbox_cmd(&s->mb, CXL_OP_GET_PID_TARGET_LIST, in, sizeof(in),
-                      out, &outlen);
+    rc = switch_cmd(s, CXL_OP_GET_PID_TARGET_LIST, in, sizeof(in),
+                    out, &outlen);
     if (rc != CXL_MBOX_RC_SUCCESS) {
         return rc;
     }
@@ -2117,8 +2147,8 @@ static uint16_t configure_pids(SwitchState *s, uint8_t op,
         e[0x4] = a[i].instance;
     }
 
-    rc = cxl_mbox_cmd(&s->mb, CXL_OP_CONFIGURE_PID_ASSIGNMENT, in, inlen,
-                      NULL, &outlen);
+    rc = switch_cmd(s, CXL_OP_CONFIGURE_PID_ASSIGNMENT, in, inlen,
+                    NULL, &outlen);
     if (rc == CXL_MBOX_RC_SUCCESS) {
         /* No output payload */
         g_assert_cmpuint(outlen, ==, 0);
@@ -2401,7 +2431,7 @@ static void test_pbr_configure_pids_migrate(void)
     };
     g_autofree char *path = NULL;
     g_autofree char *uri = NULL;
-    SwitchState src, dst;
+    SwitchState src = {}, dst = {};
     int fd;
 
     fd = g_file_open_tmp("cxl-pbr-test-XXXXXX", &path, NULL);
@@ -2465,8 +2495,8 @@ static uint16_t get_table_descs(SwitchState *s, uint16_t start, uint16_t num,
 
     stw_le_p(in + 0x0, start);
     stw_le_p(in + 0x2, num);
-    rc = cxl_mbox_cmd(&s->mb, CXL_OP_GET_TABLE_DESCRIPTORS, in, sizeof(in),
-                      out, &outlen);
+    rc = switch_cmd(s, CXL_OP_GET_TABLE_DESCRIPTORS, in, sizeof(in),
+                    out, &outlen);
     if (rc != CXL_MBOX_RC_SUCCESS) {
         return rc;
     }
@@ -2626,7 +2656,7 @@ static uint16_t get_drt(SwitchState *s, uint8_t drt, uint16_t start,
     in[0x0] = drt;
     stw_le_p(in + 0x2, num);
     stw_le_p(in + 0x4, start);
-    rc = cxl_mbox_cmd(&s->mb, CXL_OP_GET_DRT, in, sizeof(in), out, &outlen);
+    rc = switch_cmd(s, CXL_OP_GET_DRT, in, sizeof(in), out, &outlen);
     if (rc != CXL_MBOX_RC_SUCCESS) {
         return rc;
     }
@@ -2671,7 +2701,7 @@ static uint16_t set_drt(SwitchState *s, uint8_t drt, uint16_t start,
         in[6 + 2 * i + 1] = e[i].target;
     }
 
-    rc = cxl_mbox_cmd(&s->mb, CXL_OP_SET_DRT, in, inlen, NULL, &outlen);
+    rc = switch_cmd(s, CXL_OP_SET_DRT, in, inlen, NULL, &outlen);
     if (rc == CXL_MBOX_RC_SUCCESS) {
         /* No output payload */
         g_assert_cmpuint(outlen, ==, 0);
@@ -2914,7 +2944,7 @@ static void test_pbr_drt_migrate(void)
 {
     const DRTEntry drt0[] = { { DRT_RGT, 15 }, { DRT_PORT, 1 } };
     const DRTEntry drt1[] = { { DRT_PORT, 2 } };
-    SwitchState src, dst;
+    SwitchState src = {}, dst = {};
 
     switch_boot(&src, QEMU_PBR_SWITCH_TABLES);
     claim_primary(&src);
@@ -2971,7 +3001,7 @@ static uint16_t get_rgt(SwitchState *s, uint8_t rgt, uint16_t start,
     in[0x0] = rgt;
     stw_le_p(in + 0x2, num);
     stw_le_p(in + 0x4, start);
-    rc = cxl_mbox_cmd(&s->mb, CXL_OP_GET_RGT, in, sizeof(in), out, &outlen);
+    rc = switch_cmd(s, CXL_OP_GET_RGT, in, sizeof(in), out, &outlen);
     if (rc != CXL_MBOX_RC_SUCCESS) {
         return rc;
     }
@@ -3024,7 +3054,7 @@ static uint16_t set_rgt_rsvd(SwitchState *s, uint8_t rgt, uint16_t start,
         stw_le_p(o + 0xa, rsvd);
     }
 
-    rc = cxl_mbox_cmd(&s->mb, CXL_OP_SET_RGT, in, inlen, NULL, &outlen);
+    rc = switch_cmd(s, CXL_OP_SET_RGT, in, inlen, NULL, &outlen);
     if (rc == CXL_MBOX_RC_SUCCESS) {
         /* No output payload */
         g_assert_cmpuint(outlen, ==, 0);
@@ -3211,7 +3241,7 @@ static void test_pbr_rgt_reset(void)
 static void test_pbr_rgt_migrate(void)
 {
     const DRTEntry drt0[] = { { DRT_RGT, 15 } };
-    SwitchState src, dst;
+    SwitchState src = {}, dst = {};
 
     switch_boot(&src, QEMU_PBR_SWITCH_RGTS);
     claim_primary(&src);
@@ -3583,8 +3613,8 @@ static uint16_t get_link_partner(SwitchState *s, const uint8_t *ports,
 
     in[0] = n;
     memcpy(in + 1, ports, n);
-    rc = cxl_mbox_cmd(&s->mb, CXL_OP_GET_PBR_LINK_PARTNER, in, 1 + n,
-                      out, &outlen);
+    rc = switch_cmd(s, CXL_OP_GET_PBR_LINK_PARTNER, in, 1 + n,
+                    out, &outlen);
     if (rc != CXL_MBOX_RC_SUCCESS) {
         return rc;
     }
@@ -3739,7 +3769,7 @@ static void test_pbr_link_partner_live(void)
     const uint8_t port0[] = { PBR0_FPORT1 };
     const uint8_t port1[] = { PBR1_FPORT };
     uint8_t info[LPI_BLOCK_LEN];
-    SwitchState s0, s1;
+    SwitchState s0 = {}, s1 = {};
 
     s0.qs = qtest_pc_boot("%s", QEMU_PBR_TWO_HOSTS);
     s1.qs = s0.qs;
@@ -3815,7 +3845,7 @@ static void test_pbr_link_migrate(void)
         CXL_PBR_PID_NONE, PID_B, CXL_PBR_PID_NONE, PID_A, PID_A,
     };
     uint16_t pid[5];
-    SwitchState src, dst;
+    SwitchState src = {}, dst = {};
 
     switch_boot(&src, QEMU_PBR_FABRIC(""));
     claim_primary(&src);

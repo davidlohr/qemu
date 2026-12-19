@@ -202,3 +202,113 @@ uint16_t cxl_mbox_tunnel(QCXLMbox *mb, uint8_t port, uint16_t opcode,
 
     return rc;
 }
+
+#define CXL_OP_TUNNEL                   0x5300
+#define CXL_OP_FABRIC_CRAWL_OUT         0x5701
+
+/* A CCI request message for @opcode with @in (CXL r4.0 Table 7-16) */
+static GByteArray *cci_request(uint16_t opcode, const void *in, size_t inlen)
+{
+    GByteArray *msg = g_byte_array_sized_new(CXL_CCI_MSG_HDR_LEN + inlen);
+    uint8_t hdr[CXL_CCI_MSG_HDR_LEN] = { 0 };
+
+    hdr[0] = 0;                 /* Message Category: request */
+    hdr[1] = 0;                 /* Message Tag */
+    stw_le_p(hdr + 3, opcode);
+    st24_le_p(hdr + 5, inlen);
+    g_byte_array_append(msg, hdr, sizeof(hdr));
+    if (inlen) {
+        g_byte_array_append(msg, in, inlen);
+    }
+
+    return msg;
+}
+
+/* The input payload of tunnelling command @t carrying @msg */
+static GByteArray *tunnel_request(const QCXLTunnel *t, GByteArray *msg)
+{
+    GByteArray *in = g_byte_array_new();
+    uint8_t hdr[6] = { 0 };
+
+    switch (t->opcode) {
+    case CXL_OP_TUNNEL:
+        /* CXL r4.0 Table 7-39 */
+        hdr[0] = t->target;
+        hdr[1] = t->target_type;
+        stw_le_p(hdr + 2, msg->len);
+        g_byte_array_append(in, hdr, 4);
+        break;
+    case CXL_OP_FABRIC_CRAWL_OUT:
+        /* CXL r4.0 Table 7-115 */
+        stw_le_p(hdr, t->target);
+        hdr[2] = t->target_type;
+        stw_le_p(hdr + 4, msg->len);
+        g_byte_array_append(in, hdr, 6);
+        break;
+    default:
+        g_assert_not_reached();
+    }
+    g_byte_array_append(in, msg->data, msg->len);
+
+    return in;
+}
+
+uint16_t cxl_mbox_tunnel_via(QCXLMbox *mb, const QCXLTunnel *via, int n,
+                             uint16_t opcode, const void *in, size_t inlen,
+                             void *out, size_t *outlen, int *level)
+{
+    g_autoptr(GByteArray) req = NULL;
+    g_autofree uint8_t *rsp = g_malloc0(mb->payload_max);
+    size_t rsp_len = mb->payload_max;
+    const uint8_t *pl = rsp;
+    size_t pl_len;
+    uint16_t rc;
+    int i;
+
+    g_assert_cmpint(n, >, 0);
+
+    /* From the innermost request out */
+    req = cci_request(opcode, in, inlen);
+    for (i = n - 1; i >= 0; i--) {
+        GByteArray *tin = tunnel_request(&via[i], req);
+
+        g_byte_array_unref(req);
+        if (i == 0) {
+            req = tin;
+            break;
+        }
+        req = cci_request(via[i].opcode, tin->data, tin->len);
+        g_byte_array_unref(tin);
+    }
+
+    rc = cxl_mbox_cmd(mb, via[0].opcode, req->data, req->len, rsp, &rsp_len);
+    pl_len = rsp_len;
+    for (i = 0; rc == 0 && i < n; i++) {
+        uint16_t inner_op = i + 1 < n ? via[i + 1].opcode : opcode;
+        const uint8_t *msg = pl + 4;
+        uint32_t msg_pl_len;
+
+        /* CXL r4.0 Tables 7-40 and 7-116: the response, in a message */
+        g_assert_cmpuint(pl_len, >=, 4 + CXL_CCI_MSG_HDR_LEN);
+        g_assert_cmpuint(lduw_le_p(pl), ==, pl_len - 4);
+        g_assert_cmphex(lduw_le_p(pl + 2), ==, 0);
+        msg_pl_len = lduw_le_p(msg + 5) | (msg[7] & 0x1f) << 16;
+        g_assert_cmpuint(pl_len, ==, 4 + CXL_CCI_MSG_HDR_LEN + msg_pl_len);
+        g_assert_cmpuint(msg[0] & 0xf, ==, 1);  /* Message Category */
+        g_assert_cmphex(lduw_le_p(msg + 3), ==, inner_op);
+
+        rc = lduw_le_p(msg + 8);
+        pl = msg + CXL_CCI_MSG_HDR_LEN;
+        pl_len = msg_pl_len;
+    }
+    *level = i;
+
+    if (outlen) {
+        if (out) {
+            memcpy(out, pl, MIN(pl_len, *outlen));
+        }
+        *outlen = pl_len;
+    }
+
+    return rc;
+}
