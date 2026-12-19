@@ -136,6 +136,8 @@ enum {
         #define GET_DC_REGION_EXTENT_LIST   0x3
         #define INITIATE_DC_ADD             0x4
         #define INITIATE_DC_RELEASE         0x5
+    PBR_SWITCH = 0x57,
+        #define IDENTIFY_PBR_SWITCH         0x0
 };
 
 /* CCI Message Format CXL r3.1 Figure 7-19 */
@@ -2551,6 +2553,49 @@ static CXLRetCode cmd_pbr_read_cdat(const struct cxl_cmd *cmd,
                              cci->payload_max);
 }
 
+/* CXL r4.0 Section 7.7.13.1, Table 7-114 */
+typedef struct CXLPBRIdentifySwitchOut {
+    uint64_t gae_support_map;
+    uint8_t num_drts;
+    uint8_t num_rgts;
+    uint8_t rsvd;
+    uint8_t routing_modes;
+} QEMU_PACKED CXLPBRIdentifySwitchOut;
+QEMU_BUILD_BUG_ON(sizeof(CXLPBRIdentifySwitchOut) != 0x0c);
+
+/* Byte Bh of Table 7-114: dynamic routing modes supported */
+#define CXL_PBR_ROUTING_MODE_RANDOM BIT(0)
+
+/* CXL r4.0 Section 7.7.13.1: Identify PBR Switch (Opcode 5700h) */
+static CXLRetCode cmd_pbr_identify_switch(const struct cxl_cmd *cmd,
+                                          uint8_t *payload_in, size_t len_in,
+                                          uint8_t *payload_out,
+                                          size_t *len_out, CXLCCI *cci)
+{
+    CXLPBRIdentifySwitchOut *out = (void *)payload_out;
+    CXLPBRSwitch *s = cxl_pbr_switch_from_cci(cci);
+
+    if (!s) {
+        return CXL_MBOX_UNSUPPORTED;
+    }
+
+    /*
+     * No GAE is modeled, in the USP of any VCS. The routing tables are
+     * only stored: "PBR switches that implement RGTs shall support at
+     * least one of the three architected dynamic routing modes" (Section
+     * 7.7.6.3), and of those, Random is the one reported.
+     */
+    memset(out, 0, sizeof(*out));
+    out->num_drts = s->num_drts;
+    out->num_rgts = s->num_rgts;
+    if (s->num_rgts) {
+        out->routing_modes = CXL_PBR_ROUTING_MODE_RANDOM;
+    }
+
+    *len_out = sizeof(*out);
+    return CXL_MBOX_SUCCESS;
+}
+
 /* CXL r3.1 Section 8.2.9.9.1.1: Identify Memory Device (Opcode 4000h) */
 static CXLRetCode cmd_identify_memory_device(const struct cxl_cmd *cmd,
                                              uint8_t *payload_in,
@@ -4958,6 +5003,17 @@ static const struct cxl_cmd cxl_cmd_set_pbr_component[256][256] = {
                                    cmd_pbr_read_cdat, 0x14, 0 },
 };
 
+/*
+ * PBR Switch Command Set, required for PBR switches on their MCTP-based
+ * CCIs and prohibited on a Switch Host Mailbox (CXL r4.0 Section 7.7.13,
+ * Table 8-397). QEMU has no such CCI yet: it is put on the Switch Mailbox
+ * CCI with x-mailbox-fmapi, for testing.
+ */
+static const struct cxl_cmd cxl_cmd_set_pbr_switch[256][256] = {
+    [PBR_SWITCH][IDENTIFY_PBR_SWITCH] = { "PBR_SWITCH_IDENTIFY_PBR_SWITCH",
+                                          cmd_pbr_identify_switch, 0, 0 },
+};
+
 static const struct cxl_cmd cxl_cmd_set_fm_dcd[256][256] = {
     [FMAPI_DCD_MGMT][GET_DCD_INFO] = { "GET_DCD_INFO",
         cmd_fm_get_dcd_info, 0, 0 },
@@ -5235,11 +5291,17 @@ void cxl_add_cci_commands(CXLCCI *cci, const struct cxl_cmd (*cxl_cmd_set)[256],
 void cxl_initialize_mailbox_swcci(CXLCCI *cci, DeviceState *intf,
                                   DeviceState *d, size_t payload_max)
 {
+    CXLPBRSwitch *pbr;
+
     cxl_copy_cci_commands(cci, cxl_cmd_set_sw);
     cci->d = d;
     cci->intf = intf;
     if (cxl_pbr_state_from_cci(cci)) {
         cxl_copy_cci_commands(cci, cxl_cmd_set_pbr_component);
+    }
+    pbr = cxl_pbr_switch_from_cci(cci);
+    if (pbr && pbr->x_mailbox_fmapi) {
+        cxl_copy_cci_commands(cci, cxl_cmd_set_pbr_switch);
     }
     cxl_init_cci(cci, payload_max);
 }

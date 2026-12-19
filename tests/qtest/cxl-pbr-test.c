@@ -63,6 +63,14 @@
     QEMU_PBR_SWITCH_DEV " " QEMU_SWITCH(",pbr-switch=pbr0")
 
 /*
+ * The PBR switch with the PBR Switch Command Set (opcodes 57xxh) on its
+ * Switch Mailbox CCI, for testing, and @sw_opts added to its options.
+ */
+#define QEMU_PBR_SWITCH_FMAPI(sw_opts) \
+    QEMU_PBR_SWITCH_DEV ",x-mailbox-fmapi=on" sw_opts " " \
+    QEMU_SWITCH(",pbr-switch=pbr0")
+
+/*
  * A PBR switch that no port refers to. It is not part of the topology, so
  * the HBR switch tests must pass with it as without it.
  */
@@ -80,6 +88,7 @@
 #define CXL_OP_READ_CDAT                0x0702
 #define CXL_OP_IDENTIFY_SWITCH_DEVICE   0x5100
 #define CXL_OP_TUNNEL                   0x5300
+#define CXL_OP_IDENTIFY_PBR_SWITCH      0x5700
 
 /* CXL r4.0 Table 8-303: PID field value for none assigned or no FM */
 #define CXL_PBR_PID_NONE                0xfff
@@ -255,6 +264,23 @@ static void test_hbr_no_pbr_commands(const void *data)
     g_assert_cmphex(cxl_mbox_cmd(&s.mb, CXL_OP_READ_CDAT,
                                  read_cdat_in, sizeof(read_cdat_in),
                                  NULL, NULL),
+                    ==, CXL_MBOX_RC_UNSUPPORTED);
+
+    switch_shutdown(&s);
+}
+
+/*
+ * The PBR Switch Command Set is "only supported by, and must be supported
+ * by, PBR switches" (CXL r4.0 Section 7.7.13).
+ */
+static void test_hbr_no_pbr_switch_commands(const void *data)
+{
+    SwitchState s;
+
+    switch_boot_config(&s, data);
+
+    g_assert_cmphex(cxl_mbox_cmd(&s.mb, CXL_OP_IDENTIFY_PBR_SWITCH,
+                                 NULL, 0, NULL, NULL),
                     ==, CXL_MBOX_RC_UNSUPPORTED);
 
     switch_shutdown(&s);
@@ -1508,6 +1534,128 @@ static void test_pbr_gate_logs(void)
     switch_shutdown(&s);
 }
 
+/* The PBR Switch Command Set, CXL r4.0 Section 7.7.13 */
+static const uint16_t pbr_switch_ops[] = {
+    CXL_OP_IDENTIFY_PBR_SWITCH,
+};
+
+/*
+ * Without x-mailbox-fmapi, the Switch Mailbox CCI of a PBR switch has no
+ * PBR Switch Command Set, prohibited on a Switch Host Mailbox (CXL r4.0
+ * Table 8-397), even to the primary FM.
+ */
+static void test_pbr_fmapi_off(void)
+{
+    g_autofree uint8_t *cel = NULL;
+    uint32_t size;
+    SwitchState s;
+    int i;
+
+    switch_boot(&s, QEMU_PBR_SWITCH);
+    claim_primary(&s);
+
+    cel = read_cel(&s, &size);
+    for (i = 0; i < ARRAY_SIZE(pbr_switch_ops); i++) {
+        g_assert_cmphex(cxl_mbox_cmd(&s.mb, pbr_switch_ops[i], NULL, 0,
+                                     NULL, NULL),
+                        ==, CXL_MBOX_RC_UNSUPPORTED);
+        g_assert_cmpint(cel_effect(cel, size, pbr_switch_ops[i]), ==, -1);
+    }
+
+    switch_shutdown(&s);
+}
+
+/*
+ * With x-mailbox-fmapi, the PBR Switch Command Set is accepted only from
+ * the primary FM (CXL r4.0 Section 7.7.12.2), and only it sees it in the
+ * CEL, each command with no Command Effect (Section 7.7.13).
+ */
+static void test_pbr_fmapi_gate(void)
+{
+    g_autofree uint8_t *cel = NULL;
+    g_autofree uint8_t *full = NULL;
+    uint32_t size, full_size;
+    SwitchState s;
+    int i;
+
+    switch_boot(&s, QEMU_PBR_SWITCH_FMAPI(""));
+
+    cel = read_cel(&s, &size);
+    g_assert_cmpuint(size, ==, 4 * 5);
+    for (i = 0; i < ARRAY_SIZE(pbr_switch_ops); i++) {
+        g_assert_cmphex(cxl_mbox_cmd(&s.mb, pbr_switch_ops[i], NULL, 0,
+                                     NULL, NULL),
+                        ==, CXL_MBOX_RC_UNSUPPORTED);
+        g_assert_cmpint(cel_effect(cel, size, pbr_switch_ops[i]), ==, -1);
+    }
+
+    claim_primary(&s);
+
+    full = read_cel(&s, &full_size);
+    for (i = 0; i < ARRAY_SIZE(pbr_switch_ops); i++) {
+        g_assert_cmpint(cel_effect(full, full_size, pbr_switch_ops[i]),
+                        ==, 0);
+    }
+
+    switch_shutdown(&s);
+}
+
+/*
+ * CXL r4.0 Section 7.7.13.1: Identify PBR Switch (Opcode 5700h), Table
+ * 7-114. Checks the response against the switch's properties: the
+ * number of DRTs and RGTs, and the Random dynamic routing mode supported
+ * if it has RGTs.
+ */
+static void check_identify_pbr_switch(SwitchState *s, uint8_t num_drts,
+                                      uint8_t num_rgts)
+{
+    uint8_t out[0x0c];
+    size_t outlen = sizeof(out);
+
+    g_assert_cmphex(cxl_mbox_cmd(&s->mb, CXL_OP_IDENTIFY_PBR_SWITCH, NULL, 0,
+                                 out, &outlen), ==, CXL_MBOX_RC_SUCCESS);
+    g_assert_cmpuint(outlen, ==, 0x0c);
+    /* GAE Support Map: no GAE in the USP of VCS 0 */
+    g_assert_cmphex(ldq_le_p(out + 0x0), ==, 0);
+    g_assert_cmpuint(out[0x8], ==, num_drts);
+    g_assert_cmpuint(out[0x9], ==, num_rgts);
+    g_assert_cmphex(out[0xa], ==, 0);
+    g_assert_cmphex(out[0xb], ==, num_rgts ? 0x1 : 0x0);
+}
+
+static void test_pbr_identify_switch(void)
+{
+    uint8_t in[1] = { 0 };
+    SwitchState s;
+
+    switch_boot(&s, QEMU_PBR_SWITCH_FMAPI(""));
+    claim_primary(&s);
+
+    check_identify_pbr_switch(&s, 1, 0);
+    /* No input payload */
+    g_assert_cmphex(cxl_mbox_cmd(&s.mb, CXL_OP_IDENTIFY_PBR_SWITCH,
+                                 in, sizeof(in), NULL, NULL),
+                    ==, CXL_MBOX_RC_INVALID_PAYLOAD_LEN);
+
+    switch_shutdown(&s);
+}
+
+static void test_pbr_identify_switch_tables(void)
+{
+    SwitchState s;
+
+    switch_boot(&s, QEMU_PBR_SWITCH_FMAPI(",num-drts=2,num-rgts=1,"
+                                          "rgt-size=16"));
+    claim_primary(&s);
+    check_identify_pbr_switch(&s, 2, 1);
+    switch_shutdown(&s);
+
+    switch_boot(&s, QEMU_PBR_SWITCH_FMAPI(",num-drts=16,num-rgts=16"));
+    claim_primary(&s);
+    check_identify_pbr_switch(&s, 16, 16);
+    switch_shutdown(&s);
+}
+
 /* Command lines QEMU must refuse to start with */
 typedef struct BadConfig {
     const char *name;
@@ -1805,6 +1953,7 @@ static const struct {
     { "payload-length", test_hbr_payload_length },
     { "timestamp", test_hbr_timestamp },
     { "no-pbr-commands", test_hbr_no_pbr_commands },
+    { "no-pbr-switch-commands", test_hbr_no_pbr_switch_commands },
     { "tunnel", test_hbr_tunnel },
     { "tunnel-t3-identify-pbr", test_hbr_tunnel_t3_identify_pbr },
     { "tunnel-t3-read-cdat", test_hbr_tunnel_t3_read_cdat },
@@ -1880,6 +2029,12 @@ int main(int argc, char **argv)
     qtest_add_func("/cxl/pbr/pbr/gate/ingress-fm-pid",
                    test_pbr_gate_ingress_fm_pid);
     qtest_add_func("/cxl/pbr/pbr/gate/logs", test_pbr_gate_logs);
+    qtest_add_func("/cxl/pbr/pbr/fmapi/off", test_pbr_fmapi_off);
+    qtest_add_func("/cxl/pbr/pbr/fmapi/gate", test_pbr_fmapi_gate);
+    qtest_add_func("/cxl/pbr/pbr/fmapi/identify-switch",
+                   test_pbr_identify_switch);
+    qtest_add_func("/cxl/pbr/pbr/fmapi/identify-switch-tables",
+                   test_pbr_identify_switch_tables);
     qtest_add_func("/cxl/pbr/pbr/mailbox-no-hotplug",
                    test_pbr_mailbox_no_hotplug);
     qtest_add_func("/cxl/pbr/pbr/mailbox-unplug", test_pbr_mailbox_unplug);

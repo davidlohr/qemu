@@ -164,6 +164,11 @@ struct CXLPBRSwitch {
     uint16_t rgt_size;
     /* PIDs that may be assigned to the Host Edge Port */
     uint8_t host_pids;
+    /*
+     * Test only: the PBR Switch Command Set on the Switch Mailbox CCI,
+     * where CXL r4.0 Table 8-397 prohibits it.
+     */
+    bool x_mailbox_fmapi;
 
     CXLPBRComponentState comp;
     /* The upstream port of the switch's one VCS, NULL until it is realized */
@@ -181,6 +186,7 @@ struct CXLPBRSwitch {
     Notifier machine_done;
 };
 
+CXLPBRSwitch *cxl_pbr_switch_from_cci(CXLCCI *cci);
 bool cxl_pbr_switch_check_usp(CXLPBRSwitch *s, PCIDevice *usp, Error **errp);
 void cxl_pbr_switch_del_usp(CXLPBRSwitch *s, PCIDevice *usp);
 

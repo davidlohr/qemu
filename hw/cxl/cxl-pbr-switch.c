@@ -19,6 +19,7 @@
 #include "hw/pci/pcie_port.h"
 #include "hw/cxl/cxl.h"
 #include "hw/cxl/cxl_pbr.h"
+#include "hw/pci-bridge/cxl_upstream_port.h"
 #include "system/reset.h"
 #include "system/system.h"
 
@@ -29,6 +30,20 @@
  * may be connected only to a host root port (CXL r4.0 Section 7.7.5).
  * Only one VCS is modeled, so the switch has a single upstream port.
  */
+/*
+ * The PBR switch hosting @cci, NULL if the device hosting it is not a PBR
+ * switch. The CCI of a Switch Mailbox CCI function is hosted by the
+ * upstream port it targets.
+ */
+CXLPBRSwitch *cxl_pbr_switch_from_cci(CXLCCI *cci)
+{
+    if (object_dynamic_cast(OBJECT(cci->d), TYPE_CXL_USP)) {
+        return CXL_USP(cci->d)->pbr;
+    }
+
+    return NULL;
+}
+
 bool cxl_pbr_switch_check_usp(CXLPBRSwitch *s, PCIDevice *usp, Error **errp)
 {
     PCIDevice *parent = pci_bridge_get_device(pci_get_bus(usp));
@@ -308,6 +323,7 @@ static const Property cxl_pbr_switch_props[] = {
     DEFINE_PROP_UINT16("rgt-size", CXLPBRSwitch, rgt_size,
                        CXL_PBR_RGT_MAX_SIZE),
     DEFINE_PROP_UINT8("host-pids", CXLPBRSwitch, host_pids, 1),
+    DEFINE_PROP_BOOL("x-mailbox-fmapi", CXLPBRSwitch, x_mailbox_fmapi, false),
 };
 
 static void cxl_pbr_switch_class_init(ObjectClass *oc, const void *data)
