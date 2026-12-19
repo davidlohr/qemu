@@ -165,6 +165,18 @@ static void switch_boot(SwitchState *s, const char *cmdline)
 }
 
 /*
+ * As switch_boot(), for a machine with several Switch Mailbox CCIs on
+ * pcie.0: that of the switch is the one at @devfn
+ */
+static void switch_boot_at(SwitchState *s, const char *cmdline, int devfn)
+{
+    s->via = NULL;
+    s->nvia = 0;
+    s->qs = qtest_pc_boot("%s", cmdline);
+    cxl_mbox_init_at(&s->mb, s->qs->pcibus, devfn, SWCCI_BAR);
+}
+
+/*
  * Send @opcode to the switch @s as cxl_mbox_cmd() does, through the
  * tunnelling commands of @s if any, which must succeed
  */
@@ -4759,6 +4771,44 @@ static void test_pbr_crawl_pid_peer_drt(void)
 #define TARGET_VCS1_USP                 3
 #define TARGET_VCS1_DSP                 4
 
+/*
+ * The fabric of QEMU_PBR_FABRIC(), in which pbr2 is a Downstream ES for
+ * the host of pbr0 (CXL r4.0 Section 7.7.6.1): vus0, the upstream port of
+ * a VCS of pbr2, is below dsp1 of pbr0, which makes vus0 a vUSP and dsp1 a
+ * vDSP (Section 7.7.6.4). The VCS has a DSP, port 4, with a Type 3 device
+ * below it. vus0 is no physical port of pbr2, so its port number may be
+ * that of a Fabric Port of pbr2, 0.
+ */
+#define VUSP_SN             0x1236
+#define T3C_SN              0x5
+#define PBR2_DSP_PORT       4
+#define QEMU_PBR_DS_ES_NO_MBOX \
+    QEMU_PBR_FABRIC("") " " \
+    "-object memory-backend-ram,id=vmem2,size=256M " \
+    "-device cxl-upstream,id=vus0,bus=dsp1,port=0,sn=" stringify(VUSP_SN) \
+    ",pbr-switch=pbr2 " \
+    "-device cxl-downstream,id=dsp2,bus=vus0,port=" \
+    stringify(PBR2_DSP_PORT) ",chassis=0,slot=7 " \
+    "-device cxl-type3,id=t3c,bus=dsp2,volatile-memdev=vmem2," \
+    "sn=" stringify(T3C_SN)
+
+/*
+ * With the Switch Mailbox CCI of vus0, which CXL r4.0 Section 7.7.6.1
+ * requires, at 00:07.0, used by FM P
+ */
+#define SWCCI2_DEVFN        QPCI_DEVFN(0x7, 0)
+#define QEMU_PBR_DS_ES \
+    QEMU_PBR_DS_ES_NO_MBOX " " \
+    "-device cxl-switch-mailbox-cci,id=swcci2,bus=pcie.0,addr=0x7," \
+    "target=vus0,x-ingress-fm-pid=" stringify(FM_P_PID)
+
+/* The targets of pbr0 and pbr2 in QEMU_PBR_DS_ES, by Target ID */
+#define DS_ES_PBR0_TARGET_DSP0          0
+#define DS_ES_PBR0_TARGET_USP           1
+#define DS_ES_PBR2_TARGET_FPORT0        0
+#define DS_ES_PBR2_TARGET_FPORT1        1
+#define DS_ES_PBR2_TARGET_DSP           2
+
 /* A PBR link is part of the topology, which is fixed at startup */
 static void test_pbr_link_no_hotplug(void)
 {
@@ -4951,6 +5001,23 @@ static const BadConfig bad_configs[] = {
         QEMU_PBR_LINK("isl0", "pbr1", 0, "pbr0", 2),
         "*'isl0' has physical port number 2 of PBR switch 'pbr0', already "
         "used by 'us0'*",
+    }, {
+        /* CXL r4.0 Section 7.7.6.4: a vUSP is of another switch's VCS */
+        "vusp-same-switch",
+        QEMU_PBR_SWITCH " "
+        "-device cxl-upstream,id=us1,bus=dsp1,pbr-switch=pbr0",
+        "*'us1', an upstream port of PBR switch 'pbr0', is below a "
+        "downstream port of that switch*",
+    }, {
+        /* CXL r4.0 Section 7.7.6.1: at most two layers of ESs */
+        "es-three-layers",
+        QEMU_PBR_DS_ES " "
+        "-device cxl-pbr-switch,id=pbr3 "
+        "-device cxl-downstream,id=dsp4,bus=vus0,port=5,chassis=0,slot=8 "
+        "-device cxl-upstream,id=vus1,bus=dsp4,pbr-switch=pbr3",
+        "*'vus1', an upstream port of PBR switch 'pbr3', is below a "
+        "Downstream ES, and a host sees at most two layers of Edge "
+        "Switches*",
     },
 };
 
@@ -5349,20 +5416,20 @@ static void test_pbr_vcs_promote(void)
 /* rp1, the root port of us1, on the pxb-cxl root bus */
 #define RP1_DEVFN           QPCI_DEVFN(1, 0)
 
-/* Power off the slot of the root port at @devfn on the pxb-cxl root bus */
-static void slot_power_off(QTestState *qts, int devfn)
+/* Power off the slot of the PCIe port at @devfn on bus @bus */
+static void slot_power_off(QTestState *qts, int bus, int devfn)
 {
     uint16_t sltctl;
     int cap;
 
-    cap = cfg_readb(qts, RP0_BUS, devfn, PCI_CAPABILITY_LIST);
-    while (cap && cfg_readb(qts, RP0_BUS, devfn, cap) != PCI_CAP_ID_EXP) {
-        cap = cfg_readb(qts, RP0_BUS, devfn, cap + PCI_CAP_LIST_NEXT);
+    cap = cfg_readb(qts, bus, devfn, PCI_CAPABILITY_LIST);
+    while (cap && cfg_readb(qts, bus, devfn, cap) != PCI_CAP_ID_EXP) {
+        cap = cfg_readb(qts, bus, devfn, cap + PCI_CAP_LIST_NEXT);
     }
     g_assert(cap);
-    sltctl = cfg_readw(qts, RP0_BUS, devfn, cap + PCI_EXP_SLTCTL);
+    sltctl = cfg_readw(qts, bus, devfn, cap + PCI_EXP_SLTCTL);
     sltctl &= ~(PCI_EXP_SLTCTL_PIC | PCI_EXP_SLTCTL_PCC);
-    cfg_writew(qts, RP0_BUS, devfn, cap + PCI_EXP_SLTCTL,
+    cfg_writew(qts, bus, devfn, cap + PCI_EXP_SLTCTL,
                sltctl | PCI_EXP_SLTCTL_PWR_IND_OFF | PCI_EXP_SLTCTL_PWR_OFF);
 }
 
@@ -5387,7 +5454,7 @@ static void test_pbr_vcs_unplug(void)
     g_assert_cmphex(configure_pids(&s, PID_ASSIGN, pids, ARRAY_SIZE(pids)),
                     ==, CXL_MBOX_RC_SUCCESS);
 
-    slot_power_off(s.qs->qts, RP1_DEVFN);
+    slot_power_off(s.qs->qts, RP0_BUS, RP1_DEVFN);
     /* t3b, dsp3 and us1 */
     qtest_qmp_eventwait(s.qs->qts, "DEVICE_DELETED");
     qtest_qmp_eventwait(s.qs->qts, "DEVICE_DELETED");
@@ -5433,6 +5500,240 @@ static void test_pbr_vcs_no_hotplug(void)
     qobject_unref(rsp);
 
     qtest_quit(qts);
+}
+
+/*
+ * A downstream port of a PBR switch with the upstream port of a VCS of
+ * another PBR switch below it is a vDSP (CXL r4.0 Section 7.7.6.4): a vPPB
+ * of the VCS, with no PID ("vDSPs and vUSPs are never assigned PIDs"), and
+ * no physical port of the switch, whose link is virtual. It is not bound
+ * until the FM binds it with Configure PID Binding.
+ */
+static void test_pbr_ds_es_host(void)
+{
+    uint8_t in[2] = { 1, 1 };
+    uint8_t out[0x49];
+    PIDTarget t[8];
+    uint16_t total, n, rc;
+    SwitchState s;
+
+    switch_boot_at(&s, QEMU_PBR_DS_ES, QPCI_DEVFN(0x5, 0));
+    claim_primary(&s);
+
+    identify_switch_device(&s, out);
+    /* Physical ports: DSP port 0, USP port 2, Fabric Ports 8 and 9 */
+    g_assert_cmpuint(out[0x2], ==, 4);
+    g_assert_cmpuint(out[0x3], ==, PBR_MAX_VCS);
+    g_assert_cmphex(out[0x4], ==, 0x05);
+    g_assert_cmphex(out[0x5], ==, 0x03);
+    g_assert_cmphex(out[0x24], ==, 0x1);
+    /* vPPBs: the USP, dsp0 and the vDSP, which is not bound */
+    g_assert_cmpuint(lduw_le_p(out + 0x44), ==, 3);
+    g_assert_cmpuint(lduw_le_p(out + 0x46), ==, 2);
+
+    g_assert_cmphex(get_pid_targets(&s, 0, ARRAY_SIZE(t), &total, t, &n),
+                    ==, CXL_MBOX_RC_SUCCESS);
+    g_assert_cmpuint(total, ==, 4);
+    check_pid_target(&t[0], DS_ES_PBR0_TARGET_DSP0, PID_TARGET_DS_EDGE_PORT,
+                     0, 0, CXL_PBR_PID_NONE);
+    check_pid_target(&t[1], DS_ES_PBR0_TARGET_USP, PID_TARGET_HOST_EDGE_PORT,
+                     0, 2, CXL_PBR_PID_NONE);
+    check_pid_target(&t[2], 2, PID_TARGET_FABRIC_PORT, 0, PBR0_FPORT1,
+                     CXL_PBR_PID_NONE);
+    check_pid_target(&t[3], 3, PID_TARGET_FABRIC_PORT, 0, PBR0_FPORT2,
+                     CXL_PBR_PID_NONE);
+
+    /* Port 1, that of the vDSP, is no physical port */
+    g_assert_cmphex(cxl_mbox_cmd(&s.mb, CXL_OP_GET_PHYSICAL_PORT_STATE,
+                                 in, sizeof(in), NULL, NULL),
+                    ==, CXL_MBOX_RC_INVALID_INPUT);
+    g_assert_cmphex(cxl_mbox_tunnel(&s.mb, 1, CXL_OP_IDENTIFY, NULL, 0,
+                                    NULL, NULL, &rc),
+                    ==, CXL_MBOX_RC_INVALID_INPUT);
+
+    switch_shutdown(&s);
+}
+
+/*
+ * The VCS of a PBR switch whose upstream port is below a vDSP is a
+ * Downstream ES VCS (CXL r4.0 Section 7.7.6.1). Its upstream port, a
+ * vUSP, is a vPPB of the VCS, with no PID, and no physical port of the
+ * switch, which reaches the host over its Fabric Ports. Its DSPs are
+ * Downstream Edge Ports. The FM manages the switch over its links, or
+ * through the Switch Mailbox CCI of the vUSP.
+ */
+static void test_pbr_ds_es_remote(void)
+{
+    const QCXLTunnel pbr2[] = { CRAWL(CRAWL_PORT, PBR0_FPORT2) };
+    uint8_t out[0x49];
+    uint8_t id[0x12];
+    size_t outlen = sizeof(id);
+    uint8_t info[0x10];
+    PIDTarget t[8];
+    uint16_t total, n, rc;
+    SwitchState s, r, v;
+
+    switch_boot_at(&s, QEMU_PBR_DS_ES, QPCI_DEVFN(0x5, 0));
+    claim_primary(&s);
+    r = SWITCH_VIA(&s, pbr2);
+    claim_remote(&r, SW_PID2);
+
+    identify_switch_device(&r, out);
+    /* Physical ports: Fabric Ports 0 and 1, and DSP port 4 */
+    g_assert_cmpuint(out[0x2], ==, 3);
+    g_assert_cmpuint(out[0x3], ==, PBR_MAX_VCS);
+    g_assert_cmphex(out[0x4], ==, 0x13);
+    g_assert_cmphex(out[0x24], ==, 0x1);
+    /* vPPBs: the vUSP, which is not bound, and the DSP */
+    g_assert_cmpuint(lduw_le_p(out + 0x44), ==, 2);
+    g_assert_cmpuint(lduw_le_p(out + 0x46), ==, 1);
+
+    g_assert_cmphex(get_pid_targets(&r, 0, ARRAY_SIZE(t), &total, t, &n),
+                    ==, CXL_MBOX_RC_SUCCESS);
+    g_assert_cmpuint(total, ==, 3);
+    check_pid_target(&t[0], DS_ES_PBR2_TARGET_FPORT0, PID_TARGET_FABRIC_PORT,
+                     0, PBR2_FPORT0, CXL_PBR_PID_NONE);
+    check_pid_target(&t[1], DS_ES_PBR2_TARGET_FPORT1, PID_TARGET_FABRIC_PORT,
+                     0, PBR2_FPORT1, CXL_PBR_PID_NONE);
+    check_pid_target(&t[2], DS_ES_PBR2_TARGET_DSP, PID_TARGET_DS_EDGE_PORT,
+                     0, PBR2_DSP_PORT, CXL_PBR_PID_NONE);
+    get_port_state(&r, PBR2_DSP_PORT, info);
+    g_assert_cmphex(info[0x1] & 0xf, ==, PORT_STATE_DSP);
+    g_assert_cmphex(info[0x4], ==, PORT_DEV_TYPE_3_SLD);
+
+    /* The Switch Mailbox CCI of the vUSP, used by the primary FM of pbr2 */
+    v.qs = s.qs;
+    v.via = NULL;
+    v.nvia = 0;
+    cxl_mbox_init_at(&v.mb, v.qs->pcibus, SWCCI2_DEVFN, SWCCI_BAR);
+    g_assert_cmphex(cxl_mbox_cmd(&v.mb, CXL_OP_IDENTIFY, NULL, 0,
+                                 id, &outlen), ==, CXL_MBOX_RC_SUCCESS);
+    check_identify(id, outlen, USP_VENDOR_ID, VUSP_SN, 0x0 /* Switch */);
+    check_pbr(&v, SW_PID2, FM_P_PID, fm_p_uuid, CXL_PBR_PID_NONE, zero_uuid);
+    /* The Type 3 device below the DSP is an SLD, no tunnelling target */
+    g_assert_cmphex(cxl_mbox_tunnel(&v.mb, PBR2_DSP_PORT, CXL_OP_IDENTIFY,
+                                    NULL, 0, NULL, NULL, &rc),
+                    ==, CXL_MBOX_RC_INVALID_INPUT);
+    identify_switch_device(&v, out);
+    g_assert_cmpuint(out[0x2], ==, 3);
+    cxl_mbox_uninit(&v.mb);
+
+    switch_shutdown(&s);
+}
+
+/* The bus numbers given to the bridges down to dsp1, its secondary bus */
+#define US0_BUS             13
+#define DSP1_BUS            14
+#define DSP1_DEVFN          QPCI_DEVFN(1, 0)
+
+/*
+ * Number the buses of rp0, us0 and dsp1, as no firmware does, so that the
+ * configuration space of dsp1 can be reached.
+ */
+static void number_dsp1_bus(QTestState *qts)
+{
+    qtest_outl(qts, 0xcf8, cfg_addr(RP0_BUS, RP0_DEVFN, PCI_PRIMARY_BUS));
+    qtest_outl(qts, 0xcfc, RP0_BUS | US0_BUS << 8 | (DSP1_BUS + 1) << 16);
+    qtest_outl(qts, 0xcf8, cfg_addr(US0_BUS, 0, PCI_PRIMARY_BUS));
+    qtest_outl(qts, 0xcfc, US0_BUS | DSP1_BUS << 8 | (DSP1_BUS + 1) << 16);
+    qtest_outl(qts, 0xcf8, cfg_addr(DSP1_BUS, DSP1_DEVFN, PCI_PRIMARY_BUS));
+    qtest_outl(qts, 0xcfc, DSP1_BUS | (DSP1_BUS + 1) << 8 |
+               (DSP1_BUS + 1) << 16);
+    g_assert_cmphex(cfg_readw(qts, DSP1_BUS, DSP1_DEVFN, PCI_VENDOR_ID),
+                    ==, USP_VENDOR_ID);
+}
+
+/*
+ * The guest powering off the slot of the vDSP unplugs the vUSP and the
+ * devices below it. The VCS of the Downstream ES goes, and the vDSP is a
+ * downstream port like any other, a Downstream Edge Port.
+ */
+static void test_pbr_ds_es_unplug(void)
+{
+    const QCXLTunnel pbr2[] = { CRAWL(CRAWL_PORT, PBR0_FPORT2) };
+    uint8_t out[0x49];
+    PIDTarget t[8];
+    uint16_t total, n;
+    SwitchState s, r;
+
+    switch_boot(&s, QEMU_PBR_DS_ES_NO_MBOX);
+    claim_primary(&s);
+    r = SWITCH_VIA(&s, pbr2);
+    claim_remote(&r, SW_PID2);
+
+    number_dsp1_bus(s.qs->qts);
+    slot_power_off(s.qs->qts, DSP1_BUS, DSP1_DEVFN);
+    /* t3c, dsp2 and vus0 */
+    qtest_qmp_eventwait(s.qs->qts, "DEVICE_DELETED");
+    qtest_qmp_eventwait(s.qs->qts, "DEVICE_DELETED");
+    qtest_qmp_eventwait(s.qs->qts, "DEVICE_DELETED");
+
+    identify_switch_device(&s, out);
+    g_assert_cmpuint(out[0x2], ==, 5);
+    g_assert_cmphex(out[0x4], ==, 0x07);
+    g_assert_cmpuint(lduw_le_p(out + 0x44), ==, 3);
+    g_assert_cmpuint(lduw_le_p(out + 0x46), ==, 3);
+    g_assert_cmphex(get_pid_targets(&s, 0, ARRAY_SIZE(t), &total, t, &n),
+                    ==, CXL_MBOX_RC_SUCCESS);
+    g_assert_cmpuint(total, ==, 5);
+    check_pid_target(&t[1], 1, PID_TARGET_DS_EDGE_PORT, 0, 1,
+                     CXL_PBR_PID_NONE);
+
+    identify_switch_device(&r, out);
+    g_assert_cmpuint(out[0x2], ==, 2);
+    g_assert_cmpuint(out[0x3], ==, PBR_MAX_VCS);
+    g_assert_cmphex(out[0x24], ==, 0);
+    g_assert_cmpuint(lduw_le_p(out + 0x44), ==, 0);
+
+    switch_shutdown(&s);
+}
+
+typedef struct WarnConfig {
+    const char *name;
+    const char *cmdline;
+    /* The warning QEMU must give, NULL for none */
+    const char *warn;
+} WarnConfig;
+
+/* Command lines QEMU starts with, warning or not */
+static const WarnConfig warn_configs[] = {
+    {
+        "ds-es",
+        QEMU_PBR_DS_ES,
+        NULL,
+    }, {
+        /* CXL r4.0 Section 7.7.6.1 */
+        "ds-es-no-mailbox",
+        QEMU_PBR_DS_ES_NO_MBOX,
+        "*warning: 'vus0', the upstream port of a Downstream ES VCS of PBR "
+        "switch 'pbr2', has no Switch Mailbox CCI*",
+    }, {
+        /* No PBR link joins the two switches */
+        "vdsp-unreachable",
+        QEMU_PBR_SWITCH " " QEMU_PBR_SWITCH1_DEV " "
+        "-device cxl-upstream,id=vus0,bus=dsp1,pbr-switch=pbr1 "
+        "-device cxl-switch-mailbox-cci,bus=pcie.0,addr=0x7,target=vus0",
+        "*warning: 'dsp1', a vDSP of PBR switch 'pbr0', leads to PBR switch "
+        "'pbr1', which its PBR links do not reach*",
+    },
+};
+
+static void test_warn_config(const void *data)
+{
+    const WarnConfig *c = data;
+
+    if (g_test_subprocess()) {
+        qtest_quit(qtest_init(c->cmdline));
+        return;
+    }
+
+    g_test_trap_subprocess(NULL, 0, 0);
+    g_test_trap_assert_passed();
+    if (c->warn) {
+        g_test_trap_assert_stderr(c->warn);
+    } else {
+        g_test_trap_assert_stderr_unmatched("*warning*");
+    }
 }
 
 static const struct {
@@ -5494,6 +5795,12 @@ int main(int argc, char **argv)
                                                 bad_configs[i].name);
 
         qtest_add_data_func(path, &bad_configs[i], test_bad_config);
+    }
+    for (i = 0; i < ARRAY_SIZE(warn_configs); i++) {
+        g_autofree char *path = g_strdup_printf("/cxl/pbr/warn-config/%s",
+                                                warn_configs[i].name);
+
+        qtest_add_data_func(path, &warn_configs[i], test_warn_config);
     }
     qtest_add_data_func("/cxl/pbr/bad-config/x-port-drt-too-long",
                         bad_config_port_drt_too_long(), test_bad_config);
@@ -5614,6 +5921,9 @@ int main(int argc, char **argv)
     qtest_add_func("/cxl/pbr/vcs/promote", test_pbr_vcs_promote);
     qtest_add_func("/cxl/pbr/vcs/unplug", test_pbr_vcs_unplug);
     qtest_add_func("/cxl/pbr/vcs/no-hotplug", test_pbr_vcs_no_hotplug);
+    qtest_add_func("/cxl/pbr/ds-es/host", test_pbr_ds_es_host);
+    qtest_add_func("/cxl/pbr/ds-es/remote", test_pbr_ds_es_remote);
+    qtest_add_func("/cxl/pbr/ds-es/unplug", test_pbr_ds_es_unplug);
 
     return g_test_run();
 }

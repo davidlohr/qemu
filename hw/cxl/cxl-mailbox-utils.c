@@ -710,29 +710,22 @@ QEMU_BUILD_BUG_ON(sizeof(CXLIdentifySwitchDeviceOut) != 0x49);
 
 /*
  * The ports, VCSs and vPPBs of the PBR switch @s, from the roles of its
- * physical ports: the switch may have ports that are no PCI device, and
- * no upstream port at all.
+ * physical ports and its VCSs: the switch may have ports that are no PCI
+ * device, and no upstream port at all. The vDSPs and vUSPs of the
+ * switch's VCSs are vPPBs, but no physical ports.
  */
 static void cxl_pbr_identify_switch_ports(const CXLPBRSwitch *s,
                                           CXLIdentifySwitchDeviceOut *out)
 {
-    uint16_t vppbs = 0;
+    uint16_t vppbs, bound;
     int port, i;
 
     for (port = 0; port < CXL_PBR_MAX_PORTS; port++) {
-        switch (s->port_role[port]) {
-        case CXL_PBR_PORT_HOST_EDGE:
-        case CXL_PBR_PORT_DS_EDGE:
-            vppbs++;
-            break;
-        case CXL_PBR_PORT_FABRIC:
-            /* An FPort is a physical port, but no vPPB of a VCS */
-            break;
-        default:
-            continue;
+        /* An FPort is a physical port, but no vPPB of a VCS */
+        if (s->port_role[port] != CXL_PBR_PORT_UNUSED) {
+            out->num_physical_ports++;
+            out->active_port_bitmask[port / 8] |= 1 << (port % 8);
         }
-        out->num_physical_ports++;
-        out->active_port_bitmask[port / 8] |= 1 << (port % 8);
     }
 
     /*
@@ -745,8 +738,9 @@ static void cxl_pbr_identify_switch_ports(const CXLPBRSwitch *s,
             out->active_vcs_bitmask[i / 8] |= 1 << (i % 8);
         }
     }
+    cxl_pbr_switch_count_vppbs(s, &vppbs, &bound);
     stw_le_p(&out->total_vppbs, vppbs);
-    stw_le_p(&out->bound_vppbs, vppbs);
+    stw_le_p(&out->bound_vppbs, bound);
 }
 
 /* CXL r4.0 Section 7.6.7.1.1: Identify Switch Device (Opcode 5100h) */
@@ -3140,7 +3134,13 @@ static CXLRetCode cxl_pbr_crawl_pid(CXLPBRSwitch *s, CXLCCI *cci,
     if (dpid == CXL_PBR_PID_NONE) {
         return CXL_MBOX_INVALID_INPUT;
     }
-    if (object_dynamic_cast(OBJECT(cci->d), TYPE_CXL_USP)) {
+    /*
+     * A vUSP is no physical port: what reaches it arrives over the Fabric
+     * Ports, and a Fabric Crawl Out on its CCI is routed with DRT 0, as
+     * one leaving from no port (PBR design, section 17, S14).
+     */
+    if (object_dynamic_cast(OBJECT(cci->d), TYPE_CXL_USP) &&
+        !cxl_pbr_usp_is_vusp(PCI_DEVICE(cci->d))) {
         drt = cxl_pbr_switch_port_drt(s, PCIE_PORT(cci->d)->port);
     } else {
         drt = 0;

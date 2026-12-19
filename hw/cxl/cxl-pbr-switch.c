@@ -66,9 +66,24 @@ static int cxl_pbr_switch_vcs_id(const CXLPBRSwitch *s, uint8_t vcs_id)
 }
 
 /*
+ * Whether the upstream port @usp of a PBR switch is a vUSP, that of a
+ * Downstream ES VCS, below a downstream port (CXL r4.0 Section 7.7.6.4)
+ */
+bool cxl_pbr_usp_is_vusp(PCIDevice *usp)
+{
+    PCIDevice *parent = pci_bridge_get_device(pci_get_bus(usp));
+
+    return parent && object_dynamic_cast(OBJECT(parent), TYPE_CXL_DSP);
+}
+
+/*
  * Check that @usp, with vcs-id @vcs_id, may be an upstream port of the
- * PBR switch @s, that of a VCS of its own: a PBR USP may be connected
- * only to a host root port (CXL r4.0 Section 7.7.5). The ports of the
+ * PBR switch @s, that of a VCS of its own. A PBR USP may be connected
+ * only to a host root port (CXL r4.0 Section 7.7.5), as the Host Edge
+ * Port of a Host ES VCS, or be the vUSP of a Downstream ES VCS, below a
+ * vDSP of a Host ES VCS of another PBR switch (Sections 7.7.6.1 and
+ * 7.7.6.4). A host sees at most these two layers of Edge Switches
+ * (Section 7.7.6.1), so a Downstream ES VCS has no vDSP. The ports of the
  * switch are found when the machine is built, so an upstream port cannot
  * be hotplugged.
  */
@@ -76,6 +91,8 @@ bool cxl_pbr_switch_check_usp(CXLPBRSwitch *s, PCIDevice *usp,
                               uint8_t vcs_id, Error **errp)
 {
     PCIDevice *parent = pci_bridge_get_device(pci_get_bus(usp));
+    PCIDevice *up = NULL;
+    CXLPBRSwitch *host_es = NULL;
 
     if (DEVICE(usp)->hotplugged) {
         error_setg(errp, "An upstream port of PBR switch '%s' cannot be "
@@ -83,12 +100,34 @@ bool cxl_pbr_switch_check_usp(CXLPBRSwitch *s, PCIDevice *usp,
                    object_get_canonical_path_component(OBJECT(s)));
         return false;
     }
-    if (!parent || !object_dynamic_cast(OBJECT(parent), TYPE_CXL_ROOT_PORT)) {
+    if (parent && object_dynamic_cast(OBJECT(parent), TYPE_CXL_DSP)) {
+        up = pci_bridge_get_device(pci_get_bus(parent));
+        if (up && object_dynamic_cast(OBJECT(up), TYPE_CXL_USP)) {
+            host_es = CXL_USP(up)->pbr;
+        }
+    }
+    if (host_es == s) {
+        error_setg(errp, "'%s', an upstream port of PBR switch '%s', is "
+                   "below a downstream port of that switch",
+                   object_get_canonical_path_component(OBJECT(usp)),
+                   object_get_canonical_path_component(OBJECT(s)));
+        return false;
+    }
+    if (host_es && cxl_pbr_usp_is_vusp(up)) {
+        error_setg(errp, "'%s', an upstream port of PBR switch '%s', is "
+                   "below a Downstream ES, and a host sees at most two "
+                   "layers of Edge Switches",
+                   object_get_canonical_path_component(OBJECT(usp)),
+                   object_get_canonical_path_component(OBJECT(s)));
+        return false;
+    }
+    if (!host_es &&
+        (!parent || !object_dynamic_cast(OBJECT(parent), TYPE_CXL_ROOT_PORT))) {
         error_setg(errp, "'%s', an upstream port of PBR switch '%s', must be "
-                   "connected to a %s",
+                   "connected to a %s, or to a %s of another PBR switch",
                    object_get_canonical_path_component(OBJECT(usp)),
                    object_get_canonical_path_component(OBJECT(s)),
-                   TYPE_CXL_ROOT_PORT);
+                   TYPE_CXL_ROOT_PORT, TYPE_CXL_DSP);
         return false;
     }
     if (vcs_id != CXL_PBR_VCS_ID_AUTO && vcs_id >= CXL_PBR_MAX_VCS) {
@@ -126,6 +165,45 @@ void cxl_pbr_switch_add_usp(CXLPBRSwitch *s, PCIDevice *usp, uint8_t vcs_id)
 
     assert(id >= 0);
     s->vcs[id].usp = usp;
+    s->vcs[id].downstream_es = cxl_pbr_usp_is_vusp(usp);
+}
+
+/* The VCS ID of the upstream port @usp of the PBR switch @s, -1 if none */
+int cxl_pbr_switch_usp_vcs(const CXLPBRSwitch *s, const PCIDevice *usp)
+{
+    int i;
+
+    for (i = 0; i < CXL_PBR_MAX_VCS; i++) {
+        if (usp && s->vcs[i].usp == usp) {
+            return i;
+        }
+    }
+
+    return -1;
+}
+
+/*
+ * The total number of vPPBs of the VCSs of the PBR switch @s, and of those
+ * bound. A vUSP or a vDSP is bound once the FM binds it with Configure PID
+ * Binding (CXL r4.0 Section 7.7.12.3), which is not supported: until then
+ * the switch reports it unbound, though the host sees its link up (PBR
+ * design, section 11).
+ */
+void cxl_pbr_switch_count_vppbs(const CXLPBRSwitch *s, uint16_t *total,
+                                uint16_t *bound)
+{
+    int i;
+
+    *total = 0;
+    *bound = 0;
+    for (i = 0; i < CXL_PBR_MAX_VCS; i++) {
+        if (!s->vcs[i].usp) {
+            continue;
+        }
+        *total += s->vcs[i].num_vppbs;
+        *bound += s->vcs[i].num_vppbs - s->vcs[i].downstream_es;
+    }
+    *bound -= s->num_vdsp;
 }
 
 /* The number of VCSs of the PBR switch @s */
@@ -176,33 +254,25 @@ static void cxl_pbr_switch_clear_ports(CXLPBRSwitch *s)
     memset(s->port_link, 0, sizeof(s->port_link));
     memset(s->targets, 0, sizeof(s->targets));
     s->ntargets = 0;
+    memset(s->vdsp, 0, sizeof(s->vdsp));
+    s->num_vdsp = 0;
 }
 
-static void cxl_pbr_switch_build_ports(CXLPBRSwitch *s);
+static void cxl_pbr_switch_build_ports(CXLPBRSwitch *s, PCIDevice *gone);
 
 /*
- * The upstream port @usp of a VCS of the switch is being unplugged, and
- * the downstream ports below it with it: the VCS is removed. The other
- * VCSs keep their IDs, and the ports left their PIDs. The targets are
- * then those of a switch built without the upstream port, as on the
- * destination of a migration.
+ * Find the ports of the switch again, all but @gone, a device being
+ * unplugged, if not NULL. The ports left keep their PIDs: the targets are
+ * then those of a switch built without the device, as on the destination
+ * of a migration.
  */
-void cxl_pbr_switch_del_usp(CXLPBRSwitch *s, PCIDevice *usp)
+static void cxl_pbr_switch_rebuild(CXLPBRSwitch *s, PCIDevice *gone)
 {
-    g_autofree CXLPBRTarget *old = NULL;
+    g_autofree CXLPBRTarget *old = g_memdup2(s->targets, sizeof(s->targets));
     uint16_t nold = s->ntargets;
     int i, j;
 
-    for (i = 0; i < CXL_PBR_MAX_VCS && s->vcs[i].usp != usp; i++) {
-        continue;
-    }
-    if (i == CXL_PBR_MAX_VCS) {
-        return;
-    }
-
-    old = g_memdup2(s->targets, sizeof(s->targets));
-    s->vcs[i].usp = NULL;
-    cxl_pbr_switch_build_ports(s);
+    cxl_pbr_switch_build_ports(s, gone);
     for (i = 0; i < s->ntargets; i++) {
         for (j = 0; j < nold; j++) {
             if (old[j].type == s->targets[i].type &&
@@ -212,6 +282,30 @@ void cxl_pbr_switch_del_usp(CXLPBRSwitch *s, PCIDevice *usp)
             }
         }
     }
+}
+
+/*
+ * The upstream port @usp of a VCS of the switch is being unplugged, and
+ * the downstream ports below it with it: the VCS is removed. The other
+ * VCSs keep their IDs, and the ports left their PIDs. A vUSP leaves its
+ * vDSP, of the switch of the Host ES, a downstream port like any other.
+ */
+void cxl_pbr_switch_del_usp(CXLPBRSwitch *s, PCIDevice *usp)
+{
+    int id = cxl_pbr_switch_usp_vcs(s, usp);
+
+    if (id < 0) {
+        return;
+    }
+
+    if (s->vcs[id].downstream_es) {
+        PCIDevice *vdsp = pci_bridge_get_device(pci_get_bus(usp));
+        PCIDevice *up = pci_bridge_get_device(pci_get_bus(vdsp));
+
+        cxl_pbr_switch_rebuild(CXL_USP(up)->pbr, usp);
+    }
+    memset(&s->vcs[id], 0, sizeof(s->vcs[id]));
+    cxl_pbr_switch_rebuild(s, NULL);
 }
 
 /*
@@ -325,6 +419,11 @@ static void cxl_pbr_switch_reset_tables(CXLPBRSwitch *s)
 
 typedef struct CXLPBRPortScan {
     CXLPBRSwitch *s;
+    /* The device being unplugged, if any, which is not scanned */
+    PCIDevice *gone;
+    /* The VCS scanned, and the index of the last vPPB found in it */
+    uint8_t vcs_id;
+    uint16_t vppb;
     /* The device having each physical port number, while scanning */
     DeviceState *dev[CXL_PBR_MAX_PORTS];
 } CXLPBRPortScan;
@@ -351,23 +450,79 @@ static void cxl_pbr_switch_add_port(CXLPBRPortScan *scan, DeviceState *d,
     scan->dev[port] = d;
 }
 
+/*
+ * Add the vDSP @dsp, vPPB @vppb of VCS @vcs_id of the switch, with the
+ * vUSP @vusp of another PBR switch below it
+ */
+static void cxl_pbr_switch_add_vdsp(CXLPBRSwitch *s, PCIDevice *dsp,
+                                    uint8_t vcs_id, uint8_t vppb,
+                                    PCIDevice *vusp)
+{
+    CXLPBRSwitch *remote = CXL_USP(vusp)->pbr;
+    CXLPBRVdsp *v;
+
+    if (s->num_vdsp == ARRAY_SIZE(s->vdsp)) {
+        error_report("PBR switch '%s' has more than %zu vDSPs",
+                     object_get_canonical_path_component(OBJECT(s)),
+                     ARRAY_SIZE(s->vdsp));
+        exit(1);
+    }
+    v = &s->vdsp[s->num_vdsp++];
+    v->vcs_id = vcs_id;
+    v->vppb = vppb;
+    v->dsp = dsp;
+    v->remote = remote;
+    v->remote_vcs = cxl_pbr_switch_usp_vcs(remote, vusp);
+}
+
+/*
+ * A downstream port of a VCS of the switch: a vDSP if the upstream port
+ * of a VCS of another PBR switch is below it, which is no physical port
+ * of the switch (PBR design, section 9.2), and a Downstream Edge Port
+ * otherwise. Its vPPB index is its place among the downstream ports of
+ * the VCS, by device number, the upstream port being vPPB 0, as in CXL
+ * r4.0 Figure 7-6: the spec does not say how vPPBs are numbered.
+ */
 static void cxl_pbr_switch_add_dsp(PCIBus *bus, PCIDevice *d, void *opaque)
 {
-    if (object_dynamic_cast(OBJECT(d), TYPE_CXL_DSP)) {
-        cxl_pbr_switch_add_port(opaque, DEVICE(d), PCIE_PORT(d)->port,
-                                CXL_PBR_PORT_DS_EDGE);
+    CXLPBRPortScan *scan = opaque;
+    PCIDevice *child;
+
+    if (!object_dynamic_cast(OBJECT(d), TYPE_CXL_DSP)) {
+        return;
     }
+
+    scan->vppb++;
+    if (scan->vppb > UINT8_MAX) {
+        error_report("VCS %u of PBR switch '%s' has more than %d vPPBs",
+                     scan->vcs_id,
+                     object_get_canonical_path_component(OBJECT(scan->s)),
+                     UINT8_MAX);
+        exit(1);
+    }
+    child = pci_bridge_get_sec_bus(PCI_BRIDGE(d))->devices[0];
+    if (child && child != scan->gone &&
+        object_dynamic_cast(OBJECT(child), TYPE_CXL_USP) &&
+        CXL_USP(child)->pbr) {
+        cxl_pbr_switch_add_vdsp(scan->s, d, scan->vcs_id, scan->vppb, child);
+        return;
+    }
+    cxl_pbr_switch_add_port(scan, DEVICE(d), PCIE_PORT(d)->port,
+                            CXL_PBR_PORT_DS_EDGE);
 }
 
 /*
  * Find the roles of the physical ports of the switch, and the targets to
  * which PIDs may be assigned (CXL r4.0 Section 7.7.13.4), once the
- * machine is built: the upstream port of each VCS, its Host Edge Port,
- * the downstream ports below these, its Downstream Edge Ports, and the
- * ends of its PBR links, its Fabric Ports. The physical ports of all VCSs
- * have one number each.
+ * machine is built, but for @gone, a device being unplugged, if not NULL:
+ * the upstream port of each Host ES VCS, its Host Edge Port, the
+ * downstream ports below the upstream ports, its Downstream Edge Ports,
+ * but for its vDSPs, and the ends of its PBR links, its Fabric Ports. The
+ * physical ports of all VCSs have one number each. A vUSP is no physical
+ * port: the switch reaches the host of a Downstream ES VCS over Fabric
+ * Ports, and "vDSPs and vUSPs are never assigned PIDs" (Section 7.7.6.4).
  */
-static void cxl_pbr_switch_build_ports(CXLPBRSwitch *s)
+static void cxl_pbr_switch_build_ports(CXLPBRSwitch *s, PCIDevice *gone)
 {
     g_autofree CXLPBRPortScan *scan = g_new0(CXLPBRPortScan, 1);
     int i, port;
@@ -375,18 +530,24 @@ static void cxl_pbr_switch_build_ports(CXLPBRSwitch *s)
     cxl_pbr_switch_clear_ports(s);
 
     scan->s = s;
+    scan->gone = gone;
     for (i = 0; i < CXL_PBR_MAX_VCS; i++) {
         PCIDevice *usp = s->vcs[i].usp;
 
         if (!usp) {
             continue;
         }
-        port = PCIE_PORT(usp)->port;
-        cxl_pbr_switch_add_port(scan, DEVICE(usp), port,
-                                CXL_PBR_PORT_HOST_EDGE);
-        s->port_vcs[port] = i;
+        if (!s->vcs[i].downstream_es) {
+            port = PCIE_PORT(usp)->port;
+            cxl_pbr_switch_add_port(scan, DEVICE(usp), port,
+                                    CXL_PBR_PORT_HOST_EDGE);
+            s->port_vcs[port] = i;
+        }
+        scan->vcs_id = i;
+        scan->vppb = 0;
         pci_for_each_device_under_bus(&PCI_BRIDGE(usp)->sec_bus,
                                       cxl_pbr_switch_add_dsp, scan);
+        s->vcs[i].num_vppbs = 1 + scan->vppb;
     }
     for (i = 0; i < s->num_links; i++) {
         CXLPBRLink *link = s->links[i];
@@ -432,9 +593,73 @@ static void cxl_pbr_switch_build_ports(CXLPBRSwitch *s)
     cxl_pbr_switch_reset_targets(s);
 }
 
+/* Whether a path of PBR links leads from the switch @s to @dst */
+static bool cxl_pbr_switch_reaches(CXLPBRSwitch *s, CXLPBRSwitch *dst)
+{
+    g_autoptr(GPtrArray) seen = g_ptr_array_new();
+    unsigned int i;
+    int j;
+
+    g_ptr_array_add(seen, s);
+    for (i = 0; i < seen->len; i++) {
+        CXLPBRSwitch *sw = g_ptr_array_index(seen, i);
+
+        if (sw == dst) {
+            return true;
+        }
+        for (j = 0; j < sw->num_links; j++) {
+            CXLPBRLink *link = sw->links[j];
+            CXLPBRSwitch *peer = link->a == sw ? link->b : link->a;
+
+            if (!g_ptr_array_find(seen, peer, NULL)) {
+                g_ptr_array_add(seen, peer);
+            }
+        }
+    }
+
+    return false;
+}
+
+/*
+ * Warn of a topology the spec does not allow, but that QEMU, which
+ * models no data path, still runs: a Downstream ES VCS without the
+ * Mailbox CCI that CXL r4.0 Section 7.7.6.1 requires in its vUSP, and a
+ * vDSP leading to a switch that no PBR link path reaches, which no
+ * binding could route to (PBR design, section 9.3).
+ */
+static void cxl_pbr_switch_check_topology(CXLPBRSwitch *s)
+{
+    int i;
+
+    for (i = 0; i < CXL_PBR_MAX_VCS; i++) {
+        if (s->vcs[i].downstream_es &&
+            !CXL_USP(s->vcs[i].usp)->swcci.initialized) {
+            warn_report("'%s', the upstream port of a Downstream ES VCS of "
+                        "PBR switch '%s', has no Switch Mailbox CCI",
+                        object_get_canonical_path_component(
+                            OBJECT(s->vcs[i].usp)),
+                        object_get_canonical_path_component(OBJECT(s)));
+        }
+    }
+    for (i = 0; i < s->num_vdsp; i++) {
+        if (!cxl_pbr_switch_reaches(s, s->vdsp[i].remote)) {
+            warn_report("'%s', a vDSP of PBR switch '%s', leads to PBR "
+                        "switch '%s', which its PBR links do not reach",
+                        object_get_canonical_path_component(
+                            OBJECT(s->vdsp[i].dsp)),
+                        object_get_canonical_path_component(OBJECT(s)),
+                        object_get_canonical_path_component(
+                            OBJECT(s->vdsp[i].remote)));
+        }
+    }
+}
+
 static void cxl_pbr_switch_machine_done(Notifier *n, void *opaque)
 {
-    cxl_pbr_switch_build_ports(container_of(n, CXLPBRSwitch, machine_done));
+    CXLPBRSwitch *s = container_of(n, CXLPBRSwitch, machine_done);
+
+    cxl_pbr_switch_build_ports(s, NULL);
+    cxl_pbr_switch_check_topology(s);
 }
 
 static CXLPBRComponentState *cxl_pbr_switch_get_state(Object *obj)

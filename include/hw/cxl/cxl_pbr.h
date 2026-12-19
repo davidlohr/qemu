@@ -136,10 +136,21 @@ bool cxl_pbr_cci_restricted(CXLCCI *cci);
 /* vcs-id of an upstream port whose VCS takes the lowest free VCS ID */
 #define CXL_PBR_VCS_ID_AUTO 0xff
 
-/* A VCS of a PBR switch (CXL r4.0 Section 7.7.6.1) */
+/*
+ * A VCS of a PBR switch (CXL r4.0 Section 7.7.6.1): that of a Host ES,
+ * whose upstream port is a Host Edge Port, below a root port, or that of
+ * a Downstream ES, whose upstream port is a vUSP, below a vDSP of a Host
+ * ES VCS of another PBR switch (Section 7.7.6.4).
+ */
 typedef struct CXLPBRVCS {
     /* The upstream port of the VCS, NULL if there is no VCS of this ID */
     PCIDevice *usp;
+    bool downstream_es;
+    /*
+     * The vPPBs of the VCS, found when the machine is built: the upstream
+     * port, vPPB 0, and its downstream ports
+     */
+    uint16_t num_vppbs;
 } CXLPBRVCS;
 
 /* The role of a physical port of a PBR switch (CXL r4.0 Section 7.7.6.1) */
@@ -224,6 +235,28 @@ OBJECT_DECLARE_SIMPLE_TYPE(CXLPBRSwitch, CXL_PBR_SWITCH)
  */
 #define TYPE_CXL_PBR_LINK "cxl-pbr-link"
 OBJECT_DECLARE_SIMPLE_TYPE(CXLPBRLink, CXL_PBR_LINK)
+
+/*
+ * vDSPs a PBR switch may have. vPPB indices are 8-bit (CXL r4.0 Table
+ * 7-125), so a VCS has at most 255 vDSPs.
+ */
+#define CXL_PBR_MAX_VDSPS 256
+
+/*
+ * A vDSP of a Host ES VCS of a PBR switch: a downstream port with the
+ * vUSP of a Downstream ES VCS of another PBR switch below it (CXL r4.0
+ * Section 7.7.6.4). It is a vPPB of its VCS, but no physical port of the
+ * switch, and has no PID.
+ */
+typedef struct CXLPBRVdsp {
+    uint8_t vcs_id;
+    /* The index of the vPPB in its VCS */
+    uint8_t vppb;
+    PCIDevice *dsp;
+    /* The switch of the vUSP, and the ID of its VCS there */
+    CXLPBRSwitch *remote;
+    uint8_t remote_vcs;
+} CXLPBRVdsp;
 
 struct CXLPBRLink {
     /*< private >*/
@@ -314,6 +347,9 @@ struct CXLPBRSwitch {
     /* In ascending physical port order: at most one per port */
     CXLPBRTarget targets[CXL_PBR_MAX_PORTS];
     uint16_t ntargets;
+    /* The vDSPs of the Host ES VCSs, by VCS ID and vPPB index */
+    CXLPBRVdsp vdsp[CXL_PBR_MAX_VDSPS];
+    uint16_t num_vdsp;
     Notifier machine_done;
 };
 
@@ -322,6 +358,10 @@ bool cxl_pbr_switch_check_usp(CXLPBRSwitch *s, PCIDevice *usp,
                               uint8_t vcs_id, Error **errp);
 void cxl_pbr_switch_add_usp(CXLPBRSwitch *s, PCIDevice *usp, uint8_t vcs_id);
 int cxl_pbr_switch_num_vcs(const CXLPBRSwitch *s);
+int cxl_pbr_switch_usp_vcs(const CXLPBRSwitch *s, const PCIDevice *usp);
+bool cxl_pbr_usp_is_vusp(PCIDevice *usp);
+void cxl_pbr_switch_count_vppbs(const CXLPBRSwitch *s, uint16_t *total,
+                                uint16_t *bound);
 PCIDevice *cxl_pbr_switch_edge_port(const CXLPBRSwitch *s, uint8_t port);
 void cxl_pbr_switch_del_usp(CXLPBRSwitch *s, PCIDevice *usp);
 bool cxl_pbr_switch_add_link(CXLPBRSwitch *s, CXLPBRLink *link,
