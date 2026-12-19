@@ -44,38 +44,63 @@ static void cdat_len_check(CDATSubHeader *hdr, Error **errp)
     }
 }
 
+/* Free the table that ct3_build_cdat() built, if any */
+static void ct3_free_built_cdat(CDATObject *cdat)
+{
+    if (cdat->entry) {
+        g_free(cdat->entry[0].base);
+        g_free(cdat->entry);
+        cdat->entry = NULL;
+        cdat->entry_len = 0;
+    }
+    if (cdat->built_buf) {
+        cdat->free_cdat_table(cdat->built_buf, cdat->built_buf_len,
+                              cdat->private);
+        cdat->built_buf = NULL;
+        cdat->built_buf_len = 0;
+    }
+}
+
+/*
+ * Build the CDAT from build_cdat_table(), or build it again, if it was
+ * built already, when to_update is set: its CDAT Sequence is then
+ * incremented, to tell software that its content changed (CXL r4.0
+ * Section 9.13.4). The table built before is kept until the new one is.
+ */
 static bool ct3_build_cdat(CDATObject *cdat, Error **errp)
 {
     g_autofree CDATTableHeader *cdat_header = NULL;
     g_autofree CDATEntry *cdat_st = NULL;
+    CDATSubHeader **built_buf = NULL;
+    uint32_t sequence = 0;
     uint8_t sum = 0;
     uint8_t *hdr_buf;
+    int built_buf_len;
     int ent, i;
 
     /* Use default table if fopen == NULL */
     assert(cdat->build_cdat_table);
 
-    cdat_header = g_malloc0(sizeof(*cdat_header));
-    if (!cdat_header) {
-        error_setg(errp, "Failed to allocate CDAT header");
-        return false;
-    }
+    built_buf_len = cdat->build_cdat_table(&built_buf, cdat->private);
 
-    cdat->built_buf_len = cdat->build_cdat_table(&cdat->built_buf,
-                                                 cdat->private);
-
-    if (cdat->built_buf_len <= 0) {
+    if (built_buf_len <= 0) {
         /* Build later as not all data available yet */
         cdat->to_update = true;
         return true;
     }
     cdat->to_update = false;
 
-    cdat_st = g_malloc0(sizeof(*cdat_st) * (cdat->built_buf_len + 1));
-    if (!cdat_st) {
-        error_setg(errp, "Failed to allocate CDAT entry array");
-        return false;
+    if (cdat->entry) {
+        CDATTableHeader *old = cdat->entry[0].base;
+
+        sequence = old->sequence + 1;
     }
+    ct3_free_built_cdat(cdat);
+    cdat->built_buf = built_buf;
+    cdat->built_buf_len = built_buf_len;
+
+    cdat_header = g_malloc0(sizeof(*cdat_header));
+    cdat_st = g_malloc0(sizeof(*cdat_st) * (cdat->built_buf_len + 1));
 
     /* Entry 0 for CDAT header, starts with Entry 1 */
     for (ent = 1; ent < cdat->built_buf_len + 1; ent++) {
@@ -93,8 +118,7 @@ static bool ct3_build_cdat(CDATObject *cdat, Error **errp)
 
     /* CDAT header */
     cdat_header->revision = CXL_CDAT_REV;
-    /* For now, no runtime updates */
-    cdat_header->sequence = 0;
+    cdat_header->sequence = sequence;
     cdat_header->length += sizeof(CDATTableHeader);
 
     hdr_buf = (uint8_t *)cdat_header;
@@ -213,10 +237,11 @@ void cxl_doe_cdat_release(CXLComponentState *cxl_cstate)
 {
     CDATObject *cdat = &cxl_cstate->cdat;
 
-    free(cdat->entry);
-    if (cdat->built_buf) {
-        cdat->free_cdat_table(cdat->built_buf, cdat->built_buf_len,
-                              cdat->private);
+    if (cdat->buf) {
+        /* Loaded from a file: the entries point into buf */
+        g_free(cdat->entry);
+        g_free(cdat->buf);
+    } else {
+        ct3_free_built_cdat(cdat);
     }
-    g_free(cdat->buf);
 }
