@@ -11625,11 +11625,24 @@ static const struct cxl_cmd cxl_cmd_set_usp_mctp[256][256] = {
 void cxl_initialize_usp_mctpcci(CXLCCI *cci, DeviceState *d, DeviceState *intf,
                                 size_t payload_max)
 {
+    CXLPBRSwitch *pbr;
+
     cxl_copy_cci_commands(cci, cxl_cmd_set_usp_mctp);
     cci->d = d;
     cci->intf = intf;
     if (cxl_pbr_state_from_cci(cci)) {
         cxl_copy_cci_commands(cci, cxl_cmd_set_pbr_component);
+    }
+    /*
+     * The PBR Switch Command Set is required on the MCTP-based CCIs of a
+     * PBR switch (CXL r4.0 Section 7.7.13).
+     */
+    pbr = cxl_pbr_switch_from_cci(cci);
+    if (pbr) {
+        cxl_copy_cci_commands(cci, cxl_cmd_set_pbr_switch);
+        if (pbr->num_rgts) {
+            cxl_copy_cci_commands(cci, cxl_cmd_set_pbr_switch_rgt);
+        }
     }
     cxl_init_cci(cci, payload_max);
 }
