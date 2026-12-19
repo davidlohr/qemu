@@ -140,6 +140,7 @@ enum {
         #define IDENTIFY_PBR_SWITCH         0x0
         #define GET_PID_TARGET_LIST         0x3
         #define CONFIGURE_PID_ASSIGNMENT    0x4
+        #define GET_TABLE_DESCRIPTORS       0x7
 };
 
 /* CCI Message Format CXL r3.1 Figure 7-19 */
@@ -2850,6 +2851,114 @@ static CXLRetCode cmd_pbr_configure_pid_assignment(const struct cxl_cmd *cmd,
     return CXL_MBOX_SUCCESS;
 }
 
+/* CXL r4.0 Section 7.7.13.8, Table 7-128 */
+typedef struct CXLPBRGetTableDescsIn {
+    uint16_t start;
+    uint16_t num;
+} QEMU_PACKED CXLPBRGetTableDescsIn;
+QEMU_BUILD_BUG_ON(sizeof(CXLPBRGetTableDescsIn) != 0x4);
+
+/* CXL r4.0 Section 7.7.13.8, Table 7-130 */
+typedef struct CXLPBRTableDesc {
+    uint8_t type;
+    uint16_t index;
+    uint8_t active_port_mask[CXL_PBR_MAX_PORTS / BITS_PER_BYTE];
+    uint8_t rsvd[4];
+} QEMU_PACKED CXLPBRTableDesc;
+QEMU_BUILD_BUG_ON(sizeof(CXLPBRTableDesc) != 0x27);
+
+/* CXL r4.0 Section 7.7.13.8, Table 7-129 */
+typedef struct CXLPBRGetTableDescsOut {
+    uint16_t start;
+    uint16_t num;
+    CXLPBRTableDesc descs[];
+} QEMU_PACKED CXLPBRGetTableDescsOut;
+QEMU_BUILD_BUG_ON(sizeof(CXLPBRGetTableDescsOut) != 0x4);
+
+/* Table Type, CXL r4.0 Section 7.7.13.8, Table 7-130 */
+enum {
+    CXL_PBR_TABLE_DRT = 0x0,
+    CXL_PBR_TABLE_RGT = 0x1,
+};
+
+/*
+ * Set in @mask the physical ports of switch @s that use DRT @drt: those
+ * the switch has, by x-port-drt.
+ */
+static void cxl_pbr_drt_port_mask(const CXLPBRSwitch *s, uint8_t drt,
+                                  uint8_t *mask)
+{
+    int port;
+
+    for (port = 0; port < CXL_PBR_MAX_PORTS; port++) {
+        if (s->port_role[port] != CXL_PBR_PORT_UNUSED &&
+            cxl_pbr_switch_port_drt(s, port) == drt) {
+            mask[port / BITS_PER_BYTE] |= BIT(port % BITS_PER_BYTE);
+        }
+    }
+}
+
+/*
+ * CXL r4.0 Section 7.7.13.8: Get Table Descriptors (Opcode 5707h)
+ *
+ * The descriptors are those of the DRTs, then of the RGTs, by index. An
+ * RGT is used by the ports that use the DRTs associated with it.
+ */
+static CXLRetCode cmd_pbr_get_table_descriptors(const struct cxl_cmd *cmd,
+                                                uint8_t *payload_in,
+                                                size_t len_in,
+                                                uint8_t *payload_out,
+                                                size_t *len_out, CXLCCI *cci)
+{
+    CXLPBRGetTableDescsIn *in = (void *)payload_in;
+    CXLPBRGetTableDescsOut *out = (void *)payload_out;
+    CXLPBRSwitch *s = cxl_pbr_switch_from_cci(cci);
+    size_t max = (cci->payload_max - sizeof(*out)) / sizeof(out->descs[0]);
+    uint16_t start, num, total;
+    int i, drt;
+
+    if (!s) {
+        return CXL_MBOX_UNSUPPORTED;
+    }
+
+    start = lduw_le_p(&in->start);
+    num = lduw_le_p(&in->num);
+    total = s->num_drts + s->num_rgts;
+    if (start >= total) {
+        return CXL_MBOX_INVALID_INPUT;
+    }
+    /* As many as asked for, from Start Index, that fit in a response */
+    num = MIN(num, total - start);
+    num = MIN(num, max);
+
+    memset(out->descs, 0, num * sizeof(out->descs[0]));
+    for (i = 0; i < num; i++) {
+        CXLPBRTableDesc *d = &out->descs[i];
+        uint16_t idx = start + i;
+
+        if (idx < s->num_drts) {
+            d->type = CXL_PBR_TABLE_DRT;
+            stw_le_p(&d->index, idx);
+            cxl_pbr_drt_port_mask(s, idx, d->active_port_mask);
+            continue;
+        }
+        idx -= s->num_drts;
+        d->type = CXL_PBR_TABLE_RGT;
+        stw_le_p(&d->index, idx);
+        for (drt = 0; drt < s->num_drts; drt++) {
+            if (cxl_pbr_switch_drt_rgt(s, drt) == idx) {
+                cxl_pbr_drt_port_mask(s, drt, d->active_port_mask);
+            }
+        }
+    }
+
+    stw_le_p(&out->start, start);
+    stw_le_p(&out->num, num);
+    *len_out = sizeof(*out) + num * sizeof(out->descs[0]);
+
+    return CXL_MBOX_SUCCESS;
+}
+
 /* CXL r3.1 Section 8.2.9.9.1.1: Identify Memory Device (Opcode 4000h) */
 static CXLRetCode cmd_identify_memory_device(const struct cxl_cmd *cmd,
                                              uint8_t *payload_in,
@@ -5271,6 +5380,9 @@ static const struct cxl_cmd cxl_cmd_set_pbr_switch[256][256] = {
     [PBR_SWITCH][CONFIGURE_PID_ASSIGNMENT] = {
         "PBR_SWITCH_CONFIGURE_PID_ASSIGNMENT",
         cmd_pbr_configure_pid_assignment, ~0, 0 },
+    [PBR_SWITCH][GET_TABLE_DESCRIPTORS] = {
+        "PBR_SWITCH_GET_TABLE_DESCRIPTORS",
+        cmd_pbr_get_table_descriptors, 4, 0 },
 };
 
 static const struct cxl_cmd cxl_cmd_set_fm_dcd[256][256] = {

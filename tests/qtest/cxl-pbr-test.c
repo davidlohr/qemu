@@ -92,6 +92,7 @@
 #define CXL_OP_IDENTIFY_PBR_SWITCH      0x5700
 #define CXL_OP_GET_PID_TARGET_LIST      0x5703
 #define CXL_OP_CONFIGURE_PID_ASSIGNMENT 0x5704
+#define CXL_OP_GET_TABLE_DESCRIPTORS    0x5707
 
 /* CXL r4.0 Table 8-303: PID field value for none assigned or no FM */
 #define CXL_PBR_PID_NONE                0xfff
@@ -319,18 +320,32 @@ static void test_hbr_no_pbr_commands(const void *data)
 }
 
 /*
+ * The PBR Switch Command Set, CXL r4.0 Section 7.7.13, but for the
+ * commands a switch has only if it has RGTs
+ */
+static const uint16_t pbr_switch_ops[] = {
+    CXL_OP_IDENTIFY_PBR_SWITCH,
+    CXL_OP_GET_PID_TARGET_LIST,
+    CXL_OP_CONFIGURE_PID_ASSIGNMENT,
+    CXL_OP_GET_TABLE_DESCRIPTORS,
+};
+
+/*
  * The PBR Switch Command Set is "only supported by, and must be supported
  * by, PBR switches" (CXL r4.0 Section 7.7.13).
  */
 static void test_hbr_no_pbr_switch_commands(const void *data)
 {
     SwitchState s;
+    int i;
 
     switch_boot_config(&s, data);
 
-    g_assert_cmphex(cxl_mbox_cmd(&s.mb, CXL_OP_IDENTIFY_PBR_SWITCH,
-                                 NULL, 0, NULL, NULL),
-                    ==, CXL_MBOX_RC_UNSUPPORTED);
+    for (i = 0; i < ARRAY_SIZE(pbr_switch_ops); i++) {
+        g_assert_cmphex(cxl_mbox_cmd(&s.mb, pbr_switch_ops[i], NULL, 0,
+                                     NULL, NULL),
+                        ==, CXL_MBOX_RC_UNSUPPORTED);
+    }
 
     switch_shutdown(&s);
 }
@@ -1583,13 +1598,6 @@ static void test_pbr_gate_logs(void)
     switch_shutdown(&s);
 }
 
-/* The PBR Switch Command Set, CXL r4.0 Section 7.7.13 */
-static const uint16_t pbr_switch_ops[] = {
-    CXL_OP_IDENTIFY_PBR_SWITCH,
-    CXL_OP_GET_PID_TARGET_LIST,
-    CXL_OP_CONFIGURE_PID_ASSIGNMENT,
-};
-
 /*
  * Without x-mailbox-fmapi, the Switch Mailbox CCI of a PBR switch has no
  * PBR Switch Command Set, prohibited on a Switch Host Mailbox (CXL r4.0
@@ -2235,6 +2243,158 @@ static void test_pbr_configure_pids_migrate(void)
     unlink(path);
 }
 
+/* CXL r4.0 Section 7.7.13.8, Table 7-130: Table Type */
+#define TABLE_DRT                       0x0
+#define TABLE_RGT                       0x1
+
+/* CXL r4.0 Section 7.7.13.8, Table 7-130 */
+#define TABLE_DESC_LEN                  0x27
+
+typedef struct TableDesc {
+    uint8_t type;
+    uint16_t index;
+    uint8_t mask[0x20];
+} TableDesc;
+
+/*
+ * CXL r4.0 Section 7.7.13.8: Get Table Descriptors (Opcode 5707h), Tables
+ * 7-128 to 7-130. Returns the return code; on success, the descriptors
+ * from @start, at most @num of them, in @d, and their number in *@n.
+ */
+static uint16_t get_table_descs(SwitchState *s, uint16_t start, uint16_t num,
+                                TableDesc *d, uint16_t *n)
+{
+    uint8_t in[4];
+    size_t outlen = s->mb.payload_max;
+    g_autofree uint8_t *out = g_malloc0(outlen);
+    uint16_t rc;
+    int i;
+
+    stw_le_p(in + 0x0, start);
+    stw_le_p(in + 0x2, num);
+    rc = cxl_mbox_cmd(&s->mb, CXL_OP_GET_TABLE_DESCRIPTORS, in, sizeof(in),
+                      out, &outlen);
+    if (rc != CXL_MBOX_RC_SUCCESS) {
+        return rc;
+    }
+
+    g_assert_cmpuint(outlen, >=, 4);
+    g_assert_cmpuint(lduw_le_p(out + 0x0), ==, start);
+    *n = lduw_le_p(out + 0x2);
+    g_assert_cmpuint(*n, <=, num);
+    g_assert_cmpuint(outlen, ==, 4 + TABLE_DESC_LEN * *n);
+    for (i = 0; i < *n; i++) {
+        const uint8_t *e = out + 4 + TABLE_DESC_LEN * i;
+
+        /* Bits[7:2] of Table Type and bytes 23h to 26h are reserved */
+        g_assert_cmphex(e[0x0] & ~0x3, ==, 0);
+        d[i].type = e[0x0];
+        d[i].index = lduw_le_p(e + 0x1);
+        memcpy(d[i].mask, e + 0x3, sizeof(d[i].mask));
+        g_assert_cmphex(ldl_le_p(e + 0x23), ==, 0);
+    }
+
+    return rc;
+}
+
+/*
+ * Check descriptor @d: of table @index of @type, and actively used by the
+ * physical ports of the @nports in @ports only.
+ */
+static void check_table_desc(const TableDesc *d, uint8_t type,
+                             uint16_t index, const uint8_t *ports, int nports)
+{
+    uint8_t mask[0x20] = { 0 };
+    int i;
+
+    g_assert_cmpuint(d->type, ==, type);
+    g_assert_cmpuint(d->index, ==, index);
+    for (i = 0; i < nports; i++) {
+        mask[ports[i] / 8] |= 1 << (ports[i] % 8);
+    }
+    g_assert_cmpmem(d->mask, sizeof(d->mask), mask, sizeof(mask));
+}
+
+/*
+ * The switch has its ports, DSP 0 and 1 and USP 2, use its one DRT, and
+ * no RGT.
+ */
+static void test_pbr_table_descs(void)
+{
+    const uint8_t all[] = { 0, 1, 2 };
+    uint8_t in[5] = { 0 };
+    TableDesc d[4];
+    uint16_t n;
+    SwitchState s;
+
+    switch_boot(&s, QEMU_PBR_SWITCH_FMAPI(""));
+    claim_primary(&s);
+
+    g_assert_cmphex(get_table_descs(&s, 0, ARRAY_SIZE(d), d, &n),
+                    ==, CXL_MBOX_RC_SUCCESS);
+    g_assert_cmpuint(n, ==, 1);
+    check_table_desc(&d[0], TABLE_DRT, 0, all, ARRAY_SIZE(all));
+
+    g_assert_cmphex(get_table_descs(&s, 0, 0, d, &n),
+                    ==, CXL_MBOX_RC_SUCCESS);
+    g_assert_cmpuint(n, ==, 0);
+
+    /* No descriptor from Start Index on */
+    g_assert_cmphex(get_table_descs(&s, 1, 1, d, &n),
+                    ==, CXL_MBOX_RC_INVALID_INPUT);
+    g_assert_cmphex(get_table_descs(&s, 0xffff, 1, d, &n),
+                    ==, CXL_MBOX_RC_INVALID_INPUT);
+
+    g_assert_cmphex(cxl_mbox_cmd(&s.mb, CXL_OP_GET_TABLE_DESCRIPTORS,
+                                 in, sizeof(in), NULL, NULL),
+                    ==, CXL_MBOX_RC_INVALID_PAYLOAD_LEN);
+
+    switch_shutdown(&s);
+}
+
+/*
+ * With x-port-drt, DSP 0 uses DRT 2, DSP 1 DRT 0 and USP 2 DRT 1. An RGT
+ * is used by the ports that use the DRT of its index, which DRT 2 does
+ * not have. Port 5, which the switch does not have, uses no table.
+ */
+static void test_pbr_table_descs_port_drt(void)
+{
+    const uint8_t dsp0[] = { 0 }, dsp1[] = { 1 }, usp[] = { 2 };
+    TableDesc d[8];
+    uint16_t n;
+    SwitchState s;
+
+    switch_boot(&s, QEMU_PBR_SWITCH_FMAPI(",num-drts=3,num-rgts=2,"
+                                          "rgt-size=16,"
+                                          "x-port-drt=2:0:1:0:0:1"));
+    claim_primary(&s);
+
+    /* The DRTs, then the RGTs */
+    g_assert_cmphex(get_table_descs(&s, 0, ARRAY_SIZE(d), d, &n),
+                    ==, CXL_MBOX_RC_SUCCESS);
+    g_assert_cmpuint(n, ==, 5);
+    check_table_desc(&d[0], TABLE_DRT, 0, dsp1, ARRAY_SIZE(dsp1));
+    check_table_desc(&d[1], TABLE_DRT, 1, usp, ARRAY_SIZE(usp));
+    check_table_desc(&d[2], TABLE_DRT, 2, dsp0, ARRAY_SIZE(dsp0));
+    check_table_desc(&d[3], TABLE_RGT, 0, dsp1, ARRAY_SIZE(dsp1));
+    check_table_desc(&d[4], TABLE_RGT, 1, usp, ARRAY_SIZE(usp));
+
+    /* From Start Index, at most Number of Descriptors */
+    g_assert_cmphex(get_table_descs(&s, 2, 2, d, &n),
+                    ==, CXL_MBOX_RC_SUCCESS);
+    g_assert_cmpuint(n, ==, 2);
+    check_table_desc(&d[0], TABLE_DRT, 2, dsp0, ARRAY_SIZE(dsp0));
+    check_table_desc(&d[1], TABLE_RGT, 0, dsp1, ARRAY_SIZE(dsp1));
+    g_assert_cmphex(get_table_descs(&s, 4, 0xffff, d, &n),
+                    ==, CXL_MBOX_RC_SUCCESS);
+    g_assert_cmpuint(n, ==, 1);
+    check_table_desc(&d[0], TABLE_RGT, 1, usp, ARRAY_SIZE(usp));
+    g_assert_cmphex(get_table_descs(&s, 5, 1, d, &n),
+                    ==, CXL_MBOX_RC_INVALID_INPUT);
+
+    switch_shutdown(&s);
+}
+
 /*
  * The ports of a PBR switch are PBR capable, the downstream ports, which
  * are 256B Flit capable, always, and the upstream port if it is 256B Flit
@@ -2701,6 +2861,9 @@ int main(int argc, char **argv)
                    test_pbr_configure_pids_reset);
     qtest_add_func("/cxl/pbr/pbr/fmapi/configure-pids-migrate",
                    test_pbr_configure_pids_migrate);
+    qtest_add_func("/cxl/pbr/pbr/fmapi/table-descs", test_pbr_table_descs);
+    qtest_add_func("/cxl/pbr/pbr/fmapi/table-descs-port-drt",
+                   test_pbr_table_descs_port_drt);
     qtest_add_func("/cxl/pbr/pbr/port-state", test_pbr_port_state);
     qtest_add_func("/cxl/pbr/pbr/mailbox-no-hotplug",
                    test_pbr_mailbox_no_hotplug);
