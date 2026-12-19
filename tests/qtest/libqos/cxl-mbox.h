@@ -37,6 +37,8 @@ typedef struct QCXLMbox {
  */
 void cxl_mbox_init(QCXLMbox *mb, QPCIBus *bus, int vendor_id, int device_id,
                    int barno);
+/* As cxl_mbox_init(), for the PCI function at @devfn on @bus */
+void cxl_mbox_init_at(QCXLMbox *mb, QPCIBus *bus, int devfn, int barno);
 void cxl_mbox_uninit(QCXLMbox *mb);
 
 /*

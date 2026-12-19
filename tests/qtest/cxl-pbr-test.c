@@ -125,6 +125,7 @@
 #define CXL_OP_PHYSICAL_PORT_CONTROL    0x5102
 #define CXL_OP_TUNNEL                   0x5300
 #define CXL_OP_IDENTIFY_PBR_SWITCH      0x5700
+#define CXL_OP_GET_PBR_LINK_PARTNER     0x5702
 #define CXL_OP_GET_PID_TARGET_LIST      0x5703
 #define CXL_OP_CONFIGURE_PID_ASSIGNMENT 0x5704
 #define CXL_OP_GET_TABLE_DESCRIPTORS    0x5707
@@ -414,6 +415,7 @@ static void test_hbr_no_pbr_commands(const void *data)
  */
 static const uint16_t pbr_switch_ops[] = {
     CXL_OP_IDENTIFY_PBR_SWITCH,
+    CXL_OP_GET_PBR_LINK_PARTNER,
     CXL_OP_GET_PID_TARGET_LIST,
     CXL_OP_CONFIGURE_PID_ASSIGNMENT,
     CXL_OP_GET_TABLE_DESCRIPTORS,
@@ -3545,6 +3547,258 @@ static void test_pbr_link_port_control(void)
     switch_shutdown(&s);
 }
 
+/* CXL r4.0 Table 7-119 */
+#define LPI_BLOCK_LEN                   0x36
+/* Device Type, CXL r4.0 Section 7.7.11.5.1 */
+#define LPI_DEVICE_TYPE_SWITCH          0x0
+
+/* The PCIe IDs of pbr1, given to it, and the default IDs of pbr2 */
+#define PBR1_VID                        0x1e98
+#define PBR1_DID                        0xabcd
+#define PBR1_SSVID                      0x1234
+#define PBR1_SSID                       0x5678
+#define PBR1_IDS ",vid=" stringify(PBR1_VID) ",did=" stringify(PBR1_DID) \
+    ",ssvid=" stringify(PBR1_SSVID) ",ssid=" stringify(PBR1_SSID)
+
+/* As QEMU_PBR_FABRIC(), with PCIe IDs given to pbr1 */
+#define QEMU_PBR_FABRIC_IDS \
+    QEMU_PBR_SWITCH_FMAPI("") " " \
+    QEMU_PBR_SWITCH1_DEV PBR1_IDS " " QEMU_PBR_SWITCH2_DEV " " \
+    QEMU_PBR_LINK("isl0", "pbr0", PBR0_FPORT1, "pbr1", PBR1_FPORT0) " " \
+    QEMU_PBR_LINK("isl1", "pbr0", PBR0_FPORT2, "pbr2", PBR2_FPORT0) " " \
+    QEMU_PBR_LINK("isl2", "pbr1", PBR1_FPORT2, "pbr2", PBR2_FPORT1)
+
+/*
+ * CXL r4.0 Section 7.7.13.3: Get PBR Link Partner Info (Opcode 5702h),
+ * Tables 7-117 to 7-119, for the @n ports @ports. Returns the return
+ * code; on success, the n Link Partner Info blocks in @info.
+ */
+static uint16_t get_link_partner(SwitchState *s, const uint8_t *ports,
+                                 uint8_t n, uint8_t *info)
+{
+    g_autofree uint8_t *in = g_malloc0(1 + n);
+    size_t outlen = s->mb.payload_max;
+    g_autofree uint8_t *out = g_malloc0(outlen);
+    uint16_t rc;
+
+    in[0] = n;
+    memcpy(in + 1, ports, n);
+    rc = cxl_mbox_cmd(&s->mb, CXL_OP_GET_PBR_LINK_PARTNER, in, 1 + n,
+                      out, &outlen);
+    if (rc != CXL_MBOX_RC_SUCCESS) {
+        return rc;
+    }
+
+    g_assert_cmpuint(outlen, ==, 4 + n * LPI_BLOCK_LEN);
+    g_assert_cmpuint(out[0], ==, n);
+    memcpy(info, out + 4, n * LPI_BLOCK_LEN);
+
+    return rc;
+}
+
+/*
+ * Check the Link Partner Info block @b of port @port, linked to port
+ * @far_port of a PBR switch whose identity Identify (Table 8-216) reports
+ * as @vid, @did, @ssvid, @ssid and @sn, with PID @pid and FMs registered
+ * with UUIDs @primary and @secondary.
+ */
+static void check_link_partner(const uint8_t *b, uint8_t port,
+                               uint8_t far_port, uint16_t pid, uint16_t vid,
+                               uint16_t did, uint16_t ssvid, uint16_t ssid,
+                               uint64_t sn, const uint8_t *primary,
+                               const uint8_t *secondary)
+{
+    g_assert_cmpuint(b[0x00], ==, port);
+    g_assert_cmpuint(b[0x01], ==, far_port);
+    g_assert_cmphex(lduw_le_p(b + 0x02),
+                    ==, pid | LPI_DEVICE_TYPE_SWITCH << 12);
+    /* Link Partner ID, the first 16 bytes of the Identify response */
+    g_assert_cmphex(lduw_le_p(b + 0x04), ==, vid);
+    g_assert_cmphex(lduw_le_p(b + 0x06), ==, did);
+    g_assert_cmphex(lduw_le_p(b + 0x08), ==, ssvid);
+    g_assert_cmphex(lduw_le_p(b + 0x0a), ==, ssid);
+    g_assert_cmphex(ldq_le_p(b + 0x0c), ==, sn);
+    /* Standard FC VC List: VC0; UIO FC VC List: none */
+    g_assert_cmphex(b[0x14], ==, 0x01);
+    g_assert_cmphex(b[0x15], ==, 0x00);
+    g_assert_cmpmem(b + 0x16, 0x10, primary, 0x10);
+    g_assert_cmpmem(b + 0x26, 0x10, secondary, 0x10);
+}
+
+/*
+ * The Link Partner Info of the Fabric Ports of the switch, from the
+ * switches at the other end of their links, which no FM has claimed:
+ * their ports have no PID, and no FM UUID is set. Each block reports the
+ * port it is asked for, in order.
+ */
+static void test_pbr_link_partner(void)
+{
+    const uint8_t ports[] = { PBR0_FPORT2, PBR0_FPORT1 };
+    uint8_t info[2 * LPI_BLOCK_LEN];
+    SwitchState s;
+
+    switch_boot(&s, QEMU_PBR_FABRIC_IDS);
+    claim_primary(&s);
+
+    g_assert_cmphex(get_link_partner(&s, ports, 2, info),
+                    ==, CXL_MBOX_RC_SUCCESS);
+    check_link_partner(info, PBR0_FPORT2, PBR2_FPORT0, CXL_PBR_PID_NONE,
+                       USP_VENDOR_ID, USP_DEVICE_ID, 0, 0, PBR2_SN,
+                       zero_uuid, zero_uuid);
+    check_link_partner(info + LPI_BLOCK_LEN, PBR0_FPORT1, PBR1_FPORT0,
+                       CXL_PBR_PID_NONE, PBR1_VID, PBR1_DID, PBR1_SSVID,
+                       PBR1_SSID, PBR1_SN, zero_uuid, zero_uuid);
+
+    /* No port */
+    g_assert_cmphex(get_link_partner(&s, ports, 0, info),
+                    ==, CXL_MBOX_RC_SUCCESS);
+
+    switch_shutdown(&s);
+}
+
+/*
+ * Get PBR Link Partner Info is Invalid Input for a port that is not a
+ * Fabric Port, an edge port or a port the switch does not have, even
+ * after a Fabric Port, and for more ports than a response fits.
+ */
+static void test_pbr_link_partner_invalid(void)
+{
+    const uint8_t edge[] = { PBR0_FPORT1, 0 };
+    const uint8_t usp[] = { 2 };
+    const uint8_t no_port[] = { PBR0_FPORT2 + 1 };
+    uint8_t info[2 * LPI_BLOCK_LEN];
+    g_autofree uint8_t *many = NULL;
+    uint8_t in[3] = { 2, PBR0_FPORT1, PBR0_FPORT2 };
+    size_t n;
+    SwitchState s;
+
+    switch_boot(&s, QEMU_PBR_FABRIC(""));
+    claim_primary(&s);
+
+    g_assert_cmphex(get_link_partner(&s, edge, ARRAY_SIZE(edge), info),
+                    ==, CXL_MBOX_RC_INVALID_INPUT);
+    g_assert_cmphex(get_link_partner(&s, usp, ARRAY_SIZE(usp), info),
+                    ==, CXL_MBOX_RC_INVALID_INPUT);
+    g_assert_cmphex(get_link_partner(&s, no_port, ARRAY_SIZE(no_port), info),
+                    ==, CXL_MBOX_RC_INVALID_INPUT);
+
+    /* One more port than the blocks that fit in a response */
+    n = (s.mb.payload_max - 4) / LPI_BLOCK_LEN + 1;
+    g_assert_cmpuint(n, <=, 255);
+    many = g_malloc(n);
+    memset(many, PBR0_FPORT1, n);
+    g_assert_cmphex(get_link_partner(&s, many, n, NULL),
+                    ==, CXL_MBOX_RC_INVALID_INPUT);
+
+    /* The Port ID List must have Number of Ports ports */
+    g_assert_cmphex(cxl_mbox_cmd(&s.mb, CXL_OP_GET_PBR_LINK_PARTNER,
+                                 in, 2, NULL, NULL),
+                    ==, CXL_MBOX_RC_INVALID_PAYLOAD_LEN);
+    g_assert_cmphex(cxl_mbox_cmd(&s.mb, CXL_OP_GET_PBR_LINK_PARTNER,
+                                 in, 0, NULL, NULL),
+                    ==, CXL_MBOX_RC_INVALID_PAYLOAD_LEN);
+
+    switch_shutdown(&s);
+}
+
+/*
+ * Two PBR switches that a host sees, each with its upstream port below a
+ * root port and its Switch Mailbox CCI, linked by their Fabric Ports:
+ * port 8 of pbr0, as in QEMU_PBR_SWITCH_FMAPI(), and port 1 of pbr1,
+ * whose upstream port is port 0.
+ */
+#define PBR1_USP_PORT       0
+#define PBR1_FPORT          1
+#define SWCCI0_DEVFN        QPCI_DEVFN(0x5, 0)
+#define SWCCI1_DEVFN        QPCI_DEVFN(0x6, 0)
+#define QEMU_PBR_TWO_HOSTS \
+    QEMU_PBR_SWITCH_FMAPI("") " " \
+    QEMU_PBR_SWITCH1_DEV PBR1_IDS ",x-mailbox-fmapi=on " \
+    "-device cxl-rp,id=rp1,bus=cxl.1,port=1,chassis=0,slot=3 " \
+    "-device cxl-upstream,id=us1,bus=rp1,port=" stringify(PBR1_USP_PORT) \
+    ",sn=0x1235,pbr-switch=pbr1 " \
+    "-device cxl-switch-mailbox-cci,id=swcci1,bus=pcie.0,addr=0x6," \
+    "target=us1 " \
+    QEMU_PBR_LINK("isl0", "pbr0", PBR0_FPORT1, "pbr1", PBR1_FPORT)
+
+/* The targets of pbr1, by Target ID */
+#define PBR1_TARGET_USP                 0
+#define PBR1_TARGET_FPORT               1
+
+/*
+ * The Link Partner Info of a port follows the switch at the other end of
+ * its link as the FM manages that switch, here through its own Switch
+ * Mailbox CCI: the PID the FM assigns its Fabric Port, the sending port's
+ * PID (CXL r4.0 Section 7.7.11.5.1, PBR design, section 17, S18), and
+ * the UUIDs of the FMs that register with it. The other end sees the
+ * same of this switch.
+ */
+static void test_pbr_link_partner_live(void)
+{
+    const PIDAssignment fport[] = { { PID_A, PBR1_TARGET_FPORT, 0 } };
+    const uint8_t port0[] = { PBR0_FPORT1 };
+    const uint8_t port1[] = { PBR1_FPORT };
+    uint8_t info[LPI_BLOCK_LEN];
+    SwitchState s0, s1;
+
+    s0.qs = qtest_pc_boot("%s", QEMU_PBR_TWO_HOSTS);
+    s1.qs = s0.qs;
+    cxl_mbox_init_at(&s0.mb, s0.qs->pcibus, SWCCI0_DEVFN, SWCCI_BAR);
+    cxl_mbox_init_at(&s1.mb, s1.qs->pcibus, SWCCI1_DEVFN, SWCCI_BAR);
+
+    claim_primary(&s0);
+    g_assert_cmphex(get_link_partner(&s0, port0, 1, info),
+                    ==, CXL_MBOX_RC_SUCCESS);
+    check_link_partner(info, PBR0_FPORT1, PBR1_FPORT, CXL_PBR_PID_NONE,
+                       PBR1_VID, PBR1_DID, PBR1_SSVID, PBR1_SSID, PBR1_SN,
+                       zero_uuid, zero_uuid);
+
+    /* The FM claims pbr1 and assigns its Fabric Port a PID */
+    g_assert_cmphex(claim(&s1, CLAIM_REGISTER_PRIMARY, FM_P_PID, fm_p_uuid,
+                          SW_PID2), ==, CXL_MBOX_RC_SUCCESS);
+    g_assert_cmphex(claim(&s1, CLAIM_REGISTER_SECONDARY, FM_S_PID, fm_s_uuid,
+                          0), ==, CXL_MBOX_RC_SUCCESS);
+    g_assert_cmphex(configure_pids(&s1, PID_ASSIGN, fport,
+                                   ARRAY_SIZE(fport)),
+                    ==, CXL_MBOX_RC_SUCCESS);
+
+    g_assert_cmphex(get_link_partner(&s0, port0, 1, info),
+                    ==, CXL_MBOX_RC_SUCCESS);
+    check_link_partner(info, PBR0_FPORT1, PBR1_FPORT, PID_A,
+                       PBR1_VID, PBR1_DID, PBR1_SSVID, PBR1_SSID, PBR1_SN,
+                       fm_p_uuid, fm_s_uuid);
+
+    /* pbr0's Fabric Port has no PID, and pbr0 only a primary FM */
+    g_assert_cmphex(get_link_partner(&s1, port1, 1, info),
+                    ==, CXL_MBOX_RC_SUCCESS);
+    check_link_partner(info, PBR1_FPORT, PBR0_FPORT1, CXL_PBR_PID_NONE,
+                       USP_VENDOR_ID, USP_DEVICE_ID, 0, 0, PBR_SN,
+                       fm_p_uuid, zero_uuid);
+
+    /* Clearing the PID is seen too, and machine reset clears all */
+    g_assert_cmphex(configure_pids(&s1, PID_CLEAR, fport,
+                                   ARRAY_SIZE(fport)),
+                    ==, CXL_MBOX_RC_SUCCESS);
+    g_assert_cmphex(get_link_partner(&s0, port0, 1, info),
+                    ==, CXL_MBOX_RC_SUCCESS);
+    g_assert_cmphex(lduw_le_p(info + 0x02), ==, CXL_PBR_PID_NONE);
+
+    cxl_mbox_uninit(&s0.mb);
+    cxl_mbox_uninit(&s1.mb);
+    qtest_system_reset(s0.qs->qts);
+    cxl_mbox_init_at(&s0.mb, s0.qs->pcibus, SWCCI0_DEVFN, SWCCI_BAR);
+    cxl_mbox_init_at(&s1.mb, s1.qs->pcibus, SWCCI1_DEVFN, SWCCI_BAR);
+    claim_primary(&s0);
+    g_assert_cmphex(get_link_partner(&s0, port0, 1, info),
+                    ==, CXL_MBOX_RC_SUCCESS);
+    check_link_partner(info, PBR0_FPORT1, PBR1_FPORT, CXL_PBR_PID_NONE,
+                       PBR1_VID, PBR1_DID, PBR1_SSVID, PBR1_SSID, PBR1_SN,
+                       zero_uuid, zero_uuid);
+
+    cxl_mbox_uninit(&s1.mb);
+    switch_shutdown(&s0);
+}
+
 /* A PBR link is part of the topology, which is fixed at startup */
 static void test_pbr_link_no_hotplug(void)
 {
@@ -4067,6 +4321,10 @@ int main(int argc, char **argv)
                    test_pbr_link_identify_switch_device);
     qtest_add_func("/cxl/pbr/link/port-state", test_pbr_link_port_state);
     qtest_add_func("/cxl/pbr/link/port-control", test_pbr_link_port_control);
+    qtest_add_func("/cxl/pbr/link/partner", test_pbr_link_partner);
+    qtest_add_func("/cxl/pbr/link/partner-invalid",
+                   test_pbr_link_partner_invalid);
+    qtest_add_func("/cxl/pbr/link/partner-live", test_pbr_link_partner_live);
     qtest_add_func("/cxl/pbr/pbr/mailbox-no-hotplug",
                    test_pbr_mailbox_no_hotplug);
     qtest_add_func("/cxl/pbr/pbr/mailbox-unplug", test_pbr_mailbox_unplug);

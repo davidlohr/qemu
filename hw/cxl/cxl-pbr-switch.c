@@ -174,6 +174,24 @@ bool cxl_pbr_switch_target_has_pid(const CXLPBRSwitch *s, uint16_t pid)
     return false;
 }
 
+/*
+ * The PID of Fabric Port @port of the switch, CXL_PBR_PID_NONE if it has
+ * none or is no Fabric Port
+ */
+uint16_t cxl_pbr_switch_port_pid(const CXLPBRSwitch *s, uint8_t port)
+{
+    int i;
+
+    for (i = 0; i < s->ntargets; i++) {
+        if (s->targets[i].type == CXL_PBR_TARGET_FABRIC_PORT &&
+            s->targets[i].phys_port == port) {
+            return s->targets[i].pid[0];
+        }
+    }
+
+    return CXL_PBR_PID_NONE;
+}
+
 /* The entries of DRT @drt of the switch */
 CXLPBRDRTEntry *cxl_pbr_switch_drt(CXLPBRSwitch *s, uint8_t drt)
 {

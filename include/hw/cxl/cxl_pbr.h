@@ -302,6 +302,7 @@ bool cxl_pbr_switch_add_link(CXLPBRSwitch *s, CXLPBRLink *link,
                              Error **errp);
 void cxl_pbr_switch_del_link(CXLPBRSwitch *s, CXLPBRLink *link);
 bool cxl_pbr_switch_target_has_pid(const CXLPBRSwitch *s, uint16_t pid);
+uint16_t cxl_pbr_switch_port_pid(const CXLPBRSwitch *s, uint8_t port);
 CXLPBRDRTEntry *cxl_pbr_switch_drt(CXLPBRSwitch *s, uint8_t drt);
 CXLPBRRGTEntry *cxl_pbr_switch_rgt(CXLPBRSwitch *s, uint8_t rgt);
 uint8_t cxl_pbr_switch_port_drt(const CXLPBRSwitch *s, uint8_t port);

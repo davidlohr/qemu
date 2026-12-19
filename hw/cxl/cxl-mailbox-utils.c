@@ -138,6 +138,7 @@ enum {
         #define INITIATE_DC_RELEASE         0x5
     PBR_SWITCH = 0x57,
         #define IDENTIFY_PBR_SWITCH         0x0
+        #define GET_PBR_LINK_PARTNER_INFO   0x2
         #define GET_PID_TARGET_LIST         0x3
         #define CONFIGURE_PID_ASSIGNMENT    0x4
         #define GET_TABLE_DESCRIPTORS       0x7
@@ -2853,6 +2854,146 @@ static CXLRetCode cmd_pbr_identify_switch(const struct cxl_cmd *cmd,
     }
 
     *len_out = sizeof(*out);
+    return CXL_MBOX_SUCCESS;
+}
+
+/* CXL r4.0 Section 7.7.13.3, Table 7-117 */
+typedef struct CXLPBRGetLinkPartnerIn {
+    uint8_t num_ports;
+    uint8_t ports[];
+} QEMU_PACKED CXLPBRGetLinkPartnerIn;
+QEMU_BUILD_BUG_ON(sizeof(CXLPBRGetLinkPartnerIn) != 0x1);
+
+/* CXL r4.0 Section 7.7.13.3, Table 7-119 */
+typedef struct CXLPBRLinkPartnerInfo {
+    uint8_t port_id;
+    uint8_t far_port_id;
+    /* Bits[11:0] PID, Bits[15:12] Device Type */
+    uint16_t pid_type;
+    uint8_t link_partner_id[0x10];
+    uint8_t std_fc_vc_list;
+    uint8_t uio_fc_vc_list;
+    uint8_t primary_fm_uuid[0x10];
+    uint8_t secondary_fm_uuid[0x10];
+} QEMU_PACKED CXLPBRLinkPartnerInfo;
+QEMU_BUILD_BUG_ON(sizeof(CXLPBRLinkPartnerInfo) != 0x36);
+
+/* CXL r4.0 Section 7.7.13.3, Table 7-118 */
+typedef struct CXLPBRGetLinkPartnerOut {
+    uint8_t num_ports;
+    uint8_t rsvd[3];
+    CXLPBRLinkPartnerInfo info[];
+} QEMU_PACKED CXLPBRGetLinkPartnerOut;
+QEMU_BUILD_BUG_ON(sizeof(CXLPBRGetLinkPartnerOut) != 0x4);
+
+/* Device Type of the sender of Link Partner Info, Section 7.7.11.5.1 */
+#define CXL_PBR_LPI_DEVICE_TYPE_SWITCH  0x0
+
+/*
+ * The VC lists of Link Partner Info, whose encoding the spec does not
+ * give (Section 7.7.11.5.1): a bitmap of the VCs, as VC0 only, for
+ * standard flow control, and none for UIO, which is not modeled (PBR
+ * design, section 8.6).
+ */
+#define CXL_PBR_LPI_STD_FC_VC_LIST      BIT(0)
+#define CXL_PBR_LPI_UIO_FC_VC_LIST      0
+
+/*
+ * Fill in @info, the Link Partner Info that Fabric Port @port of the PBR
+ * switch @s has received from the other end of its link (Section
+ * 7.7.11.5.1). The VDM "is also sent whenever a payload field value is
+ * updated", so that is what the other end currently is.
+ */
+static CXLRetCode cxl_pbr_fill_link_partner(CXLPBRSwitch *s, uint8_t port,
+                                            CXLPBRLinkPartnerInfo *info)
+{
+    CXLPBRLink *link = s->port_link[port];
+    CXLPBRSwitch *peer = link->a == s ? link->b : link->a;
+    uint8_t far_port = link->a == s ? link->b_port : link->a_port;
+    CXLCCI *peer_cci = cxl_pbr_get_fm_cci(OBJECT(peer));
+    CXLIdentifyOut id;
+
+    if (!peer_cci) {
+        return CXL_MBOX_INTERNAL_ERROR;
+    }
+
+    memset(info, 0, sizeof(*info));
+    info->port_id = port;
+    info->far_port_id = far_port;
+    /*
+     * The PID is that of the sending port, FFFh if it has none, rather
+     * than that of the sending switch, which only the PTH SPID of the VDM
+     * carries (PBR design, section 17, S18). The ends of a link are both
+     * PBR switches.
+     */
+    stw_le_p(&info->pid_type,
+             cxl_pbr_switch_port_pid(peer, far_port) |
+             CXL_PBR_LPI_DEVICE_TYPE_SWITCH << 12);
+    /* "the first 16 bytes of the Identify Output Payload" of the sender */
+    cxl_cci_fill_identify(peer_cci, &id);
+    QEMU_BUILD_BUG_ON(sizeof(id) < sizeof(info->link_partner_id));
+    memcpy(info->link_partner_id, &id, sizeof(info->link_partner_id));
+    info->std_fc_vc_list = CXL_PBR_LPI_STD_FC_VC_LIST;
+    info->uio_fc_vc_list = CXL_PBR_LPI_UIO_FC_VC_LIST;
+    /* All 0s if not initialized, as when no FM is registered */
+    memcpy(info->primary_fm_uuid, peer->comp.primary.uuid.data,
+           sizeof(info->primary_fm_uuid));
+    memcpy(info->secondary_fm_uuid, peer->comp.secondary.uuid.data,
+           sizeof(info->secondary_fm_uuid));
+
+    return CXL_MBOX_SUCCESS;
+}
+
+/*
+ * CXL r4.0 Section 7.7.13.3: Get PBR Link Partner Info (Opcode 5702h).
+ * Only Fabric Ports, the ends of PBR links, receive Link Partner Info:
+ * any other port is Invalid Input, as are more ports than a response
+ * fits.
+ */
+static CXLRetCode cmd_pbr_get_link_partner_info(const struct cxl_cmd *cmd,
+                                                uint8_t *payload_in,
+                                                size_t len_in,
+                                                uint8_t *payload_out,
+                                                size_t *len_out,
+                                                CXLCCI *cci)
+{
+    CXLPBRGetLinkPartnerIn *in = (void *)payload_in;
+    CXLPBRGetLinkPartnerOut *out = (void *)payload_out;
+    CXLPBRSwitch *s = cxl_pbr_switch_from_cci(cci);
+    size_t out_len;
+    int i;
+
+    if (!s) {
+        return CXL_MBOX_UNSUPPORTED;
+    }
+    if (len_in < sizeof(*in) ||
+        len_in != sizeof(*in) + in->num_ports * sizeof(in->ports[0])) {
+        return CXL_MBOX_INVALID_PAYLOAD_LENGTH;
+    }
+    out_len = sizeof(*out) + in->num_ports * sizeof(out->info[0]);
+    if (out_len > cci->payload_max) {
+        return CXL_MBOX_INVALID_INPUT;
+    }
+
+    for (i = 0; i < in->num_ports; i++) {
+        if (s->port_role[in->ports[i]] != CXL_PBR_PORT_FABRIC) {
+            return CXL_MBOX_INVALID_INPUT;
+        }
+    }
+
+    /* The input and output payloads may be the same buffer */
+    for (i = in->num_ports - 1; i >= 0; i--) {
+        CXLRetCode ret = cxl_pbr_fill_link_partner(s, in->ports[i],
+                                                   &out->info[i]);
+
+        if (ret != CXL_MBOX_SUCCESS) {
+            return ret;
+        }
+    }
+    out->num_ports = in->num_ports;
+    memset(out->rsvd, 0, sizeof(out->rsvd));
+
+    *len_out = out_len;
     return CXL_MBOX_SUCCESS;
 }
 
@@ -5940,6 +6081,9 @@ static const struct cxl_cmd cxl_cmd_set_pbr_component[256][256] = {
 static const struct cxl_cmd cxl_cmd_set_pbr_switch[256][256] = {
     [PBR_SWITCH][IDENTIFY_PBR_SWITCH] = { "PBR_SWITCH_IDENTIFY_PBR_SWITCH",
                                           cmd_pbr_identify_switch, 0, 0 },
+    [PBR_SWITCH][GET_PBR_LINK_PARTNER_INFO] = {
+        "PBR_SWITCH_GET_PBR_LINK_PARTNER_INFO",
+        cmd_pbr_get_link_partner_info, ~0, 0 },
     [PBR_SWITCH][GET_PID_TARGET_LIST] = { "PBR_SWITCH_GET_PID_TARGET_LIST",
                                           cmd_pbr_get_pid_target_list, 4, 0 },
     [PBR_SWITCH][CONFIGURE_PID_ASSIGNMENT] = {

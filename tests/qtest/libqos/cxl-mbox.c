@@ -46,15 +46,11 @@ static void save_fn(QPCIDevice *dev, int devfn, void *data)
     *pdev = dev;
 }
 
-void cxl_mbox_init(QCXLMbox *mb, QPCIBus *bus, int vendor_id, int device_id,
-                   int barno)
+/* Enable mb->dev, map BAR @barno and locate the Primary Mailbox */
+static void cxl_mbox_setup(QCXLMbox *mb, int barno)
 {
     uint64_t barsize, cap;
     int i, count;
-
-    memset(mb, 0, sizeof(*mb));
-    qpci_device_foreach(bus, vendor_id, device_id, save_fn, &mb->dev);
-    g_assert_nonnull(mb->dev);
 
     qpci_device_enable(mb->dev);
     mb->bar = qpci_iomap(mb->dev, barno, &barsize);
@@ -84,6 +80,23 @@ void cxl_mbox_init(QCXLMbox *mb, QPCIBus *bus, int vendor_id, int device_id,
     g_assert_cmpuint(mb->payload_max, >=, 256);
     g_assert_cmpuint(mb->off + CXL_MBOX_PAYLOAD + mb->payload_max, <=,
                      barsize);
+}
+
+void cxl_mbox_init(QCXLMbox *mb, QPCIBus *bus, int vendor_id, int device_id,
+                   int barno)
+{
+    memset(mb, 0, sizeof(*mb));
+    qpci_device_foreach(bus, vendor_id, device_id, save_fn, &mb->dev);
+    g_assert_nonnull(mb->dev);
+    cxl_mbox_setup(mb, barno);
+}
+
+void cxl_mbox_init_at(QCXLMbox *mb, QPCIBus *bus, int devfn, int barno)
+{
+    memset(mb, 0, sizeof(*mb));
+    mb->dev = qpci_device_find(bus, devfn);
+    g_assert_nonnull(mb->dev);
+    cxl_mbox_setup(mb, barno);
 }
 
 void cxl_mbox_uninit(QCXLMbox *mb)
