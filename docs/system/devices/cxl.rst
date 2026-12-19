@@ -550,11 +550,17 @@ The properties of cxl-pbr-switch describe what the commands report:
 * ``rgt-size``, the entries of an RGT, a power of 2 up to 256, default
   256;
 * ``host-pids``, the number of PIDs the Host Edge Port may be assigned,
-  1 to 8, default 1.
+  1 to 8, default 1;
+* ``x-port-drt``, for testing, the DRT each physical port uses, by port
+  number, as DRT indices separated by ``:``, such as ``1:0:1`` for ports
+  0 and 2 to use DRT 1 and port 1 DRT 0. The ports it does not list use
+  DRT 0. No command sets which DRT a port uses. It is not a list
+  property, which could only be set with a JSON ``-device``, created
+  after the ports that name the switch.
 
 For instance::
 
-  -device cxl-pbr-switch,id=pbr0,sn=0x5000,num-drts=2,num-rgts=1,rgt-size=16,x-mailbox-fmapi=on \
+  -device cxl-pbr-switch,id=pbr0,sn=0x5000,num-drts=2,num-rgts=1,rgt-size=16,x-port-drt=1:0:1,x-mailbox-fmapi=on \
 
 The commands implemented are:
 
@@ -575,6 +581,24 @@ The commands implemented are:
   assignments of a request are made in order, and either all of them
   or, if one is invalid, none. Claim Ownership does not assign the
   switch the PID of a target either.
+* Get Table Descriptors lists the DRTs, then the RGTs, each with the
+  physical ports of the switch that use it: those that ``x-port-drt``
+  gives a DRT, and, for an RGT, those that use the DRTs associated with
+  it. DRT n uses RGT n, if the switch has one, and no command sets that
+  either.
+* Get DRT and Set DRT read and write the 4096 entries of a DRT. An entry
+  may route to a physical port of the switch, or to an entry of the RGT
+  of the DRT. Get DRT reports the RGT of a DRT that has none as FFh,
+  which the spec does not define.
+* Get RGT and Set RGT read and write the entries of an RGT, and only a
+  switch with RGTs has them. The valid egress ports of an entry must be
+  physical ports of the switch, and its dynamic routing mode must be
+  Random, the only one supported.
+
+Set DRT and Set RGT set the entries of a request either all or, if one
+is invalid, none. Get DRT and Get RGT return no more entries than fit in
+a response. The tables are stored and reported only: QEMU routes no
+message by them yet.
 
 The targets are found when the machine is built, from the ports that
 name the switch. Two ports of a PBR switch with the same physical port
@@ -584,13 +608,14 @@ is 256B Flit capable (``x-256b-flit=on``), as PBR Flit mode relies on
 PCIe Flit mode.
 
 The PIDs of the targets are cleared on machine reset, with the PID and
-the FM registrations of the switch, and are migrated with them.
+the FM registrations of the switch, and every DRT entry is made Invalid
+and every RGT entry 0. All are migrated.
 
 Not modeled yet:
 
-* The routing table commands (opcodes 5707h to 570Bh), PBR links
-  between switches and Get PBR Link Partner Info, PID bindings, Fabric
-  Crawl Out, GAEs and GFDs.
+* PBR links between switches and Get PBR Link Partner Info, PID
+  bindings, Fabric Crawl Out, routing by the DRTs and RGTs, GAEs and
+  GFDs.
 * Fabric ports, and so PIDs shared by fabric ports.
 * A PBR switch with more than one VCS, or with none visible to a host.
 
