@@ -2701,23 +2701,30 @@ static CXLRetCode cxl_pbr_read_cdat(CDATObject *cdat,
 
 /*
  * The CDAT of the device hosting the CCI, if it has one. That of a switch
- * upstream port is built when first read, as over DOE.
+ * upstream port is built when first read, as over DOE. A PBR switch
+ * hosting the CCI itself has that of the upstream port of its VCS, if it
+ * has one: a switch no host sees has none (PBR design, section 17, S6).
  */
 static CDATObject *cxl_cci_get_cdat(CXLCCI *cci, Error **errp)
 {
     ERRP_GUARD();
+    Object *obj = OBJECT(cci->d);
 
-    if (object_dynamic_cast(OBJECT(cci->d), TYPE_CXL_TYPE3)) {
-        return &CXL_TYPE3(cci->d)->cxl_cstate.cdat;
+    if (object_dynamic_cast(obj, TYPE_CXL_PBR_SWITCH)) {
+        obj = OBJECT(CXL_PBR_SWITCH(obj)->usp);
     }
-    if (object_dynamic_cast(OBJECT(cci->d), TYPE_CXL_USP)) {
-        CXLComponentState *cxl_cstate = &CXL_USP(cci->d)->cxl_cstate;
+    if (object_dynamic_cast(obj, TYPE_CXL_TYPE3)) {
+        return &CXL_TYPE3(obj)->cxl_cstate.cdat;
+    }
+    if (object_dynamic_cast(obj, TYPE_CXL_USP)) {
+        CXLComponentState *cxl_cstate = &CXL_USP(obj)->cxl_cstate;
 
         cxl_doe_cdat_update(cxl_cstate, errp);
         return *errp ? NULL : &cxl_cstate->cdat;
     }
     return NULL;
 }
+
 
 /* CXL r4.0 Section 8.2.10.8.3: Read CDAT (Opcode 0702h) */
 static CXLRetCode cmd_pbr_read_cdat(const struct cxl_cmd *cmd,
@@ -2751,7 +2758,11 @@ static CXLRetCode cmd_pbr_read_cdat(const struct cxl_cmd *cmd,
         return CXL_MBOX_INTERNAL_ERROR;
     }
     if (!cdat) {
-        return CXL_MBOX_UNSUPPORTED;
+        /*
+         * A PBR switch with no upstream port has no CDAT to return, and,
+         * with no GAE modeled, no other: as for any other Target PID
+         */
+        return pbr ? CXL_MBOX_INVALID_INPUT : CXL_MBOX_UNSUPPORTED;
     }
 
     return cxl_pbr_read_cdat(cdat, in, (void *)payload_out, len_out,
@@ -5906,6 +5917,32 @@ static const struct cxl_cmd cxl_cmd_set_pbr_switch_rgt[256][256] = {
     [PBR_SWITCH][SET_RGT] = { "PBR_SWITCH_SET_RGT", cmd_pbr_set_rgt, ~0, 0 },
 };
 
+/*
+ * The Generic Component and Physical Switch commands of the MCTP-based CCI
+ * of a PBR switch, the Switch MCTP column of CXL r4.0 Tables 8-215 and
+ * 8-397, but for those of the PBR Component and PBR Switch Command Sets:
+ * those mandatory on a switch that supports the FM API MCTP message type
+ * (0001h to 0004h, 5100h, 5101h), and Get Supported Logs and Get Log, which
+ * an FM that is not the primary FM may send (Section 7.7.12.2). Physical
+ * Port Control is optional there, and not provided.
+ */
+static const struct cxl_cmd cxl_cmd_set_pbr_switch_fm[256][256] = {
+    [INFOSTAT][IS_IDENTIFY] = { "IDENTIFY", cmd_infostat_identify, 0, 0 },
+    [INFOSTAT][BACKGROUND_OPERATION_STATUS] = { "BACKGROUND_OPERATION_STATUS",
+        cmd_infostat_bg_op_sts, 0, 0 },
+    [INFOSTAT][GET_RESPONSE_MSG_LIMIT] = { "GET_RESPONSE_MSG_LIMIT",
+                                           cmd_get_response_msg_limit, 0, 0 },
+    [INFOSTAT][SET_RESPONSE_MSG_LIMIT] = { "SET_RESPONSE_MSG_LIMIT",
+                                           cmd_set_response_msg_limit, 1, 0 },
+    [LOGS][GET_SUPPORTED] = { "LOGS_GET_SUPPORTED", cmd_logs_get_supported, 0,
+                              0 },
+    [LOGS][GET_LOG] = { "LOGS_GET_LOG", cmd_logs_get_log, 0x18, 0 },
+    [PHYSICAL_SWITCH][IDENTIFY_SWITCH_DEVICE] = { "IDENTIFY_SWITCH_DEVICE",
+        cmd_identify_switch_device, 0, 0 },
+    [PHYSICAL_SWITCH][GET_PHYSICAL_PORT_STATE] = { "SWITCH_PHYSICAL_PORT_STATS",
+        cmd_get_physical_port_state, ~0, 0 },
+};
+
 static const struct cxl_cmd cxl_cmd_set_fm_dcd[256][256] = {
     [FMAPI_DCD_MGMT][GET_DCD_INFO] = { "GET_DCD_INFO",
         cmd_fm_get_dcd_info, 0, 0 },
@@ -6198,6 +6235,28 @@ void cxl_initialize_mailbox_swcci(CXLCCI *cci, DeviceState *intf,
             cxl_copy_cci_commands(cci, cxl_cmd_set_pbr_switch_rgt);
         }
     }
+    cxl_init_cci(cci, payload_max);
+}
+
+/*
+ * The MCTP-based CCI of the PBR switch @d, hosted by the switch: the
+ * Generic Component, Physical Switch, PBR Component and PBR Switch
+ * Command Sets, as CXL r4.0 Tables 8-215 and 8-397 require on the Switch
+ * MCTP CCI of a PBR switch.
+ */
+void cxl_initialize_pbr_switch_fm_cci(CXLCCI *cci, DeviceState *d,
+                                      size_t payload_max)
+{
+    CXLPBRSwitch *pbr = CXL_PBR_SWITCH(d);
+
+    cxl_copy_cci_commands(cci, cxl_cmd_set_pbr_switch_fm);
+    cxl_copy_cci_commands(cci, cxl_cmd_set_pbr_component);
+    cxl_copy_cci_commands(cci, cxl_cmd_set_pbr_switch);
+    if (pbr->num_rgts) {
+        cxl_copy_cci_commands(cci, cxl_cmd_set_pbr_switch_rgt);
+    }
+    cci->d = d;
+    cci->intf = d;
     cxl_init_cci(cci, payload_max);
 }
 

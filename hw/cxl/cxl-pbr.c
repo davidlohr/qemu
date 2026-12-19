@@ -22,6 +22,19 @@ CXLPBRComponentState *cxl_pbr_get_state(Object *obj)
     return k->get_state(obj);
 }
 
+/* The MCTP-based CCI of the PBR component @obj, NULL if it has none */
+CXLCCI *cxl_pbr_get_fm_cci(Object *obj)
+{
+    CXLPBRComponentClass *k;
+
+    if (!obj || !object_dynamic_cast(obj, TYPE_CXL_PBR_COMPONENT)) {
+        return NULL;
+    }
+    k = CXL_PBR_COMPONENT_GET_CLASS(obj);
+
+    return k->get_fm_cci ? k->get_fm_cci(obj) : NULL;
+}
+
 /*
  * The state of the PBR component hosting @cci, or NULL if the device
  * hosting it is not a PBR component. The CCI of a Switch Mailbox CCI

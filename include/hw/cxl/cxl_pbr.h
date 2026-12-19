@@ -81,9 +81,15 @@ struct CXLPBRComponentClass {
 
     /* The PBR component state of @obj */
     CXLPBRComponentState *(*get_state)(Object *obj);
+    /*
+     * The CCI of @obj that FMs reach over its PBR links (CXL r4.0 Section
+     * 7.7.11.6), an MCTP-based CCI, or NULL if it has none
+     */
+    CXLCCI *(*get_fm_cci)(Object *obj);
 };
 
 CXLPBRComponentState *cxl_pbr_get_state(Object *obj);
+CXLCCI *cxl_pbr_get_fm_cci(Object *obj);
 CXLPBRComponentState *cxl_pbr_state_from_cci(CXLCCI *cci);
 
 void cxl_pbr_component_init(CXLPBRComponentState *s);
@@ -184,6 +190,12 @@ typedef struct CXLPBRRGTEntry {
 /* Associated RGT Index of a DRT that has no RGT */
 #define CXL_PBR_RGT_NONE 0xff
 
+/*
+ * The maximum message payload of the MCTP-based CCI of a PBR switch,
+ * 1024 bytes, the largest Identify may report (CXL r4.0 Table 8-216)
+ */
+#define CXL_PBR_FM_CCI_PAYLOAD_MAX 1024
+
 /* A PBR switch, a cxl-pbr-component */
 #define TYPE_CXL_PBR_SWITCH "cxl-pbr-switch"
 OBJECT_DECLARE_SIMPLE_TYPE(CXLPBRSwitch, CXL_PBR_SWITCH)
@@ -223,6 +235,14 @@ struct CXLPBRSwitch {
     uint8_t port_drt[CXL_PBR_MAX_PORTS];
 
     CXLPBRComponentState comp;
+    /*
+     * The MCTP-based CCI of the switch, hosted by the switch itself,
+     * which FMs reach over its PBR links. Its maximum message payload,
+     * which Set Response Message Limit may change, is migrated through
+     * fm_cci_payload_max.
+     */
+    CXLCCI fm_cci;
+    uint32_t fm_cci_payload_max;
     /*
      * The routing tables, FM-programmed state: num_drts DRTs of
      * CXL_PBR_DRT_ENTRIES entries, then num_rgts RGTs of rgt_size entries,

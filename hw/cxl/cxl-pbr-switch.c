@@ -256,6 +256,11 @@ static CXLPBRComponentState *cxl_pbr_switch_get_state(Object *obj)
     return &CXL_PBR_SWITCH(obj)->comp;
 }
 
+static CXLCCI *cxl_pbr_switch_get_fm_cci(Object *obj)
+{
+    return &CXL_PBR_SWITCH(obj)->fm_cci;
+}
+
 /*
  * Parse x-port-drt, the DRT of each physical port, by port number: DRT
  * indices separated by ':', as a list property could not be set with the
@@ -331,6 +336,16 @@ static void cxl_pbr_switch_realize(DeviceState *dev, Error **errp)
     s->rgt = s->rgt_bytes ? g_malloc0(s->rgt_bytes) : NULL;
 
     /*
+     * The MCTP-based CCI of the switch, which FMs reach over its PBR
+     * links (CXL r4.0 Section 7.7.11.6): the first ingress of the
+     * switch, as a Switch Mailbox CCI refers to the switch.
+     */
+    cxl_initialize_pbr_switch_fm_cci(&s->fm_cci, dev,
+                                     CXL_PBR_FM_CCI_PAYLOAD_MAX);
+    cxl_pbr_ingress_add(&s->comp, &s->fm_cci, CXL_PBR_PID_NONE,
+                        &error_abort);
+
+    /*
      * The ports of the switch refer to it, and so are realized after it:
      * they are known once the machine is built. The switch cannot be
      * hotplugged, so that is still to come.
@@ -352,6 +367,8 @@ static void cxl_pbr_switch_unrealize(DeviceState *dev)
 
     qemu_unregister_resettable(OBJECT(dev));
     qemu_remove_machine_init_done_notifier(&s->machine_done);
+    cxl_pbr_ingress_del(&s->comp, &s->fm_cci);
+    cxl_destroy_cci(&s->fm_cci);
     g_free(s->drt);
     s->drt = NULL;
     g_free(s->rgt);
@@ -365,6 +382,8 @@ static void cxl_pbr_switch_reset_hold(Object *obj, ResetType type)
     cxl_pbr_component_reset(&s->comp);
     cxl_pbr_switch_reset_targets(s);
     cxl_pbr_switch_reset_tables(s);
+    /* Set Response Message Limit lasts until reset */
+    s->fm_cci.payload_max = CXL_PBR_FM_CCI_PAYLOAD_MAX;
 }
 
 static void cxl_pbr_switch_instance_init(Object *obj)
@@ -453,6 +472,48 @@ static const VMStateDescription vmstate_cxl_pbr_switch_tables = {
     },
 };
 
+/* Sent only once Set Response Message Limit has changed it */
+static bool cxl_pbr_switch_fm_cci_needed(void *opaque)
+{
+    CXLPBRSwitch *s = opaque;
+
+    return s->fm_cci.payload_max != CXL_PBR_FM_CCI_PAYLOAD_MAX;
+}
+
+static int cxl_pbr_switch_fm_cci_pre_save(void *opaque)
+{
+    CXLPBRSwitch *s = opaque;
+
+    s->fm_cci_payload_max = s->fm_cci.payload_max;
+    return 0;
+}
+
+/* A limit Set Response Message Limit may set: 2^8 to 2^10 bytes */
+static int cxl_pbr_switch_fm_cci_post_load(void *opaque, int version_id)
+{
+    CXLPBRSwitch *s = opaque;
+    uint32_t max = s->fm_cci_payload_max;
+
+    if (!is_power_of_2(max) || max < 256 || max > CXL_PBR_FM_CCI_PAYLOAD_MAX) {
+        return -EINVAL;
+    }
+    s->fm_cci.payload_max = max;
+    return 0;
+}
+
+static const VMStateDescription vmstate_cxl_pbr_switch_fm_cci = {
+    .name = TYPE_CXL_PBR_SWITCH "/fm-cci",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .needed = cxl_pbr_switch_fm_cci_needed,
+    .pre_save = cxl_pbr_switch_fm_cci_pre_save,
+    .post_load = cxl_pbr_switch_fm_cci_post_load,
+    .fields = (const VMStateField[]) {
+        VMSTATE_UINT32(fm_cci_payload_max, CXLPBRSwitch),
+        VMSTATE_END_OF_LIST()
+    },
+};
+
 static const VMStateDescription vmstate_cxl_pbr_switch = {
     .name = TYPE_CXL_PBR_SWITCH,
     .version_id = 1,
@@ -465,6 +526,7 @@ static const VMStateDescription vmstate_cxl_pbr_switch = {
     .subsections = (const VMStateDescription * const []) {
         &vmstate_cxl_pbr_switch_targets,
         &vmstate_cxl_pbr_switch_tables,
+        &vmstate_cxl_pbr_switch_fm_cci,
         NULL
     },
 };
@@ -503,6 +565,7 @@ static void cxl_pbr_switch_class_init(ObjectClass *oc, const void *data)
     device_class_set_props(dc, cxl_pbr_switch_props);
     rc->phases.hold = cxl_pbr_switch_reset_hold;
     pc->get_state = cxl_pbr_switch_get_state;
+    pc->get_fm_cci = cxl_pbr_switch_get_fm_cci;
 }
 
 static const TypeInfo cxl_pbr_switch_info = {
