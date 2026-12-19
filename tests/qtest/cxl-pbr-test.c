@@ -3799,6 +3799,38 @@ static void test_pbr_link_partner_live(void)
     switch_shutdown(&s0);
 }
 
+/*
+ * The PIDs of the Fabric Ports are migrated with those of the other
+ * targets, and the destination, built with the same links, has the same
+ * targets.
+ */
+static void test_pbr_link_migrate(void)
+{
+    const PIDAssignment pids[] = {
+        { PID_A, TARGET_FPORT1, 0 },
+        { PID_A, TARGET_FPORT2, 0 },
+        { PID_B, TARGET_DSP1, 0 },
+    };
+    const uint16_t want[] = {
+        CXL_PBR_PID_NONE, PID_B, CXL_PBR_PID_NONE, PID_A, PID_A,
+    };
+    uint16_t pid[5];
+    SwitchState src, dst;
+
+    switch_boot(&src, QEMU_PBR_FABRIC(""));
+    claim_primary(&src);
+    g_assert_cmphex(configure_pids(&src, PID_ASSIGN, pids, ARRAY_SIZE(pids)),
+                    ==, CXL_MBOX_RC_SUCCESS);
+
+    switch_migrate(&src, &dst, QEMU_PBR_FABRIC(""));
+
+    check_pbr(&dst, SW_PID, FM_P_PID, fm_p_uuid, CXL_PBR_PID_NONE,
+              zero_uuid);
+    get_fabric_target_pids(&dst, pid);
+    g_assert_cmpmem(pid, sizeof(pid), want, sizeof(want));
+    switch_shutdown(&dst);
+}
+
 /* A PBR link is part of the topology, which is fixed at startup */
 static void test_pbr_link_no_hotplug(void)
 {
@@ -4325,6 +4357,7 @@ int main(int argc, char **argv)
     qtest_add_func("/cxl/pbr/link/partner-invalid",
                    test_pbr_link_partner_invalid);
     qtest_add_func("/cxl/pbr/link/partner-live", test_pbr_link_partner_live);
+    qtest_add_func("/cxl/pbr/link/migrate", test_pbr_link_migrate);
     qtest_add_func("/cxl/pbr/pbr/mailbox-no-hotplug",
                    test_pbr_mailbox_no_hotplug);
     qtest_add_func("/cxl/pbr/pbr/mailbox-unplug", test_pbr_mailbox_unplug);
