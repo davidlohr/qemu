@@ -446,9 +446,10 @@ PBR fabrics
 A CXL fabric may route by the PBR ID (PID) of its ports rather than by
 the PCIe hierarchy (Port Based Routing, PBR, CXL r4.0 Section 7.7). A
 Fabric Manager (FM) claims each PBR component of the fabric and assigns
-it a PID. QEMU models a PBR switch as seen by a single host. The host
-sees the same switch as without PBR. The FM uses the switch's Switch
-Mailbox CCI.
+it a PID. QEMU models PBR switches as seen by a single host, and the
+PBR links between them. The host sees the same switch as without PBR,
+and does not see the switches linked to it. The FM uses the switch's
+Switch Mailbox CCI.
 
 A PBR switch is created with cxl-pbr-switch, which sits on no bus.
 Its upstream port names it with ``pbr-switch``, and so it must come
@@ -469,8 +470,10 @@ before that port on the command line::
   -device cxl-type3,bus=swport1,volatile-memdev=vmem1,id=cxl-vmem1,sn=0x2 \
   -M cxl-fmw.0.targets.0=cxl.1,cxl-fmw.0.size=4G
 
-A PBR switch has one upstream port, which must be connected to a CXL
-root port (CXL r4.0 Section 7.7.5), and so a single VCS.
+A PBR switch has at most one upstream port, which must be connected to
+a CXL root port (CXL r4.0 Section 7.7.5), and so at most a single VCS.
+A switch with no upstream port is only reached over PBR links, as
+described under PBR links.
 
 Its Switch Mailbox CCI carries the PBR Component Command Set (CXL r4.0
 Section 8.2.10.8) as well as the commands of any switch:
@@ -485,8 +488,7 @@ Section 8.2.10.8) as well as the commands of any switch:
 
 The PID and the FM registrations belong to the switch, and apply to all
 its CCIs (CXL r4.0 Section 8.2.10.8.2). Type 3 devices are not PBR
-components: through a Tunnel Management Command, they report no PID and
-no FM.
+components: they have no PID and no FM registered.
 
 The spec does not say how a switch tells which FM sent a request that
 did not arrive over a PBR link. QEMU takes each CCI of the switch to be
@@ -527,10 +529,11 @@ Mailbox CCI answers. Until an FM claims the switch, Identify Switch
 Device, Get Physical Port State and the other switch commands fail with
 Unsupported, and so does the Tunnel Management Command (opcode 5300h),
 whatever the command it carries and the device it is for. A test or
-script that sends such commands to an HBR switch, for instance to manage
-a Type 3 device below it, must first claim the switch when it is a PBR
-switch. The Type 3 devices below the switch are not PBR components:
-their own CCIs are not gated.
+script that sends such commands to an HBR switch must first claim the
+switch when it is a PBR switch, and cannot reach the Type 3 devices
+below it with the Tunnel Management Command, as described below. The
+Type 3 devices below the switch are not PBR components: their own CCIs
+are not gated.
 
 PBR switch commands
 ~~~~~~~~~~~~~~~~~~~
@@ -541,7 +544,8 @@ for a switch, so for testing, ``x-mailbox-fmapi=on`` on cxl-pbr-switch
 puts the command set on its Switch Mailbox CCI, against Table 8-397.
 Without it, as on an HBR switch, the commands are Unsupported. Like any
 command other than the five above, they are accepted from the primary
-FM only, and listed in the Command Effects Log to it only.
+FM only, and listed in the Command Effects Log to it only. The
+MCTP-based CCI of the switch has them, as described under PBR links.
 
 The properties of cxl-pbr-switch describe what the commands report:
 
@@ -607,17 +611,102 @@ ports of a PBR switch as PBR capable, and its upstream port too when it
 is 256B Flit capable (``x-256b-flit=on``), as PBR Flit mode relies on
 PCIe Flit mode.
 
+QEMU models no MLD port in a PBR switch, so a Type 3 device below one
+of its downstream ports is an SLD (CXL r4.0 Table 7-113). Get Physical
+Port State reports it as such, Connected Device Type 04h, where an HBR
+switch reports an MLD, 05h, and a Supported LD Count of 0 for every
+downstream port of a PBR switch, where an HBR switch reports 3. The
+valid targets of the Tunnel Management Command of a switch are its MLD
+Ports (CXL r4.0 Section 7.6.7.3.1): on a PBR switch, the command is
+Invalid Input for every port, and does not reach the FM-owned LD of the
+Type 3 device below it.
+
 The PIDs of the targets are cleared on machine reset, with the PID and
 the FM registrations of the switch, and every DRT entry is made Invalid
 and every RGT entry 0. All are migrated.
 
+PBR links
+~~~~~~~~~
+The PBR switches of a fabric are linked by their Fabric Ports, through
+Inter-Switch Links (CXL r4.0 Section 7.7.5). A link is created with
+cxl-pbr-link, which, like cxl-pbr-switch, sits on no bus, and names the
+switch and physical port number of each end: ``a`` and ``a-port``, ``b``
+and ``b-port``. It must come after both switches on the command line.
+A switch whose ports are all Fabric Ports, with no upstream port, is in
+the middle of the fabric, and no host sees it (CXL r4.0 Section
+7.7.6.1). For instance, two such switches, pbr1 and pbr2, each linked to
+the other and to the switch pbr0 above::
+
+  -device cxl-pbr-switch,id=pbr1,sn=0x5001 \
+  -device cxl-pbr-switch,id=pbr2,sn=0x5002 \
+  -device cxl-pbr-link,id=isl0,a=pbr0,a-port=8,b=pbr1,b-port=0 \
+  -device cxl-pbr-link,id=isl1,a=pbr0,a-port=9,b=pbr2,b-port=0 \
+  -device cxl-pbr-link,id=isl2,a=pbr1,a-port=1,b=pbr2,b-port=1
+
+The host sees pbr0 as before. Its Fabric Ports, 8 and 9, are no PCI
+devices: ISL PPBs need no PCIe enumeration (CXL r4.0 Section 7.7.11.6).
+
+A link joins two different switches: a link from a switch to itself
+fails to realize. Fabric Ports share the physical port numbers of their
+switch with its upstream and downstream ports, and a number used twice
+is an error. Links cannot be hotplugged, and they have no state of
+their own. If the guest unplugs the upstream port of a switch, the
+switch keeps its Fabric Ports.
+
+On a PBR switch with links:
+
+* Get PID Target List lists each Fabric Port as a target, of Target
+  Type Fabric Port, in physical port order with the edge ports. Its PID,
+  which Configure PID Assignment assigns, may be shared with the other
+  Fabric Ports of the switch, but not with an edge port (CXL r4.0
+  Section 7.7.13.4).
+* A DRT or RGT entry may route to a Fabric Port.
+* Identify Switch Device counts the Fabric Ports among the physical
+  ports of the switch, but not among its vPPBs.
+* Get Physical Port State reports a Fabric Port in state Fabric Port,
+  connected to a PBR component, PBR and 256B Flit capable, with
+  Connected Device Mode reserved, as it is for any port but a DSP, and
+  its link up, in L0, at x16 and 64 GT/s.
+* Physical Port Control does not control the PPB of a Fabric Port, an
+  ISL PPB, which is not modeled: the port is Invalid Input.
+* Get PBR Link Partner Info reports, for a Fabric Port, what the
+  Link Partner Info that the other end of its link sends says (CXL r4.0
+  Section 7.7.11.5.1): the port number at the other end, its PID, or
+  FFFh until the FM assigns it one, the first 16 bytes of the Identify
+  response of the other switch, VC0 as the Standard FC VC List and no
+  UIO VC, as the spec does not give their encoding, and the UUIDs of
+  the FMs registered with the other switch, or 0. The spec gives the
+  PID of the sending port there, rather than that of the sending
+  switch. QEMU sends no message on the link: the info is that of the
+  other switch as it is when the command runs. Any port but a Fabric
+  Port is Invalid Input.
+
+Each cxl-pbr-switch also has an MCTP-based CCI, which FMs reach over
+its PBR links (CXL r4.0 Section 7.7.11.6), and which is not a function
+of its upstream port. It carries the commands that Tables 8-215 and
+8-397 require on the MCTP-based CCI of a PBR switch: Identify,
+Background Operation Status, Get and Set Response Message Limit, Get
+Supported Logs, Get Log, the PBR Component Command Set, Identify Switch
+Device, Get Physical Port State and the PBR Switch Command Set, with no
+need for ``x-mailbox-fmapi``. It is gated for FMs other than the primary
+FM as the Switch Mailbox CCI is. Its maximum message payload is 1024
+bytes, the most that Identify can report. On it, Identify reports the
+PCIe IDs of the ``vid``, ``did``, ``ssvid`` and ``ssid`` properties of
+cxl-pbr-switch, by default those that it reports on the Switch Mailbox
+CCI, those of the upstream port, and the ``sn`` of the switch, which may
+differ from that of the upstream port. They are the Link Partner ID that
+the other end of a link reports. Read CDAT on it returns the CDAT of the
+upstream port of the switch, and Invalid Input for a switch that has
+none. Nothing reaches this CCI yet: QEMU has no MCTP transport for a
+switch, and Fabric Crawl Out is not modeled.
+
 Not modeled yet:
 
-* PBR links between switches and Get PBR Link Partner Info, PID
-  bindings, Fabric Crawl Out, routing by the DRTs and RGTs, GAEs and
+* Fabric Crawl Out, routing by the DRTs and RGTs, PID bindings, GAEs and
   GFDs.
-* Fabric ports, and so PIDs shared by fabric ports.
-* A PBR switch with more than one VCS, or with none visible to a host.
+* Link Partner Info messages and the events of links going up or down;
+  links between a switch and a GFD.
+* A PBR switch with more than one VCS.
 
 Deprecations
 ------------
