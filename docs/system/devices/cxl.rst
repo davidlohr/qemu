@@ -470,10 +470,19 @@ before that port on the command line::
   -device cxl-type3,bus=swport1,volatile-memdev=vmem1,id=cxl-vmem1,sn=0x2 \
   -M cxl-fmw.0.targets.0=cxl.1,cxl-fmw.0.size=4G
 
-A PBR switch has at most one upstream port, which must be connected to
-a CXL root port (CXL r4.0 Section 7.7.5), and so at most a single VCS.
-A switch with no upstream port is only reached over PBR links, as
-described under PBR links.
+An upstream port of a PBR switch connected to a CXL root port (CXL r4.0
+Section 7.7.5) is a Host Edge Port, and the upstream port of a VCS of
+the switch. A switch may have several, one per VCS, for as many hosts,
+or root ports, each with downstream ports of its own (CXL r4.0 Section
+7.7.6.1). The ``vcs-id`` property of cxl-upstream gives the ID of its
+VCS, below 16. By default, it is the lowest ID that no upstream port
+named before it on the command line has. Two upstream ports with the
+same ID are an error, as is ``vcs-id`` on an upstream port that names
+no PBR switch. The physical port numbers of all the VCSs of a switch
+are one namespace. A switch with no upstream port is only reached over
+PBR links, as described under PBR links. The upstream ports of a PBR
+switch cannot be hotplugged, as its targets are found when the machine
+is built.
 
 Its Switch Mailbox CCI carries the PBR Component Command Set (CXL r4.0
 Section 8.2.10.8) as well as the commands of any switch:
@@ -483,8 +492,9 @@ Section 8.2.10.8) as well as the commands of any switch:
 * Claim Ownership registers the primary and secondary FMs, assigns the
   PID of the switch, and promotes the secondary FM.
 * Read CDAT returns, for Target PID FFFh or the PID of the switch, the
-  CDAT of its upstream port, as the host reads it over DOE. No GAE is
-  modeled, so any other Target PID is Invalid Input.
+  CDAT of the upstream port that the CCI is a function of, as the host
+  reads it over DOE. No GAE is modeled, so any other Target PID is
+  Invalid Input.
 
 The PID and the FM registrations belong to the switch, and apply to all
 its CCIs (CXL r4.0 Section 8.2.10.8.2). Type 3 devices are not PBR
@@ -574,9 +584,9 @@ The commands implemented are:
   if the switch has RGTs, the Random dynamic routing mode as supported.
 * Get PID Target List lists the targets to which the FM may assign
   PIDs: the edge ports of the switch, in ascending physical port order,
-  with their Target ID. The upstream port is the Host Edge Port of VCS
-  0, and the downstream ports are Downstream Edge Ports. The switch's
-  own PID is not a target. A Host Edge Port with more than one PID is
+  with their Target ID. Each upstream port connected to a root port is
+  the Host Edge Port of its VCS, and the downstream ports are
+  Downstream Edge Ports. The switch's own PID is not a target. A Host Edge Port with more than one PID is
   listed once per PID, with the same Target ID and its Instance ID, and
   Start Index and the numbers of targets count these entries.
 * Configure PID Assignment assigns PIDs to targets or clears them. A
@@ -608,7 +618,7 @@ described under Fabric Crawl Out: they steer no host traffic.
 
 The targets are found when the machine is built, from the ports that
 name the switch. Two ports of a PBR switch with the same physical port
-number are an error. Get Physical Port State reports the downstream
+number are an error, whatever their VCSs. Get Physical Port State reports the downstream
 ports of a PBR switch as PBR capable, and its upstream port too when it
 is 256B Flit capable (``x-256b-flit=on``), as PBR Flit mode relies on
 PCIe Flit mode.
@@ -626,6 +636,16 @@ Type 3 device below it.
 The PIDs of the targets are cleared on machine reset, with the PID and
 the FM registrations of the switch, and every DRT entry is made Invalid
 and every RGT entry 0. All are migrated.
+
+On a PBR switch with several VCSs, Identify Switch Device reports them
+all in its Active VCS Bitmask, with the physical ports and vPPBs of all
+of them. Its Number of VCSs is the most the switch supports, 16, as the
+spec defines it (CXL r4.0 Table 7-18), whatever VCSs the switch has. The commands of
+any switch, on the Switch Mailbox CCI of any of its upstream ports,
+reach the ports of all its VCSs, as the FM manages the switch as a
+whole. If the guest unplugs an upstream port, its VCS and the ports
+below it go: the other VCSs keep their IDs, and the ports left their
+PIDs.
 
 PBR links
 ~~~~~~~~~
@@ -690,7 +710,8 @@ of its upstream port. It carries the commands that Tables 8-215 and
 Background Operation Status, Get and Set Response Message Limit, Get
 Supported Logs, Get Log, the PBR Component Command Set, Identify Switch
 Device, Get Physical Port State and the PBR Switch Command Set, with no
-need for ``x-mailbox-fmapi``. It is gated for FMs other than the primary
+need for ``x-mailbox-fmapi``, and Get Virtual CXL Switch Info, described
+under Downstream Edge Switches. It is gated for FMs other than the primary
 FM as the Switch Mailbox CCI is. Its maximum message payload is 1024
 bytes, the most that Identify can report. On it, Identify reports the
 PCIe IDs of the ``vid``, ``did``, ``ssvid`` and ``ssid`` properties of
@@ -699,8 +720,107 @@ CCI, those of the upstream port, and the ``sn`` of the switch, which may
 differ from that of the upstream port. They are the Link Partner ID that
 the other end of a link reports. Read CDAT on it returns the CDAT of the
 upstream port of the switch, and Invalid Input for a switch that has
-none. QEMU has no MCTP transport for a switch: Fabric Crawl Out reaches
+none or several, as no upstream port is that of the CCI. QEMU has no MCTP transport for a switch: Fabric Crawl Out reaches
 this CCI.
+
+Downstream Edge Switches
+~~~~~~~~~~~~~~~~~~~~~~~~
+A host sees at most two layers of Edge Switches in a PBR fabric (CXL
+r4.0 Section 7.7.6.1): the Host ES, to which its root port is connected,
+and a Downstream ES, a VCS of another PBR switch, which the host sees
+connected to a downstream port of its VCS in the Host ES, a vDSP,
+whatever switches the fabric has between them. The upstream port of
+the Downstream ES VCS is a vUSP (CXL r4.0 Section 7.7.6.4). The Host ES
+and the Downstream ES are linked through any number of switches.
+
+An upstream port of a PBR switch connected to a downstream port of
+another PBR switch is a vUSP, and that downstream port is a vDSP. For
+instance, with pbr0 and pbr2 above, the Type 3 device ``cxl-vmem1``
+becomes a device of a Downstream ES VCS of pbr2::
+
+  -device cxl-upstream,port=0,sn=0x1236,bus=swport1,id=vus0,addr=0.0,multifunction=on,pbr-switch=pbr2 \
+  -device cxl-switch-mailbox-cci,bus=swport1,addr=0.1,target=vus0 \
+  -device cxl-downstream,port=4,bus=vus0,id=vswport0,chassis=0,slot=7 \
+  -device cxl-type3,bus=vswport0,volatile-memdev=vmem1,id=cxl-vmem1,sn=0x2
+
+A vDSP and a vUSP are vPPBs of their VCSs, but no physical ports of
+their switches, and they have no PIDs. Their port numbers are not used.
+The downstream ports of a Downstream ES VCS are Downstream Edge Ports.
+The vPPBs of a VCS are numbered as in CXL r4.0 Figure 7-6: the upstream
+port is vPPB 0, and its downstream ports follow in the order of their
+device and function numbers, vDSPs included. An upstream port of a PBR
+switch connected to a downstream port of the same switch, or to a
+downstream port of a Downstream ES VCS, which would be a third layer of
+Edge Switches, is an error. QEMU warns of a vUSP that no
+cxl-switch-mailbox-cci targets, as CXL r4.0 Section 7.7.6.1 requires a
+Switch Mailbox CCI there, and of a vDSP leading to a switch that the
+PBR links of its switch do not reach. If the guest unplugs a vUSP, the
+vDSP above it is a Downstream Edge Port again.
+
+The FM binds a vDSP and the Downstream ES VCS below it to the PIDs that
+route between them (CXL r4.0 Section 7.7.12.3), with the PBR Switch
+Command Set:
+
+* Configure PID Binding binds a vDSP of a Host ES VCS, given by its VCS
+  and vPPB, to a PID of a Fabric Port of the switch of the vUSP below
+  it, and a Downstream ES VCS to a PID of the Host Edge Port of the
+  VCS of the vDSP above it, with the latency and bandwidth of the path
+  between them. Target vPPB is not used for a Downstream ES VCS, and the
+  latency and bandwidth not for a Host ES VCS. QEMU builds the topology
+  from the command line, so any other binding is Invalid Input, and so
+  is Unbind, which the spec models as a hot-remove (CXL r4.0 Section
+  7.7.12.6.2). Binding again replaces a binding.
+* Get PID Binding returns a binding, FFFh as the PID until the FM binds
+  it, with the latency and bandwidth of a Downstream ES VCS. Table 7-125
+  of the spec says that Target vPPB is not used for a Host ES VCS, and
+  Table 7-127, for Configure PID Binding, that it is not used for a
+  Downstream ES VCS: QEMU follows Table 7-127 for both commands.
+
+Both commands list the Background Operation effect in the Command
+Effects Log, as the spec does, but complete at once. Identify Switch
+Device counts a vDSP or a vUSP among the bound vPPBs once it is bound.
+The host sees the vDSP and vUSP linked from the start, whether bound or
+not, as QEMU does not route host traffic by PID.
+
+The MCTP-based CCI of a PBR switch also has Get Virtual CXL Switch Info
+(opcode 5200h, CXL r4.0 Section 7.6.7.2.1), which Section 7.6.7.2
+requires of a switch with more than one VCS. Table 8-397 prohibits it
+on a Switch Host Mailbox, so no Switch Mailbox CCI has it, whether
+``x-mailbox-fmapi`` is set or not. It reports each VCS asked, with
+min(vPPB List Limit, Number of vPPBs) of its vPPBs from Start vPPB on,
+numbered as above:
+
+* The upstream port of a Host ES VCS and the Downstream Edge Ports are
+  bound to their physical ports, with Bound LD ID FFh.
+* A vDSP and a vUSP are bound to the PID that Configure PID Binding
+  gives them, and unbound until then, as Identify Switch Device counts
+  them.
+* The USP ID of a Host ES VCS is the physical port of its upstream
+  port. The spec does not say which Fabric Port is that of a Downstream
+  ES VCS: QEMU reports the one with the PID the vDSP above it is bound
+  to, "the PID of the desired Downstream ES FPort" (CXL r4.0 Section
+  7.7.12.3), and otherwise the lowest Fabric Port of the switch, or FFh
+  if it has none.
+* The number of entries does not depend on Start vPPB, so there may be
+  entries past the last vPPB of a VCS, which the spec does not define:
+  they are unbound, with no port and no LD.
+* A VCS ID below 16, the Number of VCSs of Identify Switch Device, with
+  no VCS is that of a disabled VCS, and any other ID is invalid.
+* vPPB List Limit or Number of VCSs 0 is Invalid Input.
+* A response holds the blocks that fit whole in the Response Message
+  Limit of the CCI, from the first VCS ID of the request on, and its
+  Number of VCSs says how many (CXL r4.0 Table 7-33). The spec does not
+  say what of a request whose first block does not fit: it is Invalid
+  Input.
+
+Once a Downstream ES VCS is bound, the CDAT of its vUSP, which the host
+reads over its DOE and the FM with Read CDAT, reports the latency of the
+switch plus that of the path, and the lesser of their bandwidths (CXL
+r4.0 Section 7.7.12.4.1), unless it is loaded from a file. QEMU takes a
+latency or bandwidth of 0 in Configure PID Binding as no value given,
+which changes nothing: the spec does not say. The CDAT Sequence is incremented when the
+binding changes. Machine reset clears the bindings, and they are
+migrated.
 
 Fabric Crawl Out
 ~~~~~~~~~~~~~~~~
@@ -724,6 +844,7 @@ arrived over a PBR link:
 * By PID (Target Type 1), the switch routes the command with its DRTs:
   with the DRT of the port the command arrived on, which for the Switch
   Mailbox CCI is the upstream port, and DRT 0 for a Fabric Crawl Out on
+  the Switch Mailbox CCI of a vUSP, which is no physical port, or on
   its MCTP-based CCI, which the switch processes itself, so that the
   command carried leaves from no port. A DRT entry gives an egress
   port, or an RGT entry, whose first egress port is used, as for static
@@ -779,11 +900,14 @@ crosses on its way are not otherwise involved.
 
 Not modeled yet:
 
-* PID bindings, GAEs and GFDs; routing by the DRTs and RGTs of anything
-  but Fabric Crawl Out, and dynamic routing.
+* GAEs and GFDs; routing by the DRTs and RGTs of anything but Fabric
+  Crawl Out, and dynamic routing.
 * Link Partner Info messages and the events of links going up or down;
   links between a switch and a GFD.
-* A PBR switch with more than one VCS.
+* The Hot Reset of a vDSP and a vUSP when they are bound (CXL r4.0
+  Section 7.7.11.3.4), unbinding them, and VCSs added at runtime.
+* Bind vPPB, Unbind vPPB and Generate AER Event, the optional commands
+  of the Virtual Switch Command Set.
 
 Deprecations
 ------------
