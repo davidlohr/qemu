@@ -95,6 +95,8 @@
 #define CXL_OP_GET_TABLE_DESCRIPTORS    0x5707
 #define CXL_OP_GET_DRT                  0x5708
 #define CXL_OP_SET_DRT                  0x5709
+#define CXL_OP_GET_RGT                  0x570a
+#define CXL_OP_SET_RGT                  0x570b
 
 /* CXL r4.0 Table 8-303: PID field value for none assigned or no FM */
 #define CXL_PBR_PID_NONE                0xfff
@@ -334,6 +336,12 @@ static const uint16_t pbr_switch_ops[] = {
     CXL_OP_SET_DRT,
 };
 
+/* The commands of the PBR Switch Command Set a switch has with RGTs */
+static const uint16_t pbr_switch_rgt_ops[] = {
+    CXL_OP_GET_RGT,
+    CXL_OP_SET_RGT,
+};
+
 /*
  * The PBR Switch Command Set is "only supported by, and must be supported
  * by, PBR switches" (CXL r4.0 Section 7.7.13).
@@ -347,6 +355,11 @@ static void test_hbr_no_pbr_switch_commands(const void *data)
 
     for (i = 0; i < ARRAY_SIZE(pbr_switch_ops); i++) {
         g_assert_cmphex(cxl_mbox_cmd(&s.mb, pbr_switch_ops[i], NULL, 0,
+                                     NULL, NULL),
+                        ==, CXL_MBOX_RC_UNSUPPORTED);
+    }
+    for (i = 0; i < ARRAY_SIZE(pbr_switch_rgt_ops); i++) {
+        g_assert_cmphex(cxl_mbox_cmd(&s.mb, pbr_switch_rgt_ops[i], NULL, 0,
                                      NULL, NULL),
                         ==, CXL_MBOX_RC_UNSUPPORTED);
     }
@@ -1664,6 +1677,83 @@ static void test_pbr_fmapi_gate(void)
 }
 
 /*
+ * A switch with no RGT has no RGT command, even for the primary FM: Get
+ * RGT and Set RGT are optional (CXL r4.0 Table 8-397).
+ */
+static void test_pbr_fmapi_no_rgt(void)
+{
+    g_autofree uint8_t *cel = NULL;
+    uint32_t size;
+    SwitchState s;
+    int i;
+
+    switch_boot(&s, QEMU_PBR_SWITCH_FMAPI(""));
+    claim_primary(&s);
+
+    cel = read_cel(&s, &size);
+    for (i = 0; i < ARRAY_SIZE(pbr_switch_rgt_ops); i++) {
+        g_assert_cmphex(cxl_mbox_cmd(&s.mb, pbr_switch_rgt_ops[i], NULL, 0,
+                                     NULL, NULL),
+                        ==, CXL_MBOX_RC_UNSUPPORTED);
+        g_assert_cmpint(cel_effect(cel, size, pbr_switch_rgt_ops[i]),
+                        ==, -1);
+    }
+
+    switch_shutdown(&s);
+}
+
+/*
+ * A switch with RGTs has the RGT commands, accepted from the primary FM
+ * only and listed in the CEL to it only, with no Command Effect (CXL r4.0
+ * Sections 7.7.13.11 and 7.7.13.12). Without x-mailbox-fmapi, it has
+ * them on no CCI.
+ */
+static void test_pbr_fmapi_rgt_gate(void)
+{
+    g_autofree uint8_t *cel = NULL;
+    g_autofree uint8_t *full = NULL;
+    g_autofree uint8_t *off = NULL;
+    uint32_t size, full_size, off_size;
+    SwitchState s;
+    int i;
+
+    switch_boot(&s, QEMU_PBR_SWITCH_FMAPI(",num-rgts=1"));
+
+    cel = read_cel(&s, &size);
+    g_assert_cmpuint(size, ==, 4 * 5);
+    for (i = 0; i < ARRAY_SIZE(pbr_switch_rgt_ops); i++) {
+        g_assert_cmphex(cxl_mbox_cmd(&s.mb, pbr_switch_rgt_ops[i], NULL, 0,
+                                     NULL, NULL),
+                        ==, CXL_MBOX_RC_UNSUPPORTED);
+        g_assert_cmpint(cel_effect(cel, size, pbr_switch_rgt_ops[i]),
+                        ==, -1);
+    }
+
+    claim_primary(&s);
+
+    full = read_cel(&s, &full_size);
+    for (i = 0; i < ARRAY_SIZE(pbr_switch_rgt_ops); i++) {
+        g_assert_cmpint(cel_effect(full, full_size, pbr_switch_rgt_ops[i]),
+                        ==, 0);
+    }
+
+    switch_shutdown(&s);
+
+    switch_boot(&s, QEMU_PBR_SWITCH_DEV ",num-rgts=1 "
+                QEMU_SWITCH(",pbr-switch=pbr0"));
+    claim_primary(&s);
+    off = read_cel(&s, &off_size);
+    for (i = 0; i < ARRAY_SIZE(pbr_switch_rgt_ops); i++) {
+        g_assert_cmphex(cxl_mbox_cmd(&s.mb, pbr_switch_rgt_ops[i], NULL, 0,
+                                     NULL, NULL),
+                        ==, CXL_MBOX_RC_UNSUPPORTED);
+        g_assert_cmpint(cel_effect(off, off_size, pbr_switch_rgt_ops[i]),
+                        ==, -1);
+    }
+    switch_shutdown(&s);
+}
+
+/*
  * CXL r4.0 Section 7.7.13.1: Identify PBR Switch (Opcode 5700h), Table
  * 7-114. Checks the response against the switch's properties: the
  * number of DRTs and RGTs, and the Random dynamic routing mode supported
@@ -2746,6 +2836,302 @@ static void test_pbr_drt_migrate(void)
     switch_shutdown(&dst);
 }
 
+/* CXL r4.0 Section 7.7.13.11, Table 7-137 */
+#define RGT_ENTRY_LEN                   0x0c
+#define RGT_PORTS                       8
+
+/* Dynamic Routing Mode, CXL r4.0 Table 7-137 */
+#define RGT_MODE_RANDOM                 0x0
+
+/* An RGT entry, CXL r4.0 Table 7-137, but for its reserved bytes */
+typedef struct RGTEntry {
+    uint8_t egress[RGT_PORTS];
+    uint8_t valid_primary;
+    uint8_t mode_mix;
+} RGTEntry;
+
+/* Byte 8h of an RGT entry, CXL r4.0 Table 7-137 */
+#define RGT_VALID_PRIMARY(valid, primary)   ((valid) | (primary) << 3)
+/* Byte 9h of an RGT entry, CXL r4.0 Table 7-137 */
+#define RGT_MODE_MIX(mode, mix)             ((mode) | (mix) << 3)
+
+/*
+ * CXL r4.0 Section 7.7.13.11: Get RGT (Opcode 570Ah), Tables 7-135 to
+ * 7-137. Returns the return code; on success, the entries of RGT @rgt
+ * from @start, at most @num of them, in @e, and their number in *@n.
+ */
+static uint16_t get_rgt(SwitchState *s, uint8_t rgt, uint16_t start,
+                        uint16_t num, RGTEntry *e, uint16_t *n)
+{
+    uint8_t in[6] = { 0 };
+    size_t outlen = s->mb.payload_max;
+    g_autofree uint8_t *out = g_malloc0(outlen);
+    uint16_t rc;
+    int i;
+
+    in[0x0] = rgt;
+    stw_le_p(in + 0x2, num);
+    stw_le_p(in + 0x4, start);
+    rc = cxl_mbox_cmd(&s->mb, CXL_OP_GET_RGT, in, sizeof(in), out, &outlen);
+    if (rc != CXL_MBOX_RC_SUCCESS) {
+        return rc;
+    }
+
+    g_assert_cmpuint(outlen, >=, 6);
+    g_assert_cmpuint(out[0x0], ==, rgt);
+    g_assert_cmphex(out[0x1], ==, 0);
+    *n = lduw_le_p(out + 0x2);
+    g_assert_cmpuint(*n, <=, num);
+    g_assert_cmpuint(lduw_le_p(out + 0x4), ==, start);
+    g_assert_cmpuint(outlen, ==, 6 + RGT_ENTRY_LEN * *n);
+    for (i = 0; i < *n; i++) {
+        const uint8_t *o = out + 6 + RGT_ENTRY_LEN * i;
+
+        memcpy(e[i].egress, o, RGT_PORTS);
+        /* Bits[7:6] of bytes 8h and 9h, and bytes Ah to Bh, are reserved */
+        g_assert_cmphex(o[0x8] & 0xc0, ==, 0);
+        e[i].valid_primary = o[0x8];
+        g_assert_cmphex(o[0x9] & 0xc0, ==, 0);
+        e[i].mode_mix = o[0x9];
+        g_assert_cmphex(lduw_le_p(o + 0xa), ==, 0);
+    }
+
+    return rc;
+}
+
+/*
+ * CXL r4.0 Section 7.7.13.12: Set RGT (Opcode 570Bh), Table 7-138, with
+ * the @n entries @e from @start, and bytes Ah to Bh of each, reserved,
+ * @rsvd. Returns the return code.
+ */
+static uint16_t set_rgt_rsvd(SwitchState *s, uint8_t rgt, uint16_t start,
+                             const RGTEntry *e, uint16_t n, uint16_t rsvd)
+{
+    size_t inlen = 6 + RGT_ENTRY_LEN * n;
+    g_autofree uint8_t *in = g_malloc0(inlen);
+    size_t outlen = 0;
+    uint16_t rc;
+    int i;
+
+    in[0x0] = rgt;
+    stw_le_p(in + 0x2, n);
+    stw_le_p(in + 0x4, start);
+    for (i = 0; i < n; i++) {
+        uint8_t *o = in + 6 + RGT_ENTRY_LEN * i;
+
+        memcpy(o, e[i].egress, RGT_PORTS);
+        o[0x8] = e[i].valid_primary;
+        o[0x9] = e[i].mode_mix;
+        stw_le_p(o + 0xa, rsvd);
+    }
+
+    rc = cxl_mbox_cmd(&s->mb, CXL_OP_SET_RGT, in, inlen, NULL, &outlen);
+    if (rc == CXL_MBOX_RC_SUCCESS) {
+        /* No output payload */
+        g_assert_cmpuint(outlen, ==, 0);
+    }
+
+    return rc;
+}
+
+static uint16_t set_rgt(SwitchState *s, uint8_t rgt, uint16_t start,
+                        const RGTEntry *e, uint16_t n)
+{
+    return set_rgt_rsvd(s, rgt, start, e, n, 0);
+}
+
+/* Check that the @n entries of RGT @rgt from @start are @e */
+static void check_rgt(SwitchState *s, uint8_t rgt, uint16_t start,
+                      const RGTEntry *e, uint16_t n)
+{
+    g_autofree RGTEntry *got = g_new0(RGTEntry, n);
+    uint16_t num;
+    int i;
+
+    g_assert_cmphex(get_rgt(s, rgt, start, n, got, &num),
+                    ==, CXL_MBOX_RC_SUCCESS);
+    g_assert_cmpuint(num, ==, n);
+    for (i = 0; i < n; i++) {
+        g_assert_cmpmem(got[i].egress, RGT_PORTS, e[i].egress, RGT_PORTS);
+        g_assert_cmphex(got[i].valid_primary, ==, e[i].valid_primary);
+        g_assert_cmphex(got[i].mode_mix, ==, e[i].mode_mix);
+    }
+}
+
+static const RGTEntry rgt_zero[2];
+
+/*
+ * An RGT entry: DSP 1 and USP 2 primary, then DSP 0 secondary, with the
+ * mix setting for preferred and overflow ports, mix 7 (CXL r4.0 Section
+ * 7.7.6.3). The ports past Highest Valid Entry are not used.
+ */
+static const RGTEntry rgt_paths = {
+    { 1, 2, 0, 0xaa, 0xbb, 0xcc, 0xdd, 0xee },
+    RGT_VALID_PRIMARY(2, 1), RGT_MODE_MIX(RGT_MODE_RANDOM, 7),
+};
+/* Every egress port valid and primary */
+static const RGTEntry rgt_all = {
+    { 0, 1, 2, 2, 1, 0, 0, 1 },
+    RGT_VALID_PRIMARY(7, 7), RGT_MODE_MIX(RGT_MODE_RANDOM, 0),
+};
+
+#define QEMU_PBR_SWITCH_RGTS \
+    QEMU_PBR_SWITCH_FMAPI(",num-rgts=2,rgt-size=16")
+
+/*
+ * Set and get RGT entries, up to the last of RGTs of 16 entries. Only
+ * the Random dynamic routing mode is supported, as Identify PBR Switch
+ * reports, and a valid egress port must be a port the switch has. The
+ * entries are set all or none (PBR design, section 17, S10).
+ */
+static void test_pbr_rgt(void)
+{
+    const RGTEntry two[] = { rgt_paths, rgt_all };
+    /* Bits[7:6] of bytes 8h and 9h are reserved */
+    RGTEntry reserved = rgt_paths;
+    RGTEntry bad[2] = { rgt_paths, rgt_paths };
+    uint8_t in[7] = { 0 };
+    RGTEntry e[2];
+    uint16_t n;
+    int mode;
+    SwitchState s;
+
+    switch_boot(&s, QEMU_PBR_SWITCH_RGTS);
+    claim_primary(&s);
+
+    check_rgt(&s, 0, 0, rgt_zero, ARRAY_SIZE(rgt_zero));
+    check_rgt(&s, 1, 14, rgt_zero, ARRAY_SIZE(rgt_zero));
+
+    g_assert_cmphex(set_rgt(&s, 1, 14, two, ARRAY_SIZE(two)),
+                    ==, CXL_MBOX_RC_SUCCESS);
+    check_rgt(&s, 1, 14, two, ARRAY_SIZE(two));
+    check_rgt(&s, 1, 12, rgt_zero, ARRAY_SIZE(rgt_zero));
+    check_rgt(&s, 0, 14, rgt_zero, ARRAY_SIZE(rgt_zero));
+
+    reserved.valid_primary |= 0xc0;
+    reserved.mode_mix |= 0xc0;
+    g_assert_cmphex(set_rgt_rsvd(&s, 0, 0, &reserved, 1, 0xffff),
+                    ==, CXL_MBOX_RC_SUCCESS);
+    check_rgt(&s, 0, 0, &rgt_paths, 1);
+    /* An empty list */
+    g_assert_cmphex(set_rgt(&s, 0, 0, NULL, 0), ==, CXL_MBOX_RC_SUCCESS);
+    g_assert_cmphex(get_rgt(&s, 0, 15, 0, e, &n), ==, CXL_MBOX_RC_SUCCESS);
+    g_assert_cmpuint(n, ==, 0);
+
+    /*
+     * Invalid entries, alone or after a valid one, set none: a valid
+     * egress port the switch does not have, ...
+     */
+    bad[1].egress[2] = 3;
+    g_assert_cmphex(set_rgt(&s, 0, 2, bad, 2), ==, CXL_MBOX_RC_INVALID_INPUT);
+    g_assert_cmphex(set_rgt(&s, 0, 2, &bad[1], 1),
+                    ==, CXL_MBOX_RC_INVALID_INPUT);
+    /* ... a primary egress port that is not valid, ... */
+    bad[1] = rgt_paths;
+    bad[1].valid_primary = RGT_VALID_PRIMARY(1, 2);
+    g_assert_cmphex(set_rgt(&s, 0, 2, bad, 2), ==, CXL_MBOX_RC_INVALID_INPUT);
+    /*
+     * ... and any dynamic routing mode but Random: those the switch does
+     * not support, the reserved ones, 011b and 101b, 100b, which the spec
+     * does not list (PBR design, section 17, S11), and the vendor-specific
+     * ones.
+     */
+    for (mode = 1; mode < 8; mode++) {
+        bad[1] = rgt_paths;
+        bad[1].mode_mix = RGT_MODE_MIX(mode, 7);
+        g_assert_cmphex(set_rgt(&s, 0, 2, bad, 2),
+                        ==, CXL_MBOX_RC_INVALID_INPUT);
+    }
+    check_rgt(&s, 0, 2, rgt_zero, ARRAY_SIZE(rgt_zero));
+
+    /* No such RGT, or entries past the end of the RGT */
+    g_assert_cmphex(get_rgt(&s, 2, 0, 1, e, &n), ==, CXL_MBOX_RC_INVALID_INPUT);
+    g_assert_cmphex(set_rgt(&s, 2, 0, two, 1), ==, CXL_MBOX_RC_INVALID_INPUT);
+    g_assert_cmphex(get_rgt(&s, 0, 15, 2, e, &n),
+                    ==, CXL_MBOX_RC_INVALID_INPUT);
+    g_assert_cmphex(get_rgt(&s, 0, 16, 0, e, &n),
+                    ==, CXL_MBOX_RC_INVALID_INPUT);
+    g_assert_cmphex(set_rgt(&s, 1, 15, two, 2), ==, CXL_MBOX_RC_INVALID_INPUT);
+    g_assert_cmphex(set_rgt(&s, 1, 16, NULL, 0), ==, CXL_MBOX_RC_INVALID_INPUT);
+    check_rgt(&s, 1, 14, two, ARRAY_SIZE(two));
+
+    g_assert_cmphex(cxl_mbox_cmd(&s.mb, CXL_OP_GET_RGT, in, sizeof(in),
+                                 NULL, NULL),
+                    ==, CXL_MBOX_RC_INVALID_PAYLOAD_LEN);
+    /* Shorter than Number of Entries says */
+    stw_le_p(in + 0x2, 1);
+    g_assert_cmphex(cxl_mbox_cmd(&s.mb, CXL_OP_SET_RGT, in, 7, NULL, NULL),
+                    ==, CXL_MBOX_RC_INVALID_PAYLOAD_LEN);
+    g_assert_cmphex(cxl_mbox_cmd(&s.mb, CXL_OP_SET_RGT, in, 5, NULL, NULL),
+                    ==, CXL_MBOX_RC_INVALID_PAYLOAD_LEN);
+
+    switch_shutdown(&s);
+}
+
+/*
+ * Get RGT returns as many of the entries asked for as fit in a response:
+ * not a whole RGT of 256 entries.
+ */
+static void test_pbr_rgt_payload_max(void)
+{
+    g_autofree RGTEntry *e = g_new0(RGTEntry, 256);
+    uint16_t n;
+    SwitchState s;
+
+    switch_boot(&s, QEMU_PBR_SWITCH_FMAPI(",num-rgts=1"));
+    claim_primary(&s);
+
+    g_assert_cmpuint(6 + RGT_ENTRY_LEN * 256, >, s.mb.payload_max);
+    g_assert_cmphex(get_rgt(&s, 0, 0, 256, e, &n), ==, CXL_MBOX_RC_SUCCESS);
+    g_assert_cmpuint(n, ==, (s.mb.payload_max - 6) / RGT_ENTRY_LEN);
+
+    switch_shutdown(&s);
+}
+
+/* Machine reset leaves every RGT entry 0 */
+static void test_pbr_rgt_reset(void)
+{
+    SwitchState s;
+
+    switch_boot(&s, QEMU_PBR_SWITCH_RGTS);
+    claim_primary(&s);
+    g_assert_cmphex(set_rgt(&s, 1, 3, &rgt_all, 1), ==, CXL_MBOX_RC_SUCCESS);
+
+    cxl_mbox_uninit(&s.mb);
+    qtest_system_reset(s.qs->qts);
+    cxl_mbox_init(&s.mb, s.qs->pcibus, SWCCI_VENDOR_ID, SWCCI_DEVICE_ID,
+                  SWCCI_BAR);
+
+    claim_primary(&s);
+    check_rgt(&s, 1, 3, rgt_zero, 1);
+
+    switch_shutdown(&s);
+}
+
+/* The RGTs are migrated with the DRTs */
+static void test_pbr_rgt_migrate(void)
+{
+    const DRTEntry drt0[] = { { DRT_RGT, 15 } };
+    SwitchState src, dst;
+
+    switch_boot(&src, QEMU_PBR_SWITCH_RGTS);
+    claim_primary(&src);
+    g_assert_cmphex(set_drt(&src, 0, 0x20, drt0, ARRAY_SIZE(drt0)),
+                    ==, CXL_MBOX_RC_SUCCESS);
+    g_assert_cmphex(set_rgt(&src, 0, 15, &rgt_paths, 1),
+                    ==, CXL_MBOX_RC_SUCCESS);
+    g_assert_cmphex(set_rgt(&src, 1, 0, &rgt_all, 1),
+                    ==, CXL_MBOX_RC_SUCCESS);
+
+    switch_migrate(&src, &dst, QEMU_PBR_SWITCH_RGTS);
+
+    check_drt(&dst, 0, 0x20, drt0, ARRAY_SIZE(drt0));
+    check_rgt(&dst, 0, 15, &rgt_paths, 1);
+    check_rgt(&dst, 0, 14, rgt_zero, 1);
+    check_rgt(&dst, 1, 0, &rgt_all, 1);
+    switch_shutdown(&dst);
+}
+
 /*
  * The ports of a PBR switch are PBR capable, the downstream ports, which
  * are 256B Flit capable, always, and the upstream port if it is 256B Flit
@@ -3193,6 +3579,8 @@ int main(int argc, char **argv)
     qtest_add_func("/cxl/pbr/pbr/gate/logs", test_pbr_gate_logs);
     qtest_add_func("/cxl/pbr/pbr/fmapi/off", test_pbr_fmapi_off);
     qtest_add_func("/cxl/pbr/pbr/fmapi/gate", test_pbr_fmapi_gate);
+    qtest_add_func("/cxl/pbr/pbr/fmapi/no-rgt", test_pbr_fmapi_no_rgt);
+    qtest_add_func("/cxl/pbr/pbr/fmapi/rgt-gate", test_pbr_fmapi_rgt_gate);
     qtest_add_func("/cxl/pbr/pbr/fmapi/identify-switch",
                    test_pbr_identify_switch);
     qtest_add_func("/cxl/pbr/pbr/fmapi/identify-switch-tables",
@@ -3221,6 +3609,11 @@ int main(int argc, char **argv)
     qtest_add_func("/cxl/pbr/pbr/fmapi/drt-rgt", test_pbr_drt_rgt);
     qtest_add_func("/cxl/pbr/pbr/fmapi/drt-reset", test_pbr_drt_reset);
     qtest_add_func("/cxl/pbr/pbr/fmapi/drt-migrate", test_pbr_drt_migrate);
+    qtest_add_func("/cxl/pbr/pbr/fmapi/rgt", test_pbr_rgt);
+    qtest_add_func("/cxl/pbr/pbr/fmapi/rgt-payload-max",
+                   test_pbr_rgt_payload_max);
+    qtest_add_func("/cxl/pbr/pbr/fmapi/rgt-reset", test_pbr_rgt_reset);
+    qtest_add_func("/cxl/pbr/pbr/fmapi/rgt-migrate", test_pbr_rgt_migrate);
     qtest_add_func("/cxl/pbr/pbr/port-state", test_pbr_port_state);
     qtest_add_func("/cxl/pbr/pbr/mailbox-no-hotplug",
                    test_pbr_mailbox_no_hotplug);

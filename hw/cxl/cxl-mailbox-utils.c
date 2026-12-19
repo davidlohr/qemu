@@ -143,6 +143,8 @@ enum {
         #define GET_TABLE_DESCRIPTORS       0x7
         #define GET_DRT                     0x8
         #define SET_DRT                     0x9
+        #define GET_RGT                     0xA
+        #define SET_RGT                     0xB
 };
 
 /* CCI Message Format CXL r3.1 Figure 7-19 */
@@ -3124,6 +3126,174 @@ static CXLRetCode cmd_pbr_set_drt(const struct cxl_cmd *cmd,
     return CXL_MBOX_SUCCESS;
 }
 
+/* CXL r4.0 Section 7.7.13.11, Table 7-137 */
+typedef struct CXLPBRRGTEntryPayload {
+    uint8_t egress[CXL_PBR_RGT_PORTS];
+    uint8_t valid_primary;
+    uint8_t mode_mix;
+    uint16_t rsvd;
+} QEMU_PACKED CXLPBRRGTEntryPayload;
+QEMU_BUILD_BUG_ON(sizeof(CXLPBRRGTEntryPayload) != 0x0c);
+
+/* CXL r4.0 Section 7.7.13.11, Table 7-135 */
+typedef struct CXLPBRGetRGTIn {
+    uint8_t rgt;
+    uint8_t rsvd;
+    uint16_t num;
+    uint16_t start;
+} QEMU_PACKED CXLPBRGetRGTIn;
+QEMU_BUILD_BUG_ON(sizeof(CXLPBRGetRGTIn) != 0x6);
+
+/* CXL r4.0 Section 7.7.13.11, Table 7-136 */
+typedef struct CXLPBRGetRGTOut {
+    uint8_t rgt;
+    uint8_t rsvd;
+    uint16_t num;
+    uint16_t start;
+    CXLPBRRGTEntryPayload entries[];
+} QEMU_PACKED CXLPBRGetRGTOut;
+QEMU_BUILD_BUG_ON(sizeof(CXLPBRGetRGTOut) != 0x6);
+
+/* CXL r4.0 Section 7.7.13.12, Table 7-138 */
+typedef struct CXLPBRSetRGTIn {
+    uint8_t rgt;
+    uint8_t rsvd;
+    uint16_t num;
+    uint16_t start;
+    CXLPBRRGTEntryPayload entries[];
+} QEMU_PACKED CXLPBRSetRGTIn;
+QEMU_BUILD_BUG_ON(sizeof(CXLPBRSetRGTIn) != 0x6);
+
+/* Fields of bytes 8h and 9h of an RGT entry, CXL r4.0 Table 7-137 */
+#define CXL_PBR_RGT_HIGHEST_VALID(vp)       extract8(vp, 0, 3)
+#define CXL_PBR_RGT_HIGHEST_PRIMARY(vp)     extract8(vp, 3, 3)
+#define CXL_PBR_RGT_MODE(mm)                extract8(mm, 0, 3)
+/* Bits[7:6] of bytes 8h and 9h are reserved */
+#define CXL_PBR_RGT_FIELDS_MASK             0x3f
+
+/* Dynamic Routing Mode, CXL r4.0 Table 7-137 */
+#define CXL_PBR_RGT_MODE_RANDOM             0x0
+
+/*
+ * CXL r4.0 Section 7.7.13.11: Get RGT (Opcode 570Ah)
+ *
+ * The entries asked for, from Start Entry, that fit in a response.
+ */
+static CXLRetCode cmd_pbr_get_rgt(const struct cxl_cmd *cmd,
+                                  uint8_t *payload_in, size_t len_in,
+                                  uint8_t *payload_out, size_t *len_out,
+                                  CXLCCI *cci)
+{
+    CXLPBRGetRGTIn *in = (void *)payload_in;
+    CXLPBRGetRGTOut *out = (void *)payload_out;
+    CXLPBRSwitch *s = cxl_pbr_switch_from_cci(cci);
+    size_t max = (cci->payload_max - sizeof(*out)) / sizeof(out->entries[0]);
+    const CXLPBRRGTEntry *rgt;
+    uint16_t start, num;
+    int i;
+
+    if (!s) {
+        return CXL_MBOX_UNSUPPORTED;
+    }
+
+    num = lduw_le_p(&in->num);
+    start = lduw_le_p(&in->start);
+    if (in->rgt >= s->num_rgts ||
+        !cxl_pbr_entries_valid(start, num, s->rgt_size)) {
+        return CXL_MBOX_INVALID_INPUT;
+    }
+    num = MIN(num, max);
+
+    out->rgt = in->rgt;
+    out->rsvd = 0;
+    stw_le_p(&out->num, num);
+    stw_le_p(&out->start, start);
+    rgt = cxl_pbr_switch_rgt(s, in->rgt) + start;
+    for (i = 0; i < num; i++) {
+        CXLPBRRGTEntryPayload *e = &out->entries[i];
+
+        memcpy(e->egress, rgt[i].egress, sizeof(e->egress));
+        e->valid_primary = rgt[i].valid_primary;
+        e->mode_mix = rgt[i].mode_mix;
+        e->rsvd = 0;
+    }
+    *len_out = sizeof(*out) + num * sizeof(out->entries[0]);
+
+    return CXL_MBOX_SUCCESS;
+}
+
+/*
+ * CXL r4.0 Section 7.7.13.12: Set RGT (Opcode 570Bh)
+ *
+ * Table 7-138 has the entries "as defined in Table 7-136", the response
+ * of Get RGT: they are as defined in Table 7-137, which it refers to
+ * (PBR design, section 17, S12).
+ *
+ * The egress ports up to Highest Valid Entry must be ports the switch
+ * has, and Highest Primary Entry may not be past it. Only the Random
+ * dynamic routing mode is supported, as Identify PBR Switch reports, and
+ * the others are Invalid Input: the architected modes not supported, the
+ * reserved ones, the vendor-specific ones, and 100b, which Table 7-137
+ * does not list (PBR design, section 17, S11). Any Mix Setting is
+ * accepted. The entries are set either all or, if any is invalid, none:
+ * the spec does not say (PBR design, section 17, S10).
+ */
+static CXLRetCode cmd_pbr_set_rgt(const struct cxl_cmd *cmd,
+                                  uint8_t *payload_in, size_t len_in,
+                                  uint8_t *payload_out, size_t *len_out,
+                                  CXLCCI *cci)
+{
+    CXLPBRSetRGTIn *in = (void *)payload_in;
+    CXLPBRSwitch *s = cxl_pbr_switch_from_cci(cci);
+    CXLPBRRGTEntry *rgt;
+    uint16_t start, num;
+    int i, j;
+
+    if (!s) {
+        return CXL_MBOX_UNSUPPORTED;
+    }
+    if (len_in < sizeof(*in)) {
+        return CXL_MBOX_INVALID_PAYLOAD_LENGTH;
+    }
+    num = lduw_le_p(&in->num);
+    if (len_in != sizeof(*in) + num * sizeof(in->entries[0])) {
+        return CXL_MBOX_INVALID_PAYLOAD_LENGTH;
+    }
+
+    start = lduw_le_p(&in->start);
+    if (in->rgt >= s->num_rgts ||
+        !cxl_pbr_entries_valid(start, num, s->rgt_size)) {
+        return CXL_MBOX_INVALID_INPUT;
+    }
+
+    for (i = 0; i < num; i++) {
+        const CXLPBRRGTEntryPayload *e = &in->entries[i];
+        uint8_t valid = CXL_PBR_RGT_HIGHEST_VALID(e->valid_primary);
+
+        if (CXL_PBR_RGT_HIGHEST_PRIMARY(e->valid_primary) > valid ||
+            CXL_PBR_RGT_MODE(e->mode_mix) != CXL_PBR_RGT_MODE_RANDOM) {
+            return CXL_MBOX_INVALID_INPUT;
+        }
+        for (j = 0; j <= valid; j++) {
+            if (s->port_role[e->egress[j]] == CXL_PBR_PORT_UNUSED) {
+                return CXL_MBOX_INVALID_INPUT;
+            }
+        }
+    }
+
+    rgt = cxl_pbr_switch_rgt(s, in->rgt) + start;
+    for (i = 0; i < num; i++) {
+        const CXLPBRRGTEntryPayload *e = &in->entries[i];
+
+        memcpy(rgt[i].egress, e->egress, sizeof(rgt[i].egress));
+        rgt[i].valid_primary = e->valid_primary & CXL_PBR_RGT_FIELDS_MASK;
+        rgt[i].mode_mix = e->mode_mix & CXL_PBR_RGT_FIELDS_MASK;
+    }
+
+    *len_out = 0;
+    return CXL_MBOX_SUCCESS;
+}
+
 /* CXL r3.1 Section 8.2.9.9.1.1: Identify Memory Device (Opcode 4000h) */
 static CXLRetCode cmd_identify_memory_device(const struct cxl_cmd *cmd,
                                              uint8_t *payload_in,
@@ -5552,6 +5722,15 @@ static const struct cxl_cmd cxl_cmd_set_pbr_switch[256][256] = {
     [PBR_SWITCH][SET_DRT] = { "PBR_SWITCH_SET_DRT", cmd_pbr_set_drt, ~0, 0 },
 };
 
+/*
+ * The commands of the PBR Switch Command Set on the RGTs, for a PBR
+ * switch that has RGTs. They are optional (CXL r4.0 Table 8-397).
+ */
+static const struct cxl_cmd cxl_cmd_set_pbr_switch_rgt[256][256] = {
+    [PBR_SWITCH][GET_RGT] = { "PBR_SWITCH_GET_RGT", cmd_pbr_get_rgt, 6, 0 },
+    [PBR_SWITCH][SET_RGT] = { "PBR_SWITCH_SET_RGT", cmd_pbr_set_rgt, ~0, 0 },
+};
+
 static const struct cxl_cmd cxl_cmd_set_fm_dcd[256][256] = {
     [FMAPI_DCD_MGMT][GET_DCD_INFO] = { "GET_DCD_INFO",
         cmd_fm_get_dcd_info, 0, 0 },
@@ -5840,6 +6019,9 @@ void cxl_initialize_mailbox_swcci(CXLCCI *cci, DeviceState *intf,
     pbr = cxl_pbr_switch_from_cci(cci);
     if (pbr && pbr->x_mailbox_fmapi) {
         cxl_copy_cci_commands(cci, cxl_cmd_set_pbr_switch);
+        if (pbr->num_rgts) {
+            cxl_copy_cci_commands(cci, cxl_cmd_set_pbr_switch_rgt);
+        }
     }
     cxl_init_cci(cci, payload_max);
 }
