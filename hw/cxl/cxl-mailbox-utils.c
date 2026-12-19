@@ -219,7 +219,8 @@ static bool cxl_cci_tunnel_too_deep(const CXLCCI *cci)
  * bytes, its length in *@rsp_len. The return code of the tunnelled
  * command is in the response; that returned is for the tunnelling
  * command. @target sees the request as carried by one more layer of
- * tunnelling than @cci saw the tunnelling command.
+ * tunnelling than @cci saw the tunnelling command, and as sent by the FM
+ * that sent that command (see cxl_pbr_requester()).
  *
  * @req and @rsp may be in the same buffer, at different offsets, so the
  * request is copied first, and the response put in place last.
@@ -246,6 +247,9 @@ static CXLRetCode cxl_cci_tunnel_exec(CXLCCI *cci, CXLCCI *target,
     CXLCCIMessage *out = (void *)rsp;
     size_t payload_max = target->payload_max;
     uint8_t tunnel_layers = target->tunnel_layers;
+    bool pbr_forwarded = target->pbr_forwarded;
+    uint16_t pbr_spid = target->pbr_spid;
+    uint16_t requester = cxl_pbr_cci_requester(cci);
     size_t room, length_out;
     bool bg_started;
     int rc;
@@ -261,6 +265,8 @@ static CXLRetCode cxl_cci_tunnel_exec(CXLCCI *cci, CXLCCI *target,
                               MAX(pow2floor(room), CXL_CCI_MIN_RSP_LIMIT));
     /* @target may be @cci itself */
     target->tunnel_layers = cci->tunnel_layers + 1;
+    target->pbr_forwarded = true;
+    target->pbr_spid = requester;
     if (cxl_cci_msg_pl_length(msg) > target->payload_max) {
         rc = CXL_MBOX_INVALID_PAYLOAD_LENGTH;
         length_out = 0;
@@ -270,6 +276,8 @@ static CXLRetCode cxl_cci_tunnel_exec(CXLCCI *cci, CXLCCI *target,
                                      &length_out, pl_out, &bg_started);
     }
     target->tunnel_layers = tunnel_layers;
+    target->pbr_forwarded = pbr_forwarded;
+    target->pbr_spid = pbr_spid;
     /* Set Response Message Limit sets it for good, other commands do not */
     if (msg->command_set != INFOSTAT ||
         msg->command != SET_RESPONSE_MSG_LIMIT || rc != CXL_MBOX_SUCCESS) {
@@ -2711,9 +2719,10 @@ enum {
  * CXL r4.0 Section 8.2.10.8.2: Claim Ownership (Opcode 0701h)
  *
  * The registrations and the PID are those of the PBR component, shared by
- * all its CCIs. The requesting FM is the FM using the CCI (see
- * cxl_pbr_requester()), which becomes the primary FM when it registers as
- * such, or is promoted, through it.
+ * all its CCIs. The requesting FM is the FM using the CCI, or that sent a
+ * request forwarded to it (see cxl_pbr_requester()). The FM using the CCI
+ * becomes the primary FM when it registers as such, or is promoted,
+ * through it, but not when another FM does with a forwarded request.
  */
 static CXLRetCode cmd_pbr_claim_ownership(const struct cxl_cmd *cmd,
                                           uint8_t *payload_in, size_t len_in,
@@ -2757,7 +2766,9 @@ static CXLRetCode cmd_pbr_claim_ownership(const struct cxl_cmd *cmd,
         s->primary.pid = fm_pid;
         memcpy(s->primary.uuid.data, in->fm_uuid, sizeof(in->fm_uuid));
         s->pid = assigned_pid;
-        cxl_pbr_ingress_set_fm(s, cci, fm_pid);
+        if (!cci->pbr_forwarded) {
+            cxl_pbr_ingress_set_fm(s, cci, fm_pid);
+        }
         break;
     case CXL_PBR_CLAIM_REGISTER_SECONDARY:
         /*
@@ -2793,7 +2804,9 @@ static CXLRetCode cmd_pbr_claim_ownership(const struct cxl_cmd *cmd,
         s->primary = s->secondary;
         s->secondary.pid = CXL_PBR_PID_NONE;
         memset(&s->secondary.uuid, 0, sizeof(s->secondary.uuid));
-        cxl_pbr_ingress_set_fm(s, cci, s->primary.pid);
+        if (!cci->pbr_forwarded) {
+            cxl_pbr_ingress_set_fm(s, cci, s->primary.pid);
+        }
         break;
     default:
         /* Reserved */

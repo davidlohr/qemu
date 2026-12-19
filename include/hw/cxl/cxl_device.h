@@ -215,11 +215,17 @@ typedef struct CXLCCI {
     bool initialized;
 
     /*
-     * Valid only while a request is processed, and not migrated: the
-     * layers of tunnelling that carried it to the CCI, 0 if none, as set
-     * by the tunnelling command for the request it carries.
+     * Valid only while a request is processed, and not migrated, as set
+     * by the tunnelling command for the request it carries:
+     * - the layers of tunnelling that carried it to the CCI, 0 if none;
+     * - whether it was forwarded by a tunnelling command, false if it
+     *   reached the CCI directly, and if so the PID of the FM that sent
+     *   it, standing for the SPID of a request over a PBR link (CXL r4.0
+     *   Section 7.7.11.6), or FFFh if the forwarder did not know it.
      */
     uint8_t tunnel_layers;
+    bool pbr_forwarded;
+    uint16_t pbr_spid;
 } CXLCCI;
 
 /* CXL r4.0 Section 8.2.10.4: Timestamp */

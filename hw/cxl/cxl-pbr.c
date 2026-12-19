@@ -168,10 +168,39 @@ void cxl_pbr_ingress_set_fm(CXLPBRComponentState *s, const CXLCCI *cci,
 /*
  * PID of the FM that sent the request being processed on @cci,
  * CXL_PBR_PID_NONE if unknown.
+ *
+ * A request forwarded to @cci by a tunnelling command, such as Fabric
+ * Crawl Out, comes from the FM that sent the tunnelling command, whose
+ * PID the forwarder gives in place of the SPID that a request over a PBR
+ * link carries (CXL r4.0 Section 7.7.11.6). The spec does not say whether
+ * that SPID is the PID of the FM or of the forwarding switch: it is the
+ * FM's, which consumes a PID (Section 7.7.6.5), so that the component
+ * tells its primary FM from others (PBR design, section 17, S20).
+ *
+ * Any other request comes from the FM using @cci, as does a forwarded
+ * request whose forwarder did not know its FM, rather than from no FM.
  */
 uint16_t cxl_pbr_requester(const CXLPBRComponentState *s, const CXLCCI *cci)
 {
+    if (cci->pbr_forwarded && cci->pbr_spid != CXL_PBR_PID_NONE) {
+        return cci->pbr_spid;
+    }
     return cxl_pbr_ingress_lookup(s, cci);
+}
+
+/*
+ * PID of the FM that sent the request being processed on @cci, for a
+ * tunnelling command to forward with the request it carries, whether
+ * @cci is a CCI of a PBR component or not. CXL_PBR_PID_NONE if unknown.
+ */
+uint16_t cxl_pbr_cci_requester(CXLCCI *cci)
+{
+    CXLPBRComponentState *s = cxl_pbr_state_from_cci(cci);
+
+    if (s) {
+        return cxl_pbr_requester(s, cci);
+    }
+    return cci->pbr_forwarded ? cci->pbr_spid : CXL_PBR_PID_NONE;
 }
 
 /*

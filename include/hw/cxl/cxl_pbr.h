@@ -104,6 +104,7 @@ void cxl_pbr_ingress_set_fm(CXLPBRComponentState *s, const CXLCCI *cci,
                             uint16_t fm_pid);
 
 uint16_t cxl_pbr_requester(const CXLPBRComponentState *s, const CXLCCI *cci);
+uint16_t cxl_pbr_cci_requester(CXLCCI *cci);
 bool cxl_pbr_is_primary(const CXLPBRComponentState *s, uint16_t req);
 bool cxl_pbr_is_secondary(const CXLPBRComponentState *s, uint16_t req);
 bool cxl_pbr_cmd_allowed_unowned(uint8_t set, uint8_t cmd);
