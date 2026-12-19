@@ -125,6 +125,7 @@
 #define CXL_OP_PHYSICAL_PORT_CONTROL    0x5102
 #define CXL_OP_TUNNEL                   0x5300
 #define CXL_OP_IDENTIFY_PBR_SWITCH      0x5700
+#define CXL_OP_FABRIC_CRAWL_OUT         0x5701
 #define CXL_OP_GET_PBR_LINK_PARTNER     0x5702
 #define CXL_OP_GET_PID_TARGET_LIST      0x5703
 #define CXL_OP_CONFIGURE_PID_ASSIGNMENT 0x5704
@@ -445,6 +446,7 @@ static void test_hbr_no_pbr_commands(const void *data)
  */
 static const uint16_t pbr_switch_ops[] = {
     CXL_OP_IDENTIFY_PBR_SWITCH,
+    CXL_OP_FABRIC_CRAWL_OUT,
     CXL_OP_GET_PBR_LINK_PARTNER,
     CXL_OP_GET_PID_TARGET_LIST,
     CXL_OP_CONFIGURE_PID_ASSIGNMENT,
@@ -3976,6 +3978,479 @@ static void test_pbr_link_migrate(void)
     switch_shutdown(&dst);
 }
 
+/* Fabric Crawl Out, CXL r4.0 Section 7.7.13.2, Table 7-115: Target Type */
+#define CRAWL_PORT                      0x0
+#define CRAWL(type, target) { CXL_OP_FABRIC_CRAWL_OUT, type, target }
+
+#define CXL_OP_GET_RESPONSE_MSG_LIMIT   0x0003
+
+/* The switch that @s reaches through the @n tunnelling commands @via */
+static SwitchState switch_via(const SwitchState *s, const QCXLTunnel *via,
+                              int n)
+{
+    SwitchState r = *s;
+
+    r.via = via;
+    r.nvia = n;
+    return r;
+}
+
+#define SWITCH_VIA(s, via) switch_via(s, via, ARRAY_SIZE(via))
+
+/*
+ * Send @opcode, with no payload, through the @n tunnelling commands @via.
+ * Returns the return code, and in *@level the depth, as
+ * cxl_mbox_tunnel_via().
+ */
+static uint16_t tunnel_rc(SwitchState *s, const QCXLTunnel *via, int n,
+                          uint16_t opcode, int *level)
+{
+    return cxl_mbox_tunnel_via(&s->mb, via, n, opcode, NULL, 0, NULL, NULL,
+                               level);
+}
+
+/* Check that Identify on the switch @r reaches reports serial number @sn */
+static void check_identify_sn(SwitchState *r, uint64_t sn)
+{
+    uint8_t out[0x12];
+    size_t outlen = sizeof(out);
+
+    g_assert_cmphex(switch_cmd(r, CXL_OP_IDENTIFY, NULL, 0, out, &outlen),
+                    ==, CXL_MBOX_RC_SUCCESS);
+    check_identify(out, outlen, USP_VENDOR_ID, sn, 0x0 /* Switch */);
+}
+
+/* Claim the switch @r reaches as FM P, assigning it @pid */
+static void claim_remote(SwitchState *r, uint16_t pid)
+{
+    g_assert_cmphex(claim(r, CLAIM_REGISTER_PRIMARY, FM_P_PID, fm_p_uuid,
+                          pid), ==, CXL_MBOX_RC_SUCCESS);
+    check_pbr(r, pid, FM_P_PID, fm_p_uuid, CXL_PBR_PID_NONE, zero_uuid);
+}
+
+/*
+ * Fabric Crawl Out by port (CXL r4.0 Section 7.7.13.2) carries a command
+ * out a Fabric Port to the MCTP-based CCI of the switch at the other end
+ * of its link, which has no PID yet: Identify there reports that switch,
+ * not the upstream port of the switch that sends it, with the largest
+ * response that fits in that of Fabric Crawl Out.
+ */
+static void test_pbr_crawl_port(void)
+{
+    const QCXLTunnel pbr1[] = { CRAWL(CRAWL_PORT, PBR0_FPORT1) };
+    const QCXLTunnel pbr2[] = { CRAWL(CRAWL_PORT, PBR0_FPORT2) };
+    /* Bits[7:4] of Target Type and Bits[15:8] of a port are reserved */
+    const QCXLTunnel rsvd[] = { CRAWL(0xf0 | CRAWL_PORT,
+                                      0xff00 | PBR0_FPORT1) };
+    uint8_t out[0x12];
+    size_t outlen = sizeof(out);
+    SwitchState s, r;
+
+    switch_boot(&s, QEMU_PBR_FABRIC(""));
+    claim_primary(&s);
+
+    r = SWITCH_VIA(&s, pbr1);
+    g_assert_cmphex(switch_cmd(&r, CXL_OP_IDENTIFY, NULL, 0, out, &outlen),
+                    ==, CXL_MBOX_RC_SUCCESS);
+    check_identify(out, outlen, USP_VENDOR_ID, PBR1_SN, 0x0 /* Switch */);
+    /* Maximum Supported Message Size: 2^10 bytes */
+    g_assert_cmpuint(out[0x10], ==, 10);
+    check_unclaimed(&r);
+
+    r = SWITCH_VIA(&s, pbr2);
+    check_identify_sn(&r, PBR2_SN);
+    r = SWITCH_VIA(&s, rsvd);
+    check_identify_sn(&r, PBR1_SN);
+
+    /* The switch sending it is left as it was */
+    check_pbr(&s, SW_PID, FM_P_PID, fm_p_uuid, CXL_PBR_PID_NONE, zero_uuid);
+
+    switch_shutdown(&s);
+}
+
+/*
+ * Fabric Crawl Out fails with Invalid Input for a port the switch does
+ * not have (CXL r4.0 Section 7.7.13.2). Its valid targets are PBR switch
+ * ports and PBR devices: an edge port, whose far end is no PBR component,
+ * is Invalid Input as well (PBR design, section 17, S13), as is a
+ * reserved Target Type. The request is checked as the Tunnel Management
+ * Command checks its own.
+ */
+static void test_pbr_crawl_port_invalid(void)
+{
+    const uint16_t ports[] = { 0, 1, 2, PBR0_FPORT2 + 1, 0xff };
+    uint8_t in[6 + CXL_CCI_MSG_HDR_LEN + 4] = { 0 };
+    uint8_t *msg = in + 6;
+    SwitchState s;
+    int i, level;
+
+    switch_boot(&s, QEMU_PBR_FABRIC(""));
+    claim_primary(&s);
+
+    for (i = 0; i < ARRAY_SIZE(ports); i++) {
+        const QCXLTunnel via[] = { CRAWL(CRAWL_PORT, ports[i]) };
+
+        g_assert_cmphex(tunnel_rc(&s, via, 1, CXL_OP_IDENTIFY, &level),
+                        ==, CXL_MBOX_RC_INVALID_INPUT);
+        g_assert_cmpint(level, ==, 0);
+    }
+    for (i = 2; i < 0x10; i++) {
+        const QCXLTunnel via[] = { CRAWL(i, PBR0_FPORT1) };
+
+        g_assert_cmphex(tunnel_rc(&s, via, 1, CXL_OP_IDENTIFY, &level),
+                        ==, CXL_MBOX_RC_INVALID_INPUT);
+        g_assert_cmpint(level, ==, 0);
+    }
+
+    /* Identify out port 8, with Command Size and lengths to vary */
+    stw_le_p(in + 0, PBR0_FPORT1);
+    in[2] = CRAWL_PORT;
+    stw_le_p(in + 4, CXL_CCI_MSG_HDR_LEN);
+    stw_le_p(msg + 3, CXL_OP_IDENTIFY);
+    g_assert_cmphex(cxl_mbox_cmd(&s.mb, CXL_OP_FABRIC_CRAWL_OUT, in,
+                                 6 + CXL_CCI_MSG_HDR_LEN, NULL, NULL),
+                    ==, CXL_MBOX_RC_SUCCESS);
+    /* No room for the message header */
+    g_assert_cmphex(cxl_mbox_cmd(&s.mb, CXL_OP_FABRIC_CRAWL_OUT, in,
+                                 6 + CXL_CCI_MSG_HDR_LEN - 1, NULL, NULL),
+                    ==, CXL_MBOX_RC_INVALID_PAYLOAD_LEN);
+    /* Command Size larger than the message */
+    stw_le_p(in + 4, CXL_CCI_MSG_HDR_LEN + 4);
+    g_assert_cmphex(cxl_mbox_cmd(&s.mb, CXL_OP_FABRIC_CRAWL_OUT, in,
+                                 6 + CXL_CCI_MSG_HDR_LEN, NULL, NULL),
+                    ==, CXL_MBOX_RC_INVALID_PAYLOAD_LEN);
+    /* Message Payload Length larger than the message */
+    stw_le_p(in + 4, CXL_CCI_MSG_HDR_LEN);
+    st24_le_p(msg + 5, 4);
+    g_assert_cmphex(cxl_mbox_cmd(&s.mb, CXL_OP_FABRIC_CRAWL_OUT, in,
+                                 6 + CXL_CCI_MSG_HDR_LEN, NULL, NULL),
+                    ==, CXL_MBOX_RC_INVALID_PAYLOAD_LEN);
+    /* A response rather than a request */
+    st24_le_p(msg + 5, 0);
+    msg[0] = 1;
+    g_assert_cmphex(cxl_mbox_cmd(&s.mb, CXL_OP_FABRIC_CRAWL_OUT, in,
+                                 6 + CXL_CCI_MSG_HDR_LEN, NULL, NULL),
+                    ==, CXL_MBOX_RC_INVALID_INPUT);
+
+    switch_shutdown(&s);
+}
+
+/*
+ * A crawled-out request comes from the FM that sent the Fabric Crawl Out,
+ * as if from its PID (PBR design, section 17, S20): the switch it reaches
+ * gates it for that FM (CXL r4.0 Section 7.7.12.2), and Claim Ownership
+ * there takes that FM as the requester. pbr1 is registered to FM S by FM
+ * P, so it then refuses FM P what pbr2, registered to FM P, accepts.
+ */
+static void test_pbr_crawl_claim(void)
+{
+    const QCXLTunnel pbr1[] = { CRAWL(CRAWL_PORT, PBR0_FPORT1) };
+    const QCXLTunnel pbr2[] = { CRAWL(CRAWL_PORT, PBR0_FPORT2) };
+    uint8_t out[0x0c];
+    size_t outlen = sizeof(out);
+    SwitchState s, r1, r2;
+
+    switch_boot(&s, QEMU_PBR_FABRIC(""));
+    claim_primary(&s);
+    r1 = SWITCH_VIA(&s, pbr1);
+    r2 = SWITCH_VIA(&s, pbr2);
+
+    /* Unclaimed, pbr1 accepts only the five commands */
+    g_assert_cmphex(switch_cmd(&r1, CXL_OP_IDENTIFY_PBR_SWITCH, NULL, 0,
+                               out, &outlen), ==, CXL_MBOX_RC_UNSUPPORTED);
+
+    g_assert_cmphex(claim(&r1, CLAIM_REGISTER_PRIMARY, FM_S_PID, fm_s_uuid,
+                          SW_PID2), ==, CXL_MBOX_RC_SUCCESS);
+    check_pbr(&r1, SW_PID2, FM_S_PID, fm_s_uuid, CXL_PBR_PID_NONE,
+              zero_uuid);
+    g_assert_cmphex(switch_cmd(&r1, CXL_OP_IDENTIFY_PBR_SWITCH, NULL, 0,
+                               out, &outlen), ==, CXL_MBOX_RC_UNSUPPORTED);
+    g_assert_cmphex(claim(&r1, CLAIM_UPDATE_PID, 0, NULL, PID_A),
+                    ==, CXL_MBOX_RC_INVALID_INPUT);
+    g_assert_cmphex(claim(&r1, CLAIM_PROMOTE_SECONDARY, 0, NULL, 0),
+                    ==, CXL_MBOX_RC_INVALID_INPUT);
+
+    claim_remote(&r2, SW_PID2);
+    g_assert_cmphex(switch_cmd(&r2, CXL_OP_IDENTIFY_PBR_SWITCH, NULL, 0,
+                               out, &outlen), ==, CXL_MBOX_RC_SUCCESS);
+    g_assert_cmphex(claim(&r2, CLAIM_UPDATE_PID, 0, NULL, PID_A),
+                    ==, CXL_MBOX_RC_SUCCESS);
+    g_assert_cmphex(claim(&r2, CLAIM_REGISTER_SECONDARY, FM_S_PID,
+                          fm_s_uuid, 0), ==, CXL_MBOX_RC_SUCCESS);
+    g_assert_cmphex(claim(&r2, CLAIM_PROMOTE_SECONDARY, 0, NULL, 0),
+                    ==, CXL_MBOX_RC_INVALID_INPUT);
+    check_pbr(&r2, PID_A, FM_P_PID, fm_p_uuid, FM_S_PID, fm_s_uuid);
+
+    check_pbr(&s, SW_PID, FM_P_PID, fm_p_uuid, CXL_PBR_PID_NONE, zero_uuid);
+
+    switch_shutdown(&s);
+}
+
+/*
+ * Configure PID Assignment, crawled out to pbr1, assigns the PID of its
+ * Fabric Port linked to the switch, which Get PBR Link Partner Info on
+ * the switch then reports (CXL r4.0 Section 7.7.11.5.1, PBR design,
+ * section 17, S18).
+ */
+static void test_pbr_crawl_link_partner(void)
+{
+    const QCXLTunnel pbr1[] = { CRAWL(CRAWL_PORT, PBR0_FPORT1) };
+    const PIDAssignment fport[] = { { PID_A, 0 /* port 0 */, 0 } };
+    const uint8_t port[] = { PBR0_FPORT1 };
+    uint8_t info[LPI_BLOCK_LEN];
+    SwitchState s, r;
+
+    switch_boot(&s, QEMU_PBR_FABRIC(""));
+    claim_primary(&s);
+    r = SWITCH_VIA(&s, pbr1);
+
+    claim_remote(&r, SW_PID2);
+    g_assert_cmphex(configure_pids(&r, PID_ASSIGN, fport, ARRAY_SIZE(fport)),
+                    ==, CXL_MBOX_RC_SUCCESS);
+
+    g_assert_cmphex(get_link_partner(&s, port, 1, info),
+                    ==, CXL_MBOX_RC_SUCCESS);
+    check_link_partner(info, PBR0_FPORT1, PBR1_FPORT0, PID_A, USP_VENDOR_ID,
+                       USP_DEVICE_ID, 0, 0, PBR1_SN, fm_p_uuid, zero_uuid);
+
+    switch_shutdown(&s);
+}
+
+/*
+ * Fabric Crawl Out may carry another (CXL r4.0 Section 7.7.13.2, Figure
+ * 7-56), but a request with more than two layers of tunnelling is
+ * terminated with Unsupported, whatever its target. The second layer is
+ * itself a Fabric Crawl Out, accepted only from the primary FM of the
+ * switch it reaches.
+ */
+static void test_pbr_crawl_layers(void)
+{
+    const QCXLTunnel pbr1[] = { CRAWL(CRAWL_PORT, PBR0_FPORT1) };
+    const QCXLTunnel pbr2[] = { CRAWL(CRAWL_PORT, PBR0_FPORT2) };
+    const QCXLTunnel two[] = {
+        CRAWL(CRAWL_PORT, PBR0_FPORT1), CRAWL(CRAWL_PORT, PBR1_FPORT2),
+    };
+    const QCXLTunnel three[] = {
+        CRAWL(CRAWL_PORT, PBR0_FPORT1), CRAWL(CRAWL_PORT, PBR1_FPORT2),
+        CRAWL(CRAWL_PORT, PBR2_FPORT0),
+    };
+    const QCXLTunnel three_bad[] = {
+        CRAWL(CRAWL_PORT, PBR0_FPORT1), CRAWL(CRAWL_PORT, PBR1_FPORT2),
+        CRAWL(CRAWL_PORT, 0x99),
+    };
+    SwitchState s, r;
+    PBRIdentify id;
+    int level;
+
+    switch_boot(&s, QEMU_PBR_FABRIC(""));
+    claim_primary(&s);
+
+    /* pbr1 accepts Fabric Crawl Out only once claimed */
+    g_assert_cmphex(tunnel_rc(&s, two, ARRAY_SIZE(two), CXL_OP_IDENTIFY,
+                              &level), ==, CXL_MBOX_RC_UNSUPPORTED);
+    g_assert_cmpint(level, ==, 1);
+
+    r = SWITCH_VIA(&s, pbr1);
+    claim_remote(&r, PID_A);
+    r = SWITCH_VIA(&s, pbr2);
+    claim_remote(&r, PID_B);
+
+    r = SWITCH_VIA(&s, two);
+    identify_pbr(&r, &id);
+    g_assert_cmphex(id.pid, ==, PID_B);
+    check_identify_sn(&r, PBR2_SN);
+
+    g_assert_cmphex(tunnel_rc(&s, three, ARRAY_SIZE(three), CXL_OP_IDENTIFY,
+                              &level), ==, CXL_MBOX_RC_UNSUPPORTED);
+    g_assert_cmpint(level, ==, 2);
+    g_assert_cmphex(tunnel_rc(&s, three_bad, ARRAY_SIZE(three_bad),
+                              CXL_OP_IDENTIFY, &level),
+                    ==, CXL_MBOX_RC_UNSUPPORTED);
+    g_assert_cmpint(level, ==, 2);
+
+    switch_shutdown(&s);
+}
+
+/*
+ * A crawled-out response must fit in that of Fabric Crawl Out: the CCI it
+ * reaches returns no more than a response that fits, of a power of 2
+ * bytes, with its CCI message header (CXL r4.0 Table 7-116), and no more
+ * than its own maximum. Get DRT returns as many entries as fit (8 bytes,
+ * then 2 per entry). Set Response Message Limit, crawled out, sets that
+ * maximum for good.
+ */
+static void test_pbr_crawl_response_size(void)
+{
+    const QCXLTunnel pbr2[] = { CRAWL(CRAWL_PORT, PBR0_FPORT2) };
+    const QCXLTunnel two[] = {
+        CRAWL(CRAWL_PORT, PBR0_FPORT1), CRAWL(CRAWL_PORT, PBR1_FPORT2),
+    };
+    const QCXLTunnel pbr1[] = { CRAWL(CRAWL_PORT, PBR0_FPORT1) };
+    g_autofree DRTEntry *e = g_new0(DRTEntry, DRT_ENTRIES);
+    uint8_t limit = 8;
+    size_t outlen = 1;
+    SwitchState s, r;
+    uint16_t n;
+    uint8_t rgt;
+
+    switch_boot(&s, QEMU_PBR_FABRIC(""));
+    claim_primary(&s);
+    r = SWITCH_VIA(&s, pbr1);
+    claim_remote(&r, PID_A);
+    r = SWITCH_VIA(&s, pbr2);
+    claim_remote(&r, PID_B);
+
+    /* The mailbox has 2^11 bytes, pbr2 at most 2^10 */
+    g_assert_cmphex(get_drt(&r, 0, 0, DRT_ENTRIES, e, &n, &rgt),
+                    ==, CXL_MBOX_RC_SUCCESS);
+    g_assert_cmpuint(n, ==, (1024 - 8) / 2);
+
+    /* pbr1 has 2^10 bytes, which leaves 2^9 for pbr2 */
+    r = SWITCH_VIA(&s, two);
+    g_assert_cmphex(get_drt(&r, 0, 0, DRT_ENTRIES, e, &n, &rgt),
+                    ==, CXL_MBOX_RC_SUCCESS);
+    g_assert_cmpuint(n, ==, (512 - 8) / 2);
+
+    /* That was for the one request */
+    r = SWITCH_VIA(&s, pbr2);
+    g_assert_cmphex(get_drt(&r, 0, 0, DRT_ENTRIES, e, &n, &rgt),
+                    ==, CXL_MBOX_RC_SUCCESS);
+    g_assert_cmpuint(n, ==, (1024 - 8) / 2);
+
+    g_assert_cmphex(switch_cmd(&r, CXL_OP_SET_RESPONSE_MSG_LIMIT, &limit, 1,
+                               NULL, NULL), ==, CXL_MBOX_RC_SUCCESS);
+    limit = 0;
+    g_assert_cmphex(switch_cmd(&r, CXL_OP_GET_RESPONSE_MSG_LIMIT, NULL, 0,
+                               &limit, &outlen), ==, CXL_MBOX_RC_SUCCESS);
+    g_assert_cmpuint(limit, ==, 8);
+    g_assert_cmphex(get_drt(&r, 0, 0, DRT_ENTRIES, e, &n, &rgt),
+                    ==, CXL_MBOX_RC_SUCCESS);
+    g_assert_cmpuint(n, ==, (256 - 8) / 2);
+
+    switch_shutdown(&s);
+}
+
+/*
+ * The MCTP-based CCI of a PBR switch reports a Maximum Supported Message
+ * Size of 2^10 bytes, and returns Invalid Payload Length for a request
+ * with a longer payload (CXL r4.0 Table 8-216): a crawled-out Set DRT of
+ * 6 + 2 * 509 bytes is processed, one of 6 + 2 * 510 is not. Two layers
+ * down, pbr2 has 2^9 bytes, as its Identify reports there.
+ */
+static void test_pbr_crawl_request_size(void)
+{
+    const QCXLTunnel pbr1[] = { CRAWL(CRAWL_PORT, PBR0_FPORT1) };
+    const QCXLTunnel pbr2[] = { CRAWL(CRAWL_PORT, PBR0_FPORT2) };
+    const QCXLTunnel two[] = {
+        CRAWL(CRAWL_PORT, PBR0_FPORT1), CRAWL(CRAWL_PORT, PBR1_FPORT2),
+    };
+    g_autofree DRTEntry *e = g_new0(DRTEntry, 510);
+    uint8_t out[0x12];
+    size_t outlen = sizeof(out);
+    SwitchState s, r;
+
+    switch_boot(&s, QEMU_PBR_FABRIC(""));
+    claim_primary(&s);
+    r = SWITCH_VIA(&s, pbr1);
+    claim_remote(&r, PID_A);
+    r = SWITCH_VIA(&s, pbr2);
+    claim_remote(&r, PID_B);
+
+    r = SWITCH_VIA(&s, pbr1);
+    g_assert_cmphex(set_drt(&r, 0, 0, e, 509), ==, CXL_MBOX_RC_SUCCESS);
+    g_assert_cmphex(set_drt(&r, 0, 0, e, 510),
+                    ==, CXL_MBOX_RC_INVALID_PAYLOAD_LEN);
+
+    r = SWITCH_VIA(&s, two);
+    g_assert_cmphex(switch_cmd(&r, CXL_OP_IDENTIFY, NULL, 0, out, &outlen),
+                    ==, CXL_MBOX_RC_SUCCESS);
+    g_assert_cmpuint(out[0x10], ==, 9);
+    g_assert_cmphex(set_drt(&r, 0, 0, e, 253), ==, CXL_MBOX_RC_SUCCESS);
+    g_assert_cmphex(set_drt(&r, 0, 0, e, 254),
+                    ==, CXL_MBOX_RC_INVALID_PAYLOAD_LEN);
+
+    switch_shutdown(&s);
+}
+
+/*
+ * Identify Switch Device on a switch that no host sees, which has no
+ * upstream port: Number of VCSs is the number it supports (CXL r4.0 Table
+ * 7-18), none of which is active.
+ */
+static void test_pbr_crawl_identify_switch_device(void)
+{
+    const QCXLTunnel pbr1[] = { CRAWL(CRAWL_PORT, PBR0_FPORT1) };
+    uint8_t out[0x49];
+    size_t outlen = sizeof(out);
+    SwitchState s, r;
+
+    switch_boot(&s, QEMU_PBR_FABRIC(""));
+    claim_primary(&s);
+    r = SWITCH_VIA(&s, pbr1);
+    claim_remote(&r, PID_A);
+
+    g_assert_cmphex(switch_cmd(&r, CXL_OP_IDENTIFY_SWITCH_DEVICE, NULL, 0,
+                               out, &outlen), ==, CXL_MBOX_RC_SUCCESS);
+    g_assert_cmpuint(outlen, ==, sizeof(out));
+    /* Two Fabric Ports */
+    g_assert_cmpuint(out[0x2], ==, 2);
+    g_assert_cmpuint(out[0x3], ==, 1);
+    g_assert_cmphex(out[0x24], ==, 0);
+    g_assert_cmpuint(lduw_le_p(out + 0x44), ==, 0);
+
+    switch_shutdown(&s);
+}
+
+/*
+ * As QEMU_PBR_TWO_HOSTS, with the Switch Mailbox CCI of pbr1 taken to be
+ * used by FM S
+ */
+#define QEMU_PBR_TWO_HOSTS_FM_S \
+    QEMU_PBR_TWO_HOSTS " -set device.swcci1.x-ingress-fm-pid=" \
+    stringify(FM_S_PID)
+
+/*
+ * FM P claims pbr1 by Fabric Crawl Out from pbr0, and registers FM S, the
+ * FM of the Switch Mailbox CCI of pbr1, as its secondary FM. FM S
+ * promotes itself to primary FM through that CCI, after which pbr1
+ * refuses FM P what it accepts from FM S. Claiming pbr1 by Fabric Crawl
+ * Out did not make FM P the FM of that CCI.
+ */
+static void test_pbr_crawl_promote(void)
+{
+    const QCXLTunnel pbr1[] = { CRAWL(CRAWL_PORT, PBR0_FPORT1) };
+    uint8_t out[0x0c];
+    size_t outlen = sizeof(out);
+    SwitchState s0 = {}, s1 = {}, r;
+
+    s0.qs = qtest_pc_boot("%s", QEMU_PBR_TWO_HOSTS_FM_S);
+    s1.qs = s0.qs;
+    cxl_mbox_init_at(&s0.mb, s0.qs->pcibus, SWCCI0_DEVFN, SWCCI_BAR);
+    cxl_mbox_init_at(&s1.mb, s1.qs->pcibus, SWCCI1_DEVFN, SWCCI_BAR);
+    claim_primary(&s0);
+    r = SWITCH_VIA(&s0, pbr1);
+
+    claim_remote(&r, SW_PID2);
+    g_assert_cmphex(switch_cmd(&s1, CXL_OP_IDENTIFY_PBR_SWITCH, NULL, 0,
+                               out, &outlen), ==, CXL_MBOX_RC_UNSUPPORTED);
+    g_assert_cmphex(claim(&r, CLAIM_REGISTER_SECONDARY, FM_S_PID, fm_s_uuid,
+                          0), ==, CXL_MBOX_RC_SUCCESS);
+    g_assert_cmphex(claim(&r, CLAIM_PROMOTE_SECONDARY, 0, NULL, 0),
+                    ==, CXL_MBOX_RC_INVALID_INPUT);
+
+    g_assert_cmphex(claim(&s1, CLAIM_PROMOTE_SECONDARY, 0, NULL, 0),
+                    ==, CXL_MBOX_RC_SUCCESS);
+    check_pbr(&s1, SW_PID2, FM_S_PID, fm_s_uuid, CXL_PBR_PID_NONE,
+              zero_uuid);
+    g_assert_cmphex(switch_cmd(&s1, CXL_OP_IDENTIFY_PBR_SWITCH, NULL, 0,
+                               out, &outlen), ==, CXL_MBOX_RC_SUCCESS);
+    g_assert_cmphex(switch_cmd(&r, CXL_OP_IDENTIFY_PBR_SWITCH, NULL, 0,
+                               out, &outlen), ==, CXL_MBOX_RC_UNSUPPORTED);
+
+    cxl_mbox_uninit(&s1.mb);
+    switch_shutdown(&s0);
+}
+
 /* A PBR link is part of the topology, which is fixed at startup */
 static void test_pbr_link_no_hotplug(void)
 {
@@ -4506,6 +4981,20 @@ int main(int argc, char **argv)
                    test_pbr_link_partner_invalid);
     qtest_add_func("/cxl/pbr/link/partner-live", test_pbr_link_partner_live);
     qtest_add_func("/cxl/pbr/link/migrate", test_pbr_link_migrate);
+    qtest_add_func("/cxl/pbr/crawl/port", test_pbr_crawl_port);
+    qtest_add_func("/cxl/pbr/crawl/port-invalid",
+                   test_pbr_crawl_port_invalid);
+    qtest_add_func("/cxl/pbr/crawl/claim", test_pbr_crawl_claim);
+    qtest_add_func("/cxl/pbr/crawl/link-partner",
+                   test_pbr_crawl_link_partner);
+    qtest_add_func("/cxl/pbr/crawl/layers", test_pbr_crawl_layers);
+    qtest_add_func("/cxl/pbr/crawl/response-size",
+                   test_pbr_crawl_response_size);
+    qtest_add_func("/cxl/pbr/crawl/request-size",
+                   test_pbr_crawl_request_size);
+    qtest_add_func("/cxl/pbr/crawl/identify-switch-device",
+                   test_pbr_crawl_identify_switch_device);
+    qtest_add_func("/cxl/pbr/crawl/promote", test_pbr_crawl_promote);
     qtest_add_func("/cxl/pbr/pbr/mailbox-no-hotplug",
                    test_pbr_mailbox_no_hotplug);
     qtest_add_func("/cxl/pbr/pbr/mailbox-unplug", test_pbr_mailbox_unplug);

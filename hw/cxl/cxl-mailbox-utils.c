@@ -138,6 +138,7 @@ enum {
         #define INITIATE_DC_RELEASE         0x5
     PBR_SWITCH = 0x57,
         #define IDENTIFY_PBR_SWITCH         0x0
+        #define FABRIC_CRAWL_OUT            0x1
         #define GET_PBR_LINK_PARTNER_INFO   0x2
         #define GET_PID_TARGET_LIST         0x3
         #define CONFIGURE_PID_ASSIGNMENT    0x4
@@ -3000,6 +3001,123 @@ static CXLRetCode cmd_pbr_identify_switch(const struct cxl_cmd *cmd,
     }
 
     *len_out = sizeof(*out);
+    return CXL_MBOX_SUCCESS;
+}
+
+/* CXL r4.0 Section 7.7.13.2, Table 7-115 */
+typedef struct CXLPBRCrawlOutIn {
+    uint16_t target;
+    uint8_t target_type;
+    uint8_t rsvd;
+    uint16_t size;
+    uint8_t msg[];
+} QEMU_PACKED CXLPBRCrawlOutIn;
+QEMU_BUILD_BUG_ON(sizeof(CXLPBRCrawlOutIn) != 0x6);
+
+/* CXL r4.0 Section 7.7.13.2, Table 7-116 */
+typedef struct CXLPBRCrawlOutOut {
+    uint16_t rsp_len;
+    uint16_t rsvd;
+    uint8_t msg[];
+} QEMU_PACKED CXLPBRCrawlOutOut;
+QEMU_BUILD_BUG_ON(sizeof(CXLPBRCrawlOutOut) != 0x4);
+
+/* Target Type of Fabric Crawl Out, CXL r4.0 Table 7-115 */
+#define CXL_PBR_CRAWL_PORT                  0x0
+
+/*
+ * The CCI that a command crawled out of port @port of the PBR switch @s
+ * reaches, NULL if none: that of the PBR component at the other end of
+ * the link of a Fabric Port, which FMs reach over its PBR links (Section
+ * 7.7.11.6). The command is sent with DPID FFFh, which the component
+ * processes locally (Section 7.7.6.5), whatever its PID.
+ *
+ * "Valid targets for the tunneled commands include PBR switch ports, and
+ * PBR devices" (Section 7.7.13.2): the far end of an edge port is no PBR
+ * component, and has no such CCI. The spec makes only a nonexistent port
+ * Invalid Input, but such a port is no valid target either (PBR design,
+ * section 17, S13). Nor does the Tunnel Management Command reach a Type
+ * 3 device below a Downstream Edge Port, an SLD.
+ */
+static CXLCCI *cxl_pbr_crawl_port(CXLPBRSwitch *s, uint8_t port)
+{
+    CXLPBRLink *link;
+
+    if (s->port_role[port] != CXL_PBR_PORT_FABRIC) {
+        return NULL;
+    }
+    link = s->port_link[port];
+
+    return cxl_pbr_get_fm_cci(OBJECT(link->a == s ? link->b : link->a));
+}
+
+/*
+ * CXL r4.0 Section 7.7.13.2: Fabric Crawl Out (Opcode 5701h)
+ *
+ * The command carried is processed by the CCI it reaches as if sent over
+ * a PBR link by the FM that sent this one, and its response returned at
+ * once: how the response is routed back is not said, and not modeled
+ * (PBR design, section 17, S21). As with the Tunnel Management Command,
+ * an inconsistent Command Size or Message Payload Length is Invalid
+ * Payload Length.
+ */
+static CXLRetCode cmd_pbr_fabric_crawl_out(const struct cxl_cmd *cmd,
+                                           uint8_t *payload_in,
+                                           size_t len_in,
+                                           uint8_t *payload_out,
+                                           size_t *len_out,
+                                           CXLCCI *cci)
+{
+    CXLPBRCrawlOutIn *in = (void *)payload_in;
+    CXLPBRCrawlOutOut *out = (void *)payload_out;
+    CXLPBRSwitch *s = cxl_pbr_switch_from_cci(cci);
+    uint16_t target;
+    CXLCCI *target_cci;
+    size_t size, rsp_len;
+    CXLRetCode rc;
+
+    if (!s) {
+        return CXL_MBOX_UNSUPPORTED;
+    }
+    if (cxl_cci_tunnel_too_deep(cci)) {
+        return CXL_MBOX_UNSUPPORTED;
+    }
+    if (len_in < sizeof(*in)) {
+        return CXL_MBOX_INVALID_PAYLOAD_LENGTH;
+    }
+    size = lduw_le_p(&in->size);
+    if (size != len_in - sizeof(*in)) {
+        return CXL_MBOX_INVALID_PAYLOAD_LENGTH;
+    }
+    rc = cxl_cci_tunnel_check(in->msg, size);
+    if (rc != CXL_MBOX_SUCCESS) {
+        return rc;
+    }
+
+    target = lduw_le_p(&in->target);
+    /* Bits[7:4] of Target Type are reserved, as are other types */
+    switch (in->target_type & 0xf) {
+    case CXL_PBR_CRAWL_PORT:
+        /* Bits[15:8] of Target are reserved */
+        target_cci = cxl_pbr_crawl_port(s, target & 0xff);
+        break;
+    default:
+        target_cci = NULL;
+        break;
+    }
+    if (!target_cci) {
+        return CXL_MBOX_INVALID_INPUT;
+    }
+
+    rc = cxl_cci_tunnel_exec(cci, target_cci, in->msg, size, out->msg,
+                             cci->payload_max - sizeof(*out), &rsp_len);
+    if (rc != CXL_MBOX_SUCCESS) {
+        return rc;
+    }
+    stw_le_p(&out->rsp_len, rsp_len);
+    stw_le_p(&out->rsvd, 0);
+    *len_out = sizeof(*out) + rsp_len;
+
     return CXL_MBOX_SUCCESS;
 }
 
@@ -6227,6 +6345,8 @@ static const struct cxl_cmd cxl_cmd_set_pbr_component[256][256] = {
 static const struct cxl_cmd cxl_cmd_set_pbr_switch[256][256] = {
     [PBR_SWITCH][IDENTIFY_PBR_SWITCH] = { "PBR_SWITCH_IDENTIFY_PBR_SWITCH",
                                           cmd_pbr_identify_switch, 0, 0 },
+    [PBR_SWITCH][FABRIC_CRAWL_OUT] = { "PBR_SWITCH_FABRIC_CRAWL_OUT",
+                                       cmd_pbr_fabric_crawl_out, ~0, 0 },
     [PBR_SWITCH][GET_PBR_LINK_PARTNER_INFO] = {
         "PBR_SWITCH_GET_PBR_LINK_PARTNER_INFO",
         cmd_pbr_get_link_partner_info, ~0, 0 },
