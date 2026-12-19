@@ -90,6 +90,7 @@
 #define CXL_OP_TUNNEL                   0x5300
 #define CXL_OP_IDENTIFY_PBR_SWITCH      0x5700
 #define CXL_OP_GET_PID_TARGET_LIST      0x5703
+#define CXL_OP_CONFIGURE_PID_ASSIGNMENT 0x5704
 
 /* CXL r4.0 Table 8-303: PID field value for none assigned or no FM */
 #define CXL_PBR_PID_NONE                0xfff
@@ -1539,6 +1540,7 @@ static void test_pbr_gate_logs(void)
 static const uint16_t pbr_switch_ops[] = {
     CXL_OP_IDENTIFY_PBR_SWITCH,
     CXL_OP_GET_PID_TARGET_LIST,
+    CXL_OP_CONFIGURE_PID_ASSIGNMENT,
 };
 
 /*
@@ -1826,6 +1828,364 @@ static void test_pbr_pid_targets_host_pids(void)
                     ==, CXL_MBOX_RC_INVALID_INPUT);
 
     switch_shutdown(&s);
+}
+
+/* CXL r4.0 Section 7.7.13.5, Table 7-123: Operation */
+#define PID_ASSIGN                      0x0
+#define PID_CLEAR                       0x1
+
+/* The targets of the PBR switch, by Target ID */
+#define TARGET_DSP0                     0
+#define TARGET_DSP1                     1
+#define TARGET_USP                      2
+
+/* CXL r4.0 Section 7.7.13.5, Table 7-124 */
+typedef struct PIDAssignment {
+    uint16_t pid;
+    uint16_t id;
+    uint8_t instance;
+} PIDAssignment;
+
+/*
+ * CXL r4.0 Section 7.7.13.5: Configure PID Assignment (Opcode 5704h),
+ * Table 7-123, with the @n assignments @a. Returns the return code.
+ */
+static uint16_t configure_pids(SwitchState *s, uint8_t op,
+                               const PIDAssignment *a, uint16_t n)
+{
+    size_t inlen = 4 + 5 * n;
+    g_autofree uint8_t *in = g_malloc0(inlen);
+    size_t outlen = 0;
+    uint16_t rc;
+    int i;
+
+    in[0x0] = op;
+    stw_le_p(in + 0x2, n);
+    for (i = 0; i < n; i++) {
+        uint8_t *e = in + 4 + 5 * i;
+
+        stw_le_p(e + 0x0, a[i].pid);
+        stw_le_p(e + 0x2, a[i].id);
+        e[0x4] = a[i].instance;
+    }
+
+    rc = cxl_mbox_cmd(&s->mb, CXL_OP_CONFIGURE_PID_ASSIGNMENT, in, inlen,
+                      NULL, &outlen);
+    if (rc == CXL_MBOX_RC_SUCCESS) {
+        /* No output payload */
+        g_assert_cmpuint(outlen, ==, 0);
+    }
+
+    return rc;
+}
+
+/*
+ * Check, with Get PID Target List, the PIDs of the DSP 0, DSP 1 and USP
+ * targets, and if @host_pids is 2, of the second instance of the USP.
+ */
+static void check_target_pids(SwitchState *s, int host_pids, uint16_t dsp0,
+                              uint16_t dsp1, uint16_t usp, uint16_t usp1)
+{
+    PIDTarget t[8];
+    uint16_t total, n;
+
+    g_assert_cmphex(get_pid_targets(s, 0, ARRAY_SIZE(t), &total, t, &n),
+                    ==, CXL_MBOX_RC_SUCCESS);
+    g_assert_cmpuint(n, ==, 2 + host_pids);
+    g_assert_cmphex(t[0].pid, ==, dsp0);
+    g_assert_cmphex(t[1].pid, ==, dsp1);
+    g_assert_cmphex(t[2].pid, ==, usp);
+    if (host_pids == 2) {
+        g_assert_cmphex(t[3].pid, ==, usp1);
+    }
+}
+
+#define PID_A                           0x020
+#define PID_B                           0x021
+#define PID_C                           0x022
+
+/*
+ * Assign and clear PIDs, several at once. The DRT is not touched (CXL
+ * r4.0 Section 7.7.13.5), and is not modeled yet anyway.
+ */
+static void test_pbr_configure_pids(void)
+{
+    const PIDAssignment all[] = {
+        { PID_A, TARGET_DSP0, 0 },
+        { PID_B, TARGET_DSP1, 0 },
+        { PID_C, TARGET_USP, 0 },
+    };
+    const PIDAssignment dsp1[] = { { 0, TARGET_DSP1, 0 } };
+    const PIDAssignment reserved[] = {
+        { 0xf000 | PID_B, TARGET_DSP1, 0 },
+    };
+    SwitchState s;
+
+    switch_boot(&s, QEMU_PBR_SWITCH_FMAPI(""));
+    claim_primary(&s);
+
+    g_assert_cmphex(configure_pids(&s, PID_ASSIGN, all, ARRAY_SIZE(all)),
+                    ==, CXL_MBOX_RC_SUCCESS);
+    check_target_pids(&s, 1, PID_A, PID_B, PID_C, 0);
+    /* Assigning a target the PID it has changes nothing */
+    g_assert_cmphex(configure_pids(&s, PID_ASSIGN, all, 1),
+                    ==, CXL_MBOX_RC_SUCCESS);
+    check_target_pids(&s, 1, PID_A, PID_B, PID_C, 0);
+
+    /* Clear ignores the PID given */
+    g_assert_cmphex(configure_pids(&s, PID_CLEAR, dsp1, ARRAY_SIZE(dsp1)),
+                    ==, CXL_MBOX_RC_SUCCESS);
+    check_target_pids(&s, 1, PID_A, CXL_PBR_PID_NONE, PID_C, 0);
+    g_assert_cmphex(configure_pids(&s, PID_CLEAR, dsp1, ARRAY_SIZE(dsp1)),
+                    ==, CXL_MBOX_RC_SUCCESS);
+    check_target_pids(&s, 1, PID_A, CXL_PBR_PID_NONE, PID_C, 0);
+
+    /* Bits[15:12] of PID and Bits[7:3] of Operation are reserved */
+    g_assert_cmphex(configure_pids(&s, 0xf8 | PID_ASSIGN, reserved,
+                                   ARRAY_SIZE(reserved)),
+                    ==, CXL_MBOX_RC_SUCCESS);
+    check_target_pids(&s, 1, PID_A, PID_B, PID_C, 0);
+
+    /* An empty list */
+    g_assert_cmphex(configure_pids(&s, PID_CLEAR, NULL, 0),
+                    ==, CXL_MBOX_RC_SUCCESS);
+    check_target_pids(&s, 1, PID_A, PID_B, PID_C, 0);
+
+    g_assert_cmphex(configure_pids(&s, PID_CLEAR, all, ARRAY_SIZE(all)),
+                    ==, CXL_MBOX_RC_SUCCESS);
+    check_target_pids(&s, 1, CXL_PBR_PID_NONE, CXL_PBR_PID_NONE,
+                      CXL_PBR_PID_NONE, 0);
+
+    switch_shutdown(&s);
+}
+
+/*
+ * Configure PID Assignment "shall return Invalid Input" if the "specified
+ * target is invalid" or the "PID has already been assigned to another
+ * target within the switch" (CXL r4.0 Section 7.7.13.5), and then
+ * changes no PID, even of the targets before the one that fails.
+ */
+static void test_pbr_configure_pids_invalid(void)
+{
+    const PIDAssignment dsp0[] = { { PID_A, TARGET_DSP0, 0 } };
+    static const struct {
+        uint8_t op;
+        uint16_t n;
+        PIDAssignment a[2];
+    } bad[] = {
+        /* Another target's PID, alone or after a valid assignment */
+        { PID_ASSIGN, 1, { { PID_A, TARGET_DSP1, 0 } } },
+        { PID_ASSIGN, 2, { { PID_B, TARGET_USP, 0 },
+                           { PID_A, TARGET_DSP1, 0 } } },
+        /* One PID twice in the same list */
+        { PID_ASSIGN, 2, { { PID_B, TARGET_DSP1, 0 },
+                           { PID_B, TARGET_USP, 0 } } },
+        /* The switch's own PID (PBR design, section 17, S5) */
+        { PID_ASSIGN, 2, { { PID_B, TARGET_USP, 0 },
+                           { SW_PID, TARGET_DSP1, 0 } } },
+        /* FFFh is reserved (Section 7.7.6.5) */
+        { PID_ASSIGN, 2, { { PID_B, TARGET_USP, 0 },
+                           { CXL_PBR_PID_NONE, TARGET_DSP1, 0 } } },
+        { PID_ASSIGN, 1, { { 0xffff, TARGET_DSP1, 0 } } },
+        /* No such target, or instance */
+        { PID_ASSIGN, 2, { { PID_B, TARGET_USP, 0 }, { PID_C, 3, 0 } } },
+        { PID_ASSIGN, 1, { { PID_B, 0xffff, 0 } } },
+        { PID_ASSIGN, 1, { { PID_B, TARGET_DSP1, 1 } } },
+        { PID_ASSIGN, 1, { { PID_B, TARGET_USP, 1 } } },
+        { PID_CLEAR, 2, { { 0, TARGET_DSP1, 0 }, { 0, TARGET_DSP0, 1 } } },
+        { PID_CLEAR, 2, { { 0, TARGET_DSP0, 0 }, { 0, 3, 0 } } },
+        /* Reserved operations */
+        { 0x2, 1, { { PID_B, TARGET_DSP1, 0 } } },
+        { 0x7, 1, { { PID_B, TARGET_DSP1, 0 } } },
+    };
+    uint8_t in[4 + 5 + 1] = { 0 };
+    SwitchState s;
+    int i;
+
+    switch_boot(&s, QEMU_PBR_SWITCH_FMAPI(""));
+    claim_primary(&s);
+
+    g_assert_cmphex(configure_pids(&s, PID_ASSIGN, dsp0, ARRAY_SIZE(dsp0)),
+                    ==, CXL_MBOX_RC_SUCCESS);
+
+    for (i = 0; i < ARRAY_SIZE(bad); i++) {
+        g_assert_cmphex(configure_pids(&s, bad[i].op, bad[i].a, bad[i].n),
+                        ==, CXL_MBOX_RC_INVALID_INPUT);
+        check_target_pids(&s, 1, PID_A, CXL_PBR_PID_NONE, CXL_PBR_PID_NONE,
+                          0);
+    }
+
+    /* The input payload is as long as Number of Targets says */
+    stw_le_p(in + 0x2, 1);
+    g_assert_cmphex(cxl_mbox_cmd(&s.mb, CXL_OP_CONFIGURE_PID_ASSIGNMENT,
+                                 in, 4 + 5 + 1, NULL, NULL),
+                    ==, CXL_MBOX_RC_INVALID_PAYLOAD_LEN);
+    g_assert_cmphex(cxl_mbox_cmd(&s.mb, CXL_OP_CONFIGURE_PID_ASSIGNMENT,
+                                 in, 4 + 5 - 1, NULL, NULL),
+                    ==, CXL_MBOX_RC_INVALID_PAYLOAD_LEN);
+    g_assert_cmphex(cxl_mbox_cmd(&s.mb, CXL_OP_CONFIGURE_PID_ASSIGNMENT,
+                                 in, 4, NULL, NULL),
+                    ==, CXL_MBOX_RC_INVALID_PAYLOAD_LEN);
+    g_assert_cmphex(cxl_mbox_cmd(&s.mb, CXL_OP_CONFIGURE_PID_ASSIGNMENT,
+                                 in, 3, NULL, NULL),
+                    ==, CXL_MBOX_RC_INVALID_PAYLOAD_LEN);
+    check_target_pids(&s, 1, PID_A, CXL_PBR_PID_NONE, CXL_PBR_PID_NONE, 0);
+
+    /* Once cleared, the PID may be assigned to another target */
+    g_assert_cmphex(configure_pids(&s, PID_CLEAR, dsp0, ARRAY_SIZE(dsp0)),
+                    ==, CXL_MBOX_RC_SUCCESS);
+    g_assert_cmphex(configure_pids(&s, PID_ASSIGN, bad[0].a, 1),
+                    ==, CXL_MBOX_RC_SUCCESS);
+    check_target_pids(&s, 1, CXL_PBR_PID_NONE, PID_A, CXL_PBR_PID_NONE, 0);
+
+    switch_shutdown(&s);
+}
+
+/*
+ * "A Host Edge Port may be assigned more than one PID, each of which must
+ * be unique" (CXL r4.0 Section 7.7.13.4): one per instance.
+ */
+static void test_pbr_configure_pids_host_pids(void)
+{
+    const PIDAssignment same[] = {
+        { PID_A, TARGET_USP, 0 },
+        { PID_A, TARGET_USP, 1 },
+    };
+    const PIDAssignment two[] = {
+        { PID_A, TARGET_USP, 0 },
+        { PID_B, TARGET_USP, 1 },
+    };
+    const PIDAssignment usp1[] = { { 0, TARGET_USP, 1 } };
+    SwitchState s;
+
+    switch_boot(&s, QEMU_PBR_SWITCH_FMAPI(",host-pids=2"));
+    claim_primary(&s);
+
+    g_assert_cmphex(configure_pids(&s, PID_ASSIGN, same, ARRAY_SIZE(same)),
+                    ==, CXL_MBOX_RC_INVALID_INPUT);
+    check_target_pids(&s, 2, CXL_PBR_PID_NONE, CXL_PBR_PID_NONE,
+                      CXL_PBR_PID_NONE, CXL_PBR_PID_NONE);
+
+    g_assert_cmphex(configure_pids(&s, PID_ASSIGN, two, ARRAY_SIZE(two)),
+                    ==, CXL_MBOX_RC_SUCCESS);
+    check_target_pids(&s, 2, CXL_PBR_PID_NONE, CXL_PBR_PID_NONE,
+                      PID_A, PID_B);
+
+    g_assert_cmphex(configure_pids(&s, PID_CLEAR, usp1, ARRAY_SIZE(usp1)),
+                    ==, CXL_MBOX_RC_SUCCESS);
+    check_target_pids(&s, 2, CXL_PBR_PID_NONE, CXL_PBR_PID_NONE,
+                      PID_A, CXL_PBR_PID_NONE);
+
+    switch_shutdown(&s);
+}
+
+/*
+ * Claim Ownership does not assign the switch a PID that a target has
+ * (PBR design, section 17, S5), and leaves its PID unchanged.
+ */
+static void test_pbr_configure_pids_claim(void)
+{
+    const PIDAssignment dsp0[] = { { PID_A, TARGET_DSP0, 0 } };
+    const PIDAssignment dsp1_b[] = { { PID_B, TARGET_DSP1, 0 } };
+    SwitchState s;
+
+    switch_boot(&s, QEMU_PBR_SWITCH_FMAPI(""));
+    claim_primary(&s);
+
+    g_assert_cmphex(configure_pids(&s, PID_ASSIGN, dsp0, ARRAY_SIZE(dsp0)),
+                    ==, CXL_MBOX_RC_SUCCESS);
+    g_assert_cmphex(claim(&s, CLAIM_UPDATE_PID, 0, NULL, PID_A),
+                    ==, CXL_MBOX_RC_INVALID_INPUT);
+    check_pbr(&s, SW_PID, FM_P_PID, fm_p_uuid, CXL_PBR_PID_NONE, zero_uuid);
+
+    g_assert_cmphex(claim(&s, CLAIM_UPDATE_PID, 0, NULL, PID_B),
+                    ==, CXL_MBOX_RC_SUCCESS);
+    check_pbr(&s, PID_B, FM_P_PID, fm_p_uuid, CXL_PBR_PID_NONE, zero_uuid);
+
+    /* Nor is a target assigned the switch's new PID */
+    g_assert_cmphex(configure_pids(&s, PID_ASSIGN, dsp1_b,
+                                   ARRAY_SIZE(dsp1_b)),
+                    ==, CXL_MBOX_RC_INVALID_INPUT);
+    check_target_pids(&s, 1, PID_A, CXL_PBR_PID_NONE, CXL_PBR_PID_NONE, 0);
+
+    switch_shutdown(&s);
+}
+
+/* Machine reset leaves every target with no PID, as it does the switch */
+static void test_pbr_configure_pids_reset(void)
+{
+    const PIDAssignment all[] = {
+        { PID_A, TARGET_DSP0, 0 },
+        { PID_B, TARGET_DSP1, 0 },
+        { PID_C, TARGET_USP, 0 },
+    };
+    SwitchState s;
+
+    switch_boot(&s, QEMU_PBR_SWITCH_FMAPI(""));
+    claim_primary(&s);
+    g_assert_cmphex(configure_pids(&s, PID_ASSIGN, all, ARRAY_SIZE(all)),
+                    ==, CXL_MBOX_RC_SUCCESS);
+
+    cxl_mbox_uninit(&s.mb);
+    qtest_system_reset(s.qs->qts);
+    cxl_mbox_init(&s.mb, s.qs->pcibus, SWCCI_VENDOR_ID, SWCCI_DEVICE_ID,
+                  SWCCI_BAR);
+
+    check_unclaimed(&s);
+    claim_primary(&s);
+    check_target_pids(&s, 1, CXL_PBR_PID_NONE, CXL_PBR_PID_NONE,
+                      CXL_PBR_PID_NONE, 0);
+
+    switch_shutdown(&s);
+}
+
+static void wait_migration(QTestState *qts, const char *status);
+
+/*
+ * The PIDs of the targets, like the registrations, are migrated: the
+ * destination's primary FM finds them as it left them.
+ */
+static void test_pbr_configure_pids_migrate(void)
+{
+    const PIDAssignment some[] = {
+        { PID_A, TARGET_DSP1, 0 },
+        { PID_C, TARGET_USP, 1 },
+    };
+    g_autofree char *path = NULL;
+    g_autofree char *uri = NULL;
+    SwitchState src, dst;
+    int fd;
+
+    fd = g_file_open_tmp("cxl-pbr-test-XXXXXX", &path, NULL);
+    g_assert(fd >= 0);
+    close(fd);
+    uri = g_strdup_printf("file:%s", path);
+
+    switch_boot(&src, QEMU_PBR_SWITCH_FMAPI(",host-pids=2"));
+    claim_primary(&src);
+    g_assert_cmphex(configure_pids(&src, PID_ASSIGN, some, ARRAY_SIZE(some)),
+                    ==, CXL_MBOX_RC_SUCCESS);
+    qtest_qmp_assert_success(src.qs->qts, "{ 'execute': 'migrate', "
+                             "'arguments': { 'uri': %s } }", uri);
+    wait_migration(src.qs->qts, "completed");
+    switch_shutdown(&src);
+
+    dst.qs = qtest_pc_boot(QEMU_PBR_SWITCH_FMAPI(",host-pids=2")
+                           " -incoming defer");
+    qtest_qmp_assert_success(dst.qs->qts, "{ 'execute': 'migrate-incoming', "
+                             "'arguments': { 'uri': %s, "
+                             "'exit-on-error': false } }", uri);
+    wait_migration(dst.qs->qts, "completed");
+    cxl_mbox_init(&dst.mb, dst.qs->pcibus, SWCCI_VENDOR_ID, SWCCI_DEVICE_ID,
+                  SWCCI_BAR);
+
+    check_pbr(&dst, SW_PID, FM_P_PID, fm_p_uuid, CXL_PBR_PID_NONE,
+              zero_uuid);
+    check_target_pids(&dst, 2, CXL_PBR_PID_NONE, PID_A, CXL_PBR_PID_NONE,
+                      PID_C);
+    switch_shutdown(&dst);
+
+    unlink(path);
 }
 
 /* Command lines QEMU must refuse to start with */
@@ -2210,6 +2570,18 @@ int main(int argc, char **argv)
     qtest_add_func("/cxl/pbr/pbr/fmapi/pid-targets", test_pbr_pid_targets);
     qtest_add_func("/cxl/pbr/pbr/fmapi/pid-targets-host-pids",
                    test_pbr_pid_targets_host_pids);
+    qtest_add_func("/cxl/pbr/pbr/fmapi/configure-pids",
+                   test_pbr_configure_pids);
+    qtest_add_func("/cxl/pbr/pbr/fmapi/configure-pids-invalid",
+                   test_pbr_configure_pids_invalid);
+    qtest_add_func("/cxl/pbr/pbr/fmapi/configure-pids-host-pids",
+                   test_pbr_configure_pids_host_pids);
+    qtest_add_func("/cxl/pbr/pbr/fmapi/configure-pids-claim",
+                   test_pbr_configure_pids_claim);
+    qtest_add_func("/cxl/pbr/pbr/fmapi/configure-pids-reset",
+                   test_pbr_configure_pids_reset);
+    qtest_add_func("/cxl/pbr/pbr/fmapi/configure-pids-migrate",
+                   test_pbr_configure_pids_migrate);
     qtest_add_func("/cxl/pbr/pbr/mailbox-no-hotplug",
                    test_pbr_mailbox_no_hotplug);
     qtest_add_func("/cxl/pbr/pbr/mailbox-unplug", test_pbr_mailbox_unplug);

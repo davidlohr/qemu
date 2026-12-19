@@ -189,5 +189,6 @@ struct CXLPBRSwitch {
 CXLPBRSwitch *cxl_pbr_switch_from_cci(CXLCCI *cci);
 bool cxl_pbr_switch_check_usp(CXLPBRSwitch *s, PCIDevice *usp, Error **errp);
 void cxl_pbr_switch_del_usp(CXLPBRSwitch *s, PCIDevice *usp);
+bool cxl_pbr_switch_target_has_pid(const CXLPBRSwitch *s, uint16_t pid);
 
 #endif /* CXL_PBR_H */

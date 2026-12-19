@@ -99,6 +99,22 @@ void cxl_pbr_switch_del_usp(CXLPBRSwitch *s, PCIDevice *usp)
     }
 }
 
+/* Whether a target of the switch has been assigned @pid */
+bool cxl_pbr_switch_target_has_pid(const CXLPBRSwitch *s, uint16_t pid)
+{
+    int i, j;
+
+    for (i = 0; i < s->ntargets; i++) {
+        for (j = 0; j < s->targets[i].ninst; j++) {
+            if (s->targets[i].pid[j] == pid) {
+                return true;
+            }
+        }
+    }
+
+    return false;
+}
+
 typedef struct CXLPBRPortScan {
     CXLPBRSwitch *s;
     /* The device having each physical port number, while scanning */

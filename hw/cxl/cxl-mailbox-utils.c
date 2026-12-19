@@ -139,6 +139,7 @@ enum {
     PBR_SWITCH = 0x57,
         #define IDENTIFY_PBR_SWITCH         0x0
         #define GET_PID_TARGET_LIST         0x3
+        #define CONFIGURE_PID_ASSIGNMENT    0x4
 };
 
 /* CCI Message Format CXL r3.1 Figure 7-19 */
@@ -2350,7 +2351,9 @@ static CXLRetCode cmd_pbr_claim_ownership(const struct cxl_cmd *cmd,
     CXLPBRClaimOwnershipIn *in = (void *)payload_in;
     CXLPBRClaimOwnershipOut *out = (void *)payload_out;
     CXLPBRComponentState *s = cxl_pbr_state_from_cci(cci);
+    CXLPBRSwitch *sw = cxl_pbr_switch_from_cci(cci);
     uint16_t fm_pid, assigned_pid, req;
+    bool target_pid;
 
     if (!s) {
         return CXL_MBOX_UNSUPPORTED;
@@ -2359,6 +2362,12 @@ static CXLRetCode cmd_pbr_claim_ownership(const struct cxl_cmd *cmd,
     fm_pid = lduw_le_p(&in->fm_pid) & CXL_PBR_PID_MASK;
     assigned_pid = lduw_le_p(&in->assigned_pid) & CXL_PBR_PID_MASK;
     req = cxl_pbr_requester(s, cci);
+    /*
+     * The spec does not say whether the switch may have a PID assigned to
+     * one of its targets. It may not, as a target may not be assigned the
+     * switch's (PBR design, section 17, S5).
+     */
+    target_pid = sw && cxl_pbr_switch_target_has_pid(sw, assigned_pid);
 
     /*
      * Every check is made before anything changes: the PID is only updated
@@ -2369,7 +2378,8 @@ static CXLRetCode cmd_pbr_claim_ownership(const struct cxl_cmd *cmd,
     case CXL_PBR_CLAIM_REGISTER_PRIMARY:
         /* Fails if a primary FM is registered */
         if (s->primary.pid != CXL_PBR_PID_NONE ||
-            fm_pid == CXL_PBR_PID_NONE || assigned_pid == CXL_PBR_PID_NONE) {
+            fm_pid == CXL_PBR_PID_NONE || assigned_pid == CXL_PBR_PID_NONE ||
+            target_pid) {
             return CXL_MBOX_INVALID_INPUT;
         }
         s->primary.pid = fm_pid;
@@ -2395,7 +2405,7 @@ static CXLRetCode cmd_pbr_claim_ownership(const struct cxl_cmd *cmd,
     case CXL_PBR_CLAIM_UPDATE_PID:
         /* Valid only from the primary FM */
         if (!cxl_pbr_is_primary(s, req) ||
-            assigned_pid == CXL_PBR_PID_NONE) {
+            assigned_pid == CXL_PBR_PID_NONE || target_pid) {
             return CXL_MBOX_INVALID_INPUT;
         }
         s->pid = assigned_pid;
@@ -2685,6 +2695,144 @@ static CXLRetCode cmd_pbr_get_pid_target_list(const struct cxl_cmd *cmd,
     stw_le_p(&out->num, n);
     *len_out = sizeof(*out) + n * sizeof(out->entries[0]);
 
+    return CXL_MBOX_SUCCESS;
+}
+
+/* CXL r4.0 Section 7.7.13.5, Table 7-124 */
+typedef struct CXLPBRPIDAssignment {
+    uint16_t pid;
+    uint16_t target_id;
+    uint8_t instance_id;
+} QEMU_PACKED CXLPBRPIDAssignment;
+QEMU_BUILD_BUG_ON(sizeof(CXLPBRPIDAssignment) != 0x5);
+
+/* CXL r4.0 Section 7.7.13.5, Table 7-123 */
+typedef struct CXLPBRConfigurePIDsIn {
+    uint8_t op;
+    uint8_t rsvd;
+    uint16_t num;
+    CXLPBRPIDAssignment entries[];
+} QEMU_PACKED CXLPBRConfigurePIDsIn;
+QEMU_BUILD_BUG_ON(sizeof(CXLPBRConfigurePIDsIn) != 0x4);
+
+enum {
+    CXL_PBR_PID_ASSIGN = 0x0,
+    CXL_PBR_PID_CLEAR = 0x1,
+};
+
+/*
+ * Whether, in @targets of switch @s, the PID of instance @inst of target
+ * @tid may be @pid, which another target, or instance, may have only if
+ * both are Fabric Ports.
+ */
+static bool cxl_pbr_pid_assignable(const CXLPBRSwitch *s,
+                                   const CXLPBRTarget *targets, int tid,
+                                   int inst, uint16_t pid)
+{
+    int i, j;
+
+    /* PID FFFh is reserved (CXL r4.0 Section 7.7.6.5) */
+    if (pid == CXL_PBR_PID_NONE) {
+        return false;
+    }
+    /*
+     * Nor is the switch's own PID a target's: the spec does not say, and
+     * Claim Ownership does not assign it either (PBR design, section 17,
+     * S5).
+     */
+    if (pid == s->comp.pid) {
+        return false;
+    }
+
+    /*
+     * "PID has already been assigned to another target within the switch"
+     * is Invalid Input (Section 7.7.13.5), but a "fabric port may be
+     * assigned one PID that can be shared among multiple fabric ports"
+     * (Section 7.7.13.4): the more specific rule is followed (PBR design,
+     * section 17, S19). The PIDs of a Host Edge Port "must be unique", so
+     * no two of its instances share one either.
+     */
+    for (i = 0; i < s->ntargets; i++) {
+        for (j = 0; j < targets[i].ninst; j++) {
+            if ((i == tid && j == inst) || targets[i].pid[j] != pid) {
+                continue;
+            }
+            if (i == tid ||
+                targets[i].type != CXL_PBR_TARGET_FABRIC_PORT ||
+                targets[tid].type != CXL_PBR_TARGET_FABRIC_PORT) {
+                return false;
+            }
+        }
+    }
+
+    return true;
+}
+
+/*
+ * CXL r4.0 Section 7.7.13.5: Configure PID Assignment (Opcode 5704h)
+ *
+ * The assignments are made in the order listed, each checked against the
+ * PIDs as the ones before it left them, and either all are made or, if
+ * any is invalid, none: the spec does not say (PBR design, section 17,
+ * S10). The DRT is not updated, as the spec says.
+ */
+static CXLRetCode cmd_pbr_configure_pid_assignment(const struct cxl_cmd *cmd,
+                                                   uint8_t *payload_in,
+                                                   size_t len_in,
+                                                   uint8_t *payload_out,
+                                                   size_t *len_out,
+                                                   CXLCCI *cci)
+{
+    CXLPBRConfigurePIDsIn *in = (void *)payload_in;
+    CXLPBRSwitch *s = cxl_pbr_switch_from_cci(cci);
+    g_autofree CXLPBRTarget *targets = NULL;
+    uint16_t num;
+    uint8_t op;
+    int i;
+
+    if (!s) {
+        return CXL_MBOX_UNSUPPORTED;
+    }
+    if (len_in < sizeof(*in)) {
+        return CXL_MBOX_INVALID_PAYLOAD_LENGTH;
+    }
+    num = lduw_le_p(&in->num);
+    if (len_in != sizeof(*in) + num * sizeof(in->entries[0])) {
+        return CXL_MBOX_INVALID_PAYLOAD_LENGTH;
+    }
+
+    /*
+     * Bits[7:3] of Operation are reserved, and so is byte 1h, which Table
+     * 7-123 does not define (PBR design, section 17, S9).
+     */
+    op = in->op & 0x7;
+    if (op != CXL_PBR_PID_ASSIGN && op != CXL_PBR_PID_CLEAR) {
+        return CXL_MBOX_INVALID_INPUT;
+    }
+
+    targets = g_memdup2(s->targets, sizeof(s->targets));
+    for (i = 0; i < num; i++) {
+        const CXLPBRPIDAssignment *a = &in->entries[i];
+        uint16_t pid = lduw_le_p(&a->pid) & CXL_PBR_PID_MASK;
+        uint16_t tid = lduw_le_p(&a->target_id);
+        uint8_t inst = a->instance_id;
+
+        /* The specified target is invalid */
+        if (tid >= s->ntargets || inst >= targets[tid].ninst) {
+            return CXL_MBOX_INVALID_INPUT;
+        }
+        if (op == CXL_PBR_PID_CLEAR) {
+            targets[tid].pid[inst] = CXL_PBR_PID_NONE;
+            continue;
+        }
+        if (!cxl_pbr_pid_assignable(s, targets, tid, inst, pid)) {
+            return CXL_MBOX_INVALID_INPUT;
+        }
+        targets[tid].pid[inst] = pid;
+    }
+    memcpy(s->targets, targets, sizeof(s->targets));
+
+    *len_out = 0;
     return CXL_MBOX_SUCCESS;
 }
 
@@ -5106,6 +5254,9 @@ static const struct cxl_cmd cxl_cmd_set_pbr_switch[256][256] = {
                                           cmd_pbr_identify_switch, 0, 0 },
     [PBR_SWITCH][GET_PID_TARGET_LIST] = { "PBR_SWITCH_GET_PID_TARGET_LIST",
                                           cmd_pbr_get_pid_target_list, 4, 0 },
+    [PBR_SWITCH][CONFIGURE_PID_ASSIGNMENT] = {
+        "PBR_SWITCH_CONFIGURE_PID_ASSIGNMENT",
+        cmd_pbr_configure_pid_assignment, ~0, 0 },
 };
 
 static const struct cxl_cmd cxl_cmd_set_fm_dcd[256][256] = {
