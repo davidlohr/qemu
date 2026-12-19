@@ -89,6 +89,7 @@
 #define CXL_OP_IDENTIFY_SWITCH_DEVICE   0x5100
 #define CXL_OP_TUNNEL                   0x5300
 #define CXL_OP_IDENTIFY_PBR_SWITCH      0x5700
+#define CXL_OP_GET_PID_TARGET_LIST      0x5703
 
 /* CXL r4.0 Table 8-303: PID field value for none assigned or no FM */
 #define CXL_PBR_PID_NONE                0xfff
@@ -1537,6 +1538,7 @@ static void test_pbr_gate_logs(void)
 /* The PBR Switch Command Set, CXL r4.0 Section 7.7.13 */
 static const uint16_t pbr_switch_ops[] = {
     CXL_OP_IDENTIFY_PBR_SWITCH,
+    CXL_OP_GET_PID_TARGET_LIST,
 };
 
 /*
@@ -1653,6 +1655,176 @@ static void test_pbr_identify_switch_tables(void)
     switch_boot(&s, QEMU_PBR_SWITCH_FMAPI(",num-drts=16,num-rgts=16"));
     claim_primary(&s);
     check_identify_pbr_switch(&s, 16, 16);
+    switch_shutdown(&s);
+}
+
+/* CXL r4.0 Section 7.7.13.4, Table 7-122 */
+#define PID_TARGET_FABRIC_PORT          0x0
+#define PID_TARGET_HOST_EDGE_PORT       0x1
+#define PID_TARGET_DS_EDGE_PORT         0x2
+
+typedef struct PIDTarget {
+    uint16_t id;
+    uint8_t type;
+    uint8_t instance;
+    uint8_t vcs;
+    uint8_t port;
+    uint16_t pid;
+} PIDTarget;
+
+/*
+ * CXL r4.0 Section 7.7.13.4: Get PID Target List (Opcode 5703h), Tables
+ * 7-120 to 7-122. Returns the return code; on success, the targets from
+ * @start, at most @num of them, in @t, their number in *@n, and the Total
+ * Number of Targets in *@total.
+ */
+static uint16_t get_pid_targets(SwitchState *s, uint16_t start, uint16_t num,
+                                uint16_t *total, PIDTarget *t, uint16_t *n)
+{
+    uint8_t in[4];
+    size_t outlen = s->mb.payload_max;
+    g_autofree uint8_t *out = g_malloc0(outlen);
+    uint16_t rc;
+    int i;
+
+    stw_le_p(in + 0x0, start);
+    stw_le_p(in + 0x2, num);
+    rc = cxl_mbox_cmd(&s->mb, CXL_OP_GET_PID_TARGET_LIST, in, sizeof(in),
+                      out, &outlen);
+    if (rc != CXL_MBOX_RC_SUCCESS) {
+        return rc;
+    }
+
+    g_assert_cmpuint(outlen, >=, 4);
+    *total = lduw_le_p(out + 0x0);
+    *n = lduw_le_p(out + 0x2);
+    g_assert_cmpuint(*n, <=, num);
+    g_assert_cmpuint(outlen, ==, 4 + 8 * *n);
+    for (i = 0; i < *n; i++) {
+        const uint8_t *e = out + 4 + 8 * i;
+
+        t[i].id = lduw_le_p(e + 0x0);
+        /* Bits[7:3] of Target Type and [15:12] of PID are reserved */
+        g_assert_cmphex(e[0x2] & ~0x7, ==, 0);
+        t[i].type = e[0x2];
+        t[i].instance = e[0x3];
+        t[i].vcs = e[0x4];
+        t[i].port = e[0x5];
+        g_assert_cmphex(lduw_le_p(e + 0x6) & ~0xfff, ==, 0);
+        t[i].pid = lduw_le_p(e + 0x6);
+    }
+
+    return rc;
+}
+
+static void check_pid_target(const PIDTarget *t, uint16_t id, uint8_t type,
+                             uint8_t instance, uint8_t port, uint16_t pid)
+{
+    g_assert_cmpuint(t->id, ==, id);
+    g_assert_cmpuint(t->type, ==, type);
+    g_assert_cmpuint(t->instance, ==, instance);
+    /* VCS ID is valid for a Host Edge Port only, of VCS 0 here */
+    if (type == PID_TARGET_HOST_EDGE_PORT) {
+        g_assert_cmpuint(t->vcs, ==, 0);
+    }
+    g_assert_cmpuint(t->port, ==, port);
+    g_assert_cmphex(t->pid, ==, pid);
+}
+
+/*
+ * The targets of the switch, in ascending physical port order: the
+ * Downstream Edge Ports, DSP ports 0 and 1, and the Host Edge Port, USP
+ * port 2, of VCS 0, with no PID assigned. The PID of the switch itself is
+ * not a target.
+ */
+static void test_pbr_pid_targets(void)
+{
+    PIDTarget t[8];
+    uint16_t total, n;
+    uint8_t in[5] = { 0 };
+    SwitchState s;
+
+    switch_boot(&s, QEMU_PBR_SWITCH_FMAPI(""));
+    claim_primary(&s);
+
+    g_assert_cmphex(get_pid_targets(&s, 0, ARRAY_SIZE(t), &total, t, &n),
+                    ==, CXL_MBOX_RC_SUCCESS);
+    g_assert_cmpuint(total, ==, 3);
+    g_assert_cmpuint(n, ==, 3);
+    check_pid_target(&t[0], 0, PID_TARGET_DS_EDGE_PORT, 0, 0,
+                     CXL_PBR_PID_NONE);
+    check_pid_target(&t[1], 1, PID_TARGET_DS_EDGE_PORT, 0, 1,
+                     CXL_PBR_PID_NONE);
+    check_pid_target(&t[2], 2, PID_TARGET_HOST_EDGE_PORT, 0, 2,
+                     CXL_PBR_PID_NONE);
+
+    /* From Start Index, at most Number of Targets */
+    g_assert_cmphex(get_pid_targets(&s, 1, 1, &total, t, &n),
+                    ==, CXL_MBOX_RC_SUCCESS);
+    g_assert_cmpuint(total, ==, 3);
+    g_assert_cmpuint(n, ==, 1);
+    check_pid_target(&t[0], 1, PID_TARGET_DS_EDGE_PORT, 0, 1,
+                     CXL_PBR_PID_NONE);
+    g_assert_cmphex(get_pid_targets(&s, 2, 0xffff, &total, t, &n),
+                    ==, CXL_MBOX_RC_SUCCESS);
+    g_assert_cmpuint(n, ==, 1);
+    check_pid_target(&t[0], 2, PID_TARGET_HOST_EDGE_PORT, 0, 2,
+                     CXL_PBR_PID_NONE);
+    g_assert_cmphex(get_pid_targets(&s, 0, 0, &total, t, &n),
+                    ==, CXL_MBOX_RC_SUCCESS);
+    g_assert_cmpuint(total, ==, 3);
+    g_assert_cmpuint(n, ==, 0);
+
+    /* No target from Start Index on */
+    g_assert_cmphex(get_pid_targets(&s, 3, 1, &total, t, &n),
+                    ==, CXL_MBOX_RC_INVALID_INPUT);
+    g_assert_cmphex(get_pid_targets(&s, 0xffff, 1, &total, t, &n),
+                    ==, CXL_MBOX_RC_INVALID_INPUT);
+
+    g_assert_cmphex(cxl_mbox_cmd(&s.mb, CXL_OP_GET_PID_TARGET_LIST,
+                                 in, sizeof(in), NULL, NULL),
+                    ==, CXL_MBOX_RC_INVALID_PAYLOAD_LEN);
+
+    switch_shutdown(&s);
+}
+
+/*
+ * A Host Edge Port that may be assigned several PIDs is one target with
+ * one Instance ID per PID: it is listed once per instance, with the same
+ * Target ID. The spec does not say how such a target is listed (PBR
+ * design, section 17, S8).
+ */
+static void test_pbr_pid_targets_host_pids(void)
+{
+    PIDTarget t[8];
+    uint16_t total, n;
+    SwitchState s;
+
+    switch_boot(&s, QEMU_PBR_SWITCH_FMAPI(",host-pids=2"));
+    claim_primary(&s);
+
+    g_assert_cmphex(get_pid_targets(&s, 0, ARRAY_SIZE(t), &total, t, &n),
+                    ==, CXL_MBOX_RC_SUCCESS);
+    g_assert_cmpuint(total, ==, 4);
+    g_assert_cmpuint(n, ==, 4);
+    check_pid_target(&t[0], 0, PID_TARGET_DS_EDGE_PORT, 0, 0,
+                     CXL_PBR_PID_NONE);
+    check_pid_target(&t[1], 1, PID_TARGET_DS_EDGE_PORT, 0, 1,
+                     CXL_PBR_PID_NONE);
+    check_pid_target(&t[2], 2, PID_TARGET_HOST_EDGE_PORT, 0, 2,
+                     CXL_PBR_PID_NONE);
+    check_pid_target(&t[3], 2, PID_TARGET_HOST_EDGE_PORT, 1, 2,
+                     CXL_PBR_PID_NONE);
+
+    /* Start Index counts instances */
+    g_assert_cmphex(get_pid_targets(&s, 3, ARRAY_SIZE(t), &total, t, &n),
+                    ==, CXL_MBOX_RC_SUCCESS);
+    g_assert_cmpuint(n, ==, 1);
+    check_pid_target(&t[0], 2, PID_TARGET_HOST_EDGE_PORT, 1, 2,
+                     CXL_PBR_PID_NONE);
+    g_assert_cmphex(get_pid_targets(&s, 4, 1, &total, t, &n),
+                    ==, CXL_MBOX_RC_INVALID_INPUT);
+
     switch_shutdown(&s);
 }
 
@@ -2035,6 +2207,9 @@ int main(int argc, char **argv)
                    test_pbr_identify_switch);
     qtest_add_func("/cxl/pbr/pbr/fmapi/identify-switch-tables",
                    test_pbr_identify_switch_tables);
+    qtest_add_func("/cxl/pbr/pbr/fmapi/pid-targets", test_pbr_pid_targets);
+    qtest_add_func("/cxl/pbr/pbr/fmapi/pid-targets-host-pids",
+                   test_pbr_pid_targets_host_pids);
     qtest_add_func("/cxl/pbr/pbr/mailbox-no-hotplug",
                    test_pbr_mailbox_no_hotplug);
     qtest_add_func("/cxl/pbr/pbr/mailbox-unplug", test_pbr_mailbox_unplug);

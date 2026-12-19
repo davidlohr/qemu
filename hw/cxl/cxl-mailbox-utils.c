@@ -138,6 +138,7 @@ enum {
         #define INITIATE_DC_RELEASE         0x5
     PBR_SWITCH = 0x57,
         #define IDENTIFY_PBR_SWITCH         0x0
+        #define GET_PID_TARGET_LIST         0x3
 };
 
 /* CCI Message Format CXL r3.1 Figure 7-19 */
@@ -2596,6 +2597,97 @@ static CXLRetCode cmd_pbr_identify_switch(const struct cxl_cmd *cmd,
     return CXL_MBOX_SUCCESS;
 }
 
+/* CXL r4.0 Section 7.7.13.4, Table 7-120 */
+typedef struct CXLPBRGetPIDTargetsIn {
+    uint16_t start;
+    uint16_t num;
+} QEMU_PACKED CXLPBRGetPIDTargetsIn;
+QEMU_BUILD_BUG_ON(sizeof(CXLPBRGetPIDTargetsIn) != 0x4);
+
+/* CXL r4.0 Section 7.7.13.4, Table 7-122 */
+typedef struct CXLPBRPIDTargetEntry {
+    uint16_t target_id;
+    uint8_t type;
+    uint8_t instance_id;
+    uint8_t vcs_id;
+    uint8_t phys_port;
+    uint16_t pid;
+} QEMU_PACKED CXLPBRPIDTargetEntry;
+QEMU_BUILD_BUG_ON(sizeof(CXLPBRPIDTargetEntry) != 0x8);
+
+/* CXL r4.0 Section 7.7.13.4, Table 7-121 */
+typedef struct CXLPBRGetPIDTargetsOut {
+    uint16_t total;
+    uint16_t num;
+    CXLPBRPIDTargetEntry entries[];
+} QEMU_PACKED CXLPBRGetPIDTargetsOut;
+QEMU_BUILD_BUG_ON(sizeof(CXLPBRGetPIDTargetsOut) != 0x4);
+
+/*
+ * CXL r4.0 Section 7.7.13.4: Get PID Target List (Opcode 5703h)
+ *
+ * The targets are the edge ports of the switch, not the switch itself. A
+ * target that may be assigned several PIDs, a Host Edge Port, is listed
+ * once per PID, by Instance ID, all with its Target ID: the spec does not
+ * say otherwise (PBR design, section 17, S8). Start Index and the
+ * numbers of targets count these entries.
+ */
+static CXLRetCode cmd_pbr_get_pid_target_list(const struct cxl_cmd *cmd,
+                                              uint8_t *payload_in,
+                                              size_t len_in,
+                                              uint8_t *payload_out,
+                                              size_t *len_out, CXLCCI *cci)
+{
+    CXLPBRGetPIDTargetsIn *in = (void *)payload_in;
+    CXLPBRGetPIDTargetsOut *out = (void *)payload_out;
+    CXLPBRSwitch *s = cxl_pbr_switch_from_cci(cci);
+    size_t max = (cci->payload_max - sizeof(*out)) / sizeof(out->entries[0]);
+    uint16_t start, num, total = 0, n = 0, idx = 0;
+    int i, j;
+
+    if (!s) {
+        return CXL_MBOX_UNSUPPORTED;
+    }
+
+    start = lduw_le_p(&in->start);
+    num = lduw_le_p(&in->num);
+    for (i = 0; i < s->ntargets; i++) {
+        total += s->targets[i].ninst;
+    }
+    if (start >= total) {
+        return CXL_MBOX_INVALID_INPUT;
+    }
+    /* As many as asked for, from Start Index, that fit in a response */
+    num = MIN(num, total - start);
+    num = MIN(num, max);
+
+    for (i = 0; i < s->ntargets && n < num; i++) {
+        const CXLPBRTarget *t = &s->targets[i];
+
+        for (j = 0; j < t->ninst && n < num; j++, idx++) {
+            CXLPBRPIDTargetEntry *e = &out->entries[n];
+
+            if (idx < start) {
+                continue;
+            }
+            stw_le_p(&e->target_id, i);
+            e->type = t->type;
+            e->instance_id = j;
+            e->vcs_id = t->type == CXL_PBR_TARGET_HOST_EDGE_PORT ?
+                t->vcs_id : 0;
+            e->phys_port = t->phys_port;
+            stw_le_p(&e->pid, t->pid[j]);
+            n++;
+        }
+    }
+
+    stw_le_p(&out->total, total);
+    stw_le_p(&out->num, n);
+    *len_out = sizeof(*out) + n * sizeof(out->entries[0]);
+
+    return CXL_MBOX_SUCCESS;
+}
+
 /* CXL r3.1 Section 8.2.9.9.1.1: Identify Memory Device (Opcode 4000h) */
 static CXLRetCode cmd_identify_memory_device(const struct cxl_cmd *cmd,
                                              uint8_t *payload_in,
@@ -5012,6 +5104,8 @@ static const struct cxl_cmd cxl_cmd_set_pbr_component[256][256] = {
 static const struct cxl_cmd cxl_cmd_set_pbr_switch[256][256] = {
     [PBR_SWITCH][IDENTIFY_PBR_SWITCH] = { "PBR_SWITCH_IDENTIFY_PBR_SWITCH",
                                           cmd_pbr_identify_switch, 0, 0 },
+    [PBR_SWITCH][GET_PID_TARGET_LIST] = { "PBR_SWITCH_GET_PID_TARGET_LIST",
+                                          cmd_pbr_get_pid_target_list, 4, 0 },
 };
 
 static const struct cxl_cmd cxl_cmd_set_fm_dcd[256][256] = {
