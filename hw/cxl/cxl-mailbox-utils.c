@@ -163,7 +163,117 @@ typedef struct CXLCCIMessage {
     uint8_t payload[];
 } QEMU_PACKED CXLCCIMessage;
 
-/* This command is only defined to an MLD FM Owned LD or an MHD */
+/* Message Payload Length of CCI message @msg, CXL r4.0 Table 7-16 */
+static size_t cxl_cci_msg_pl_length(const CXLCCIMessage *msg)
+{
+    return lduw_le_p(msg->pl_length) | (msg->pl_length[2] & 0x1f) << 16;
+}
+
+/*
+ * Check @req, the CCI message (CXL r4.0 Table 7-16) of @req_len bytes that
+ * a tunnelling command carries: a request, whose payload fills it.
+ */
+static CXLRetCode cxl_cci_tunnel_check(const uint8_t *req, size_t req_len)
+{
+    const CXLCCIMessage *msg = (const void *)req;
+
+    /* Enough room for a minimum sized message, with no payload */
+    if (req_len < sizeof(*msg) ||
+        cxl_cci_msg_pl_length(msg) != req_len - sizeof(*msg)) {
+        return CXL_MBOX_INVALID_PAYLOAD_LENGTH;
+    }
+    if ((msg->category & 0xf) != CXL_CCI_CAT_REQ) {
+        return CXL_MBOX_INVALID_INPUT;
+    }
+
+    return CXL_MBOX_SUCCESS;
+}
+
+/*
+ * The smallest Response Message Limit, 2^8 bytes (CXL r4.0 Section
+ * 8.2.10.1.4, Table 8-219)
+ */
+#define CXL_CCI_MIN_RSP_LIMIT 256
+
+/*
+ * Process the request @req, of @req_len bytes, that a tunnelling command
+ * carries, checked with cxl_cci_tunnel_check(), on the CCI @target, and
+ * put the response message in @rsp, in at most @rsp_max bytes, its length
+ * in *@rsp_len. The return code of the tunnelled command is in the
+ * response; that returned is for the tunnelling command.
+ *
+ * @req and @rsp may be in the same buffer, at different offsets, so the
+ * request is copied first, and the response put in place last.
+ *
+ * The tunnelled response must fit in @rsp: while the command is processed,
+ * the maximum response of @target is what fits, as a power of 2, which
+ * Identify and Get Response Message Limit report it as (Tables 8-216 and
+ * 8-218), but no less than the smallest response limit, which commands
+ * rely on. A response that still does not fit is an Internal Error.
+ *
+ * That is also the maximum request: "The component shall return a
+ * response message with the 'Invalid Payload Length' return code for all
+ * received request messages with Message Payload Length that exceeds the
+ * maximum size advertised" by Identify (Table 8-216). Such a request is
+ * not processed, and the tunnelling command succeeds with that response.
+ */
+static CXLRetCode cxl_cci_tunnel_exec(CXLCCI *target, const uint8_t *req,
+                                      size_t req_len, uint8_t *rsp,
+                                      size_t rsp_max, size_t *rsp_len)
+{
+    g_autofree CXLCCIMessage *msg = g_memdup2(req, req_len);
+    g_autofree uint8_t *pl_out = NULL;
+    CXLCCIMessage *out = (void *)rsp;
+    size_t payload_max = target->payload_max;
+    size_t room, length_out;
+    bool bg_started;
+    int rc;
+
+    if (rsp_max < sizeof(*out)) {
+        return CXL_MBOX_INTERNAL_ERROR;
+    }
+    room = rsp_max - sizeof(*out);
+
+    /* Commands write fixed size responses whatever their limit */
+    pl_out = g_malloc0(MAX(payload_max, CXL_MAILBOX_MAX_PAYLOAD_SIZE));
+    target->payload_max = MIN(payload_max,
+                              MAX(pow2floor(room), CXL_CCI_MIN_RSP_LIMIT));
+    if (cxl_cci_msg_pl_length(msg) > target->payload_max) {
+        rc = CXL_MBOX_INVALID_PAYLOAD_LENGTH;
+        length_out = 0;
+    } else {
+        rc = cxl_process_cci_message(target, msg->command_set, msg->command,
+                                     cxl_cci_msg_pl_length(msg), msg->payload,
+                                     &length_out, pl_out, &bg_started);
+    }
+    /* Set Response Message Limit sets it for good, other commands do not */
+    if (msg->command_set != INFOSTAT ||
+        msg->command != SET_RESPONSE_MSG_LIMIT || rc != CXL_MBOX_SUCCESS) {
+        target->payload_max = payload_max;
+    }
+    if (length_out > room) {
+        return CXL_MBOX_INTERNAL_ERROR;
+    }
+
+    /* The rest of the response message, CXL r4.0 Table 7-16 */
+    memset(out, 0, sizeof(*out));
+    out->category = CXL_CCI_CAT_RSP;
+    out->tag = msg->tag;
+    out->command = msg->command;
+    out->command_set = msg->command_set;
+    st24_le_p(out->pl_length, length_out);
+    stw_le_p(&out->rc, rc);
+    memcpy(out->payload, pl_out, length_out);
+    *rsp_len = sizeof(*out) + length_out;
+
+    return CXL_MBOX_SUCCESS;
+}
+
+/*
+ * CXL r4.0 Section 7.6.7.3.1: Tunnel Management Command (Opcode 5300h)
+ *
+ * This command is only defined to an MLD FM Owned LD or an MHD
+ */
 static CXLRetCode cmd_tunnel_management_cmd(const struct cxl_cmd *cmd,
                                             uint8_t *payload_in,
                                             size_t len_in,
@@ -184,8 +294,7 @@ static CXLRetCode cmd_tunnel_management_cmd(const struct cxl_cmd *cmd,
         uint8_t resv[2];
         CXLCCIMessage ccimessage;
     } QEMU_PACKED *out;
-    size_t pl_length, length_out;
-    bool bg_started;
+    size_t size, rsp_len;
     int rc;
 
     if (cmd->in < sizeof(*in)) {
@@ -197,16 +306,14 @@ static CXLRetCode cmd_tunnel_management_cmd(const struct cxl_cmd *cmd,
     if (len_in < sizeof(*in)) {
         return CXL_MBOX_INVALID_PAYLOAD_LENGTH;
     }
-    /* Enough room for minimum sized message - no payload */
-    if (in->size < sizeof(in->ccimessage)) {
-        return CXL_MBOX_INVALID_PAYLOAD_LENGTH;
-    }
+    size = lduw_le_p(&in->size);
     /* Length of input payload should be in->size + a wrapping tunnel header */
-    if (in->size != len_in - offsetof(typeof(*out), ccimessage)) {
+    if (size != len_in - offsetof(typeof(*in), ccimessage)) {
         return CXL_MBOX_INVALID_PAYLOAD_LENGTH;
     }
-    if (in->ccimessage.category != CXL_CCI_CAT_REQ) {
-        return CXL_MBOX_INVALID_INPUT;
+    rc = cxl_cci_tunnel_check((uint8_t *)&in->ccimessage, size);
+    if (rc != CXL_MBOX_SUCCESS) {
+        return rc;
     }
 
     if (in->target_type != 0) {
@@ -262,23 +369,16 @@ static CXLRetCode cmd_tunnel_management_cmd(const struct cxl_cmd *cmd,
         return CXL_MBOX_INVALID_INPUT;
     }
 
-    pl_length = in->ccimessage.pl_length[2] << 16 |
-        in->ccimessage.pl_length[1] << 8 | in->ccimessage.pl_length[0];
-    rc = cxl_process_cci_message(target_cci,
-                                 in->ccimessage.command_set,
-                                 in->ccimessage.command,
-                                 pl_length, in->ccimessage.payload,
-                                 &length_out, out->ccimessage.payload,
-                                 &bg_started);
-    /* Payload should be in place. Rest of CCI header and needs filling */
-    out->resp_len = length_out + sizeof(CXLCCIMessage);
-    st24_le_p(out->ccimessage.pl_length, length_out);
-    out->ccimessage.rc = rc;
-    out->ccimessage.category = CXL_CCI_CAT_RSP;
-    out->ccimessage.command = in->ccimessage.command;
-    out->ccimessage.command_set = in->ccimessage.command_set;
-    out->ccimessage.tag = in->ccimessage.tag;
-    *len_out = length_out + sizeof(*out);
+    rc = cxl_cci_tunnel_exec(target_cci, (uint8_t *)&in->ccimessage, size,
+                             (uint8_t *)&out->ccimessage,
+                             cci->payload_max -
+                             offsetof(typeof(*out), ccimessage), &rsp_len);
+    if (rc != CXL_MBOX_SUCCESS) {
+        return rc;
+    }
+    stw_le_p(&out->resp_len, rsp_len);
+    memset(out->resv, 0, sizeof(out->resv));
+    *len_out = offsetof(typeof(*out), ccimessage) + rsp_len;
 
     return CXL_MBOX_SUCCESS;
 }

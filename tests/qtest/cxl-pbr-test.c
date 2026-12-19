@@ -514,6 +514,81 @@ static void test_hbr_tunnel(const void *data)
 }
 
 /*
+ * The Message Payload Length of the tunnelled message (CXL r4.0 Table
+ * 7-16) must be what Command Size leaves for its payload.
+ */
+static void test_hbr_tunnel_message_length(const void *data)
+{
+    uint8_t in[4 + CXL_CCI_MSG_HDR_LEN + 4] = { 0 };
+    uint8_t *msg = in + 4;
+    SwitchState s;
+
+    switch_boot_config(&s, data);
+
+    /* Identify for the Type 3 device below DSP port 0 */
+    in[0] = 0;
+    stw_le_p(in + 2, CXL_CCI_MSG_HDR_LEN);
+    stw_le_p(msg + 3, CXL_OP_IDENTIFY);
+
+    /* A payload longer than the message */
+    st24_le_p(msg + 5, 4);
+    g_assert_cmphex(cxl_mbox_cmd(&s.mb, CXL_OP_TUNNEL, in,
+                                 4 + CXL_CCI_MSG_HDR_LEN, NULL, NULL),
+                    ==, CXL_MBOX_RC_INVALID_PAYLOAD_LEN);
+    /* A message longer than its header and payload */
+    st24_le_p(msg + 5, 0);
+    stw_le_p(in + 2, CXL_CCI_MSG_HDR_LEN + 4);
+    g_assert_cmphex(cxl_mbox_cmd(&s.mb, CXL_OP_TUNNEL, in, sizeof(in),
+                                 NULL, NULL),
+                    ==, CXL_MBOX_RC_INVALID_PAYLOAD_LEN);
+
+    switch_shutdown(&s);
+}
+
+/*
+ * A component returns Invalid Payload Length for a request whose Message
+ * Payload Length exceeds the Maximum Supported Message Size that its
+ * Identify reports (CXL r4.0 Table 8-216). Through the switch, the
+ * FM-owned LD of the Type 3 device below port 0 reports 2^9 bytes: a
+ * Tunnel Management Command of one byte more, carrying a request to its
+ * LD 0, fails there, where one of 2^9 bytes reaches LD 0.
+ */
+static void test_hbr_tunnel_request_size(const void *data)
+{
+    const QCXLTunnel one[] = { { CXL_OP_TUNNEL, 0, 0 } };
+    const QCXLTunnel two[] = { { CXL_OP_TUNNEL, 0, 0 },
+                               { CXL_OP_TUNNEL, 0, 0 } };
+    /* Carried by a 5300h of 4 + 12 + sizeof(in) bytes */
+    uint8_t in[512 - 4 - CXL_CCI_MSG_HDR_LEN + 1] = { 0 };
+    uint8_t out[0x12];
+    size_t outlen = sizeof(out);
+    SwitchState s;
+    int level;
+
+    switch_boot_config(&s, data);
+
+    g_assert_cmphex(cxl_mbox_tunnel_via(&s.mb, one, ARRAY_SIZE(one),
+                                        CXL_OP_IDENTIFY, NULL, 0, out,
+                                        &outlen, &level),
+                    ==, CXL_MBOX_RC_SUCCESS);
+    g_assert_cmpuint(out[0x10], ==, 9);
+
+    g_assert_cmphex(cxl_mbox_tunnel_via(&s.mb, two, ARRAY_SIZE(two),
+                                        CXL_OP_IDENTIFY, in, sizeof(in),
+                                        NULL, NULL, &level),
+                    ==, CXL_MBOX_RC_INVALID_PAYLOAD_LEN);
+    g_assert_cmpint(level, ==, 1);
+    /* LD 0 takes no payload with Identify */
+    g_assert_cmphex(cxl_mbox_tunnel_via(&s.mb, two, ARRAY_SIZE(two),
+                                        CXL_OP_IDENTIFY, in, sizeof(in) - 1,
+                                        NULL, NULL, &level),
+                    ==, CXL_MBOX_RC_INVALID_PAYLOAD_LEN);
+    g_assert_cmpint(level, ==, 2);
+
+    switch_shutdown(&s);
+}
+
+/*
  * CXL r4.0 Section 8.2.10.8.1: Identify PBR Component (Opcode 0700h).
  * A Type 3 device is not a PBR component: no PID, no FM registered.
  */
@@ -1008,6 +1083,7 @@ static const struct {
     { "identify-switch-device", test_hbr_identify_switch_device },
     { "payload-length", test_hbr_payload_length },
     { "timestamp", test_hbr_timestamp },
+    { "tunnel-message-length", test_hbr_tunnel_message_length },
 };
 
 /* CXL r4.0 Section 8.2.10.8.1: Identify PBR Component, Table 8-303 */
@@ -4259,6 +4335,8 @@ static const struct {
     { "no-pbr-switch-commands", test_hbr_no_pbr_switch_commands },
     { "tunnel", test_hbr_tunnel },
     { "tunnel-t3-timestamp", test_hbr_tunnel_t3_timestamp },
+    { "tunnel-message-length", test_hbr_tunnel_message_length },
+    { "tunnel-request-size", test_hbr_tunnel_request_size },
     { "tunnel-t3-identify-pbr", test_hbr_tunnel_t3_identify_pbr },
     { "tunnel-t3-read-cdat", test_hbr_tunnel_t3_read_cdat },
     { "cel", test_hbr_cel },
