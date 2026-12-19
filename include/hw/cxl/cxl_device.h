@@ -213,6 +213,13 @@ typedef struct CXLCCI {
     /* Pointer to the device hosting the protocol conversion */
     DeviceState *intf;
     bool initialized;
+
+    /*
+     * Valid only while a request is processed, and not migrated: the
+     * layers of tunnelling that carried it to the CCI, 0 if none, as set
+     * by the tunnelling command for the request it carries.
+     */
+    uint8_t tunnel_layers;
 } CXLCCI;
 
 /* CXL r4.0 Section 8.2.10.4: Timestamp */

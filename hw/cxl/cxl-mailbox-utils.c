@@ -190,6 +190,23 @@ static CXLRetCode cxl_cci_tunnel_check(const uint8_t *req, size_t req_len)
 }
 
 /*
+ * "Components shall terminate the processing of a request that includes
+ * more than two layers of tunneling and provide an Unsupported return
+ * code" (CXL r4.0 Section 7.7.13.2). Each Tunnel Management Command or
+ * Fabric Crawl Out is a layer (PBR design, section 7.5).
+ */
+#define CXL_CCI_MAX_TUNNEL_LAYERS 2
+
+/*
+ * Whether a tunnelling command on @cci would be one layer too many: one
+ * on a CCI that a request reached through n layers is layer n + 1
+ */
+static bool cxl_cci_tunnel_too_deep(const CXLCCI *cci)
+{
+    return cci->tunnel_layers + 1 > CXL_CCI_MAX_TUNNEL_LAYERS;
+}
+
+/*
  * The smallest Response Message Limit, 2^8 bytes (CXL r4.0 Section
  * 8.2.10.1.4, Table 8-219)
  */
@@ -197,10 +214,12 @@ static CXLRetCode cxl_cci_tunnel_check(const uint8_t *req, size_t req_len)
 
 /*
  * Process the request @req, of @req_len bytes, that a tunnelling command
- * carries, checked with cxl_cci_tunnel_check(), on the CCI @target, and
- * put the response message in @rsp, in at most @rsp_max bytes, its length
- * in *@rsp_len. The return code of the tunnelled command is in the
- * response; that returned is for the tunnelling command.
+ * on @cci carries, checked with cxl_cci_tunnel_check(), on the CCI
+ * @target, and put the response message in @rsp, in at most @rsp_max
+ * bytes, its length in *@rsp_len. The return code of the tunnelled
+ * command is in the response; that returned is for the tunnelling
+ * command. @target sees the request as carried by one more layer of
+ * tunnelling than @cci saw the tunnelling command.
  *
  * @req and @rsp may be in the same buffer, at different offsets, so the
  * request is copied first, and the response put in place last.
@@ -217,14 +236,16 @@ static CXLRetCode cxl_cci_tunnel_check(const uint8_t *req, size_t req_len)
  * maximum size advertised" by Identify (Table 8-216). Such a request is
  * not processed, and the tunnelling command succeeds with that response.
  */
-static CXLRetCode cxl_cci_tunnel_exec(CXLCCI *target, const uint8_t *req,
-                                      size_t req_len, uint8_t *rsp,
-                                      size_t rsp_max, size_t *rsp_len)
+static CXLRetCode cxl_cci_tunnel_exec(CXLCCI *cci, CXLCCI *target,
+                                      const uint8_t *req, size_t req_len,
+                                      uint8_t *rsp, size_t rsp_max,
+                                      size_t *rsp_len)
 {
     g_autofree CXLCCIMessage *msg = g_memdup2(req, req_len);
     g_autofree uint8_t *pl_out = NULL;
     CXLCCIMessage *out = (void *)rsp;
     size_t payload_max = target->payload_max;
+    uint8_t tunnel_layers = target->tunnel_layers;
     size_t room, length_out;
     bool bg_started;
     int rc;
@@ -238,6 +259,8 @@ static CXLRetCode cxl_cci_tunnel_exec(CXLCCI *target, const uint8_t *req,
     pl_out = g_malloc0(MAX(payload_max, CXL_MAILBOX_MAX_PAYLOAD_SIZE));
     target->payload_max = MIN(payload_max,
                               MAX(pow2floor(room), CXL_CCI_MIN_RSP_LIMIT));
+    /* @target may be @cci itself */
+    target->tunnel_layers = cci->tunnel_layers + 1;
     if (cxl_cci_msg_pl_length(msg) > target->payload_max) {
         rc = CXL_MBOX_INVALID_PAYLOAD_LENGTH;
         length_out = 0;
@@ -246,6 +269,7 @@ static CXLRetCode cxl_cci_tunnel_exec(CXLCCI *target, const uint8_t *req,
                                      cxl_cci_msg_pl_length(msg), msg->payload,
                                      &length_out, pl_out, &bg_started);
     }
+    target->tunnel_layers = tunnel_layers;
     /* Set Response Message Limit sets it for good, other commands do not */
     if (msg->command_set != INFOSTAT ||
         msg->command != SET_RESPONSE_MSG_LIMIT || rc != CXL_MBOX_SUCCESS) {
@@ -297,6 +321,15 @@ static CXLRetCode cmd_tunnel_management_cmd(const struct cxl_cmd *cmd,
     size_t size, rsp_len;
     int rc;
 
+    /*
+     * A Multi-Headed device takes up to three layers (Section 7.6.7.3.1),
+     * but none is modeled: the same two as for Fabric Crawl Out apply,
+     * before anything else. No CCI that QEMU reaches through two layers
+     * has this command yet, so this never fails.
+     */
+    if (cxl_cci_tunnel_too_deep(cci)) {
+        return CXL_MBOX_UNSUPPORTED;
+    }
     if (cmd->in < sizeof(*in)) {
         return CXL_MBOX_INVALID_INPUT;
     }
@@ -369,8 +402,8 @@ static CXLRetCode cmd_tunnel_management_cmd(const struct cxl_cmd *cmd,
         return CXL_MBOX_INVALID_INPUT;
     }
 
-    rc = cxl_cci_tunnel_exec(target_cci, (uint8_t *)&in->ccimessage, size,
-                             (uint8_t *)&out->ccimessage,
+    rc = cxl_cci_tunnel_exec(cci, target_cci, (uint8_t *)&in->ccimessage,
+                             size, (uint8_t *)&out->ccimessage,
                              cci->payload_max -
                              offsetof(typeof(*out), ccimessage), &rsp_len);
     if (rc != CXL_MBOX_SUCCESS) {

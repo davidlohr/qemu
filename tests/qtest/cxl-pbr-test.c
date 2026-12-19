@@ -545,6 +545,45 @@ static void test_hbr_tunnel_message_length(const void *data)
     switch_shutdown(&s);
 }
 
+/* A Tunnel Management Command to the device below switch port @port */
+#define TUNNEL(port)        { CXL_OP_TUNNEL, 0, port }
+
+/*
+ * A switch tunnels to the FM-owned LD of the device below a port, which
+ * tunnels in turn to its LD 0 (CXL r4.0 Section 7.6.7.3.1, Figure 7-23).
+ * A third Tunnel Management Command is Unsupported at LD 0, which does
+ * not have the command. No CCI that QEMU reaches through two layers has
+ * it, so the limit of two layers (CXL r4.0 Section 7.7.13.2, PBR design,
+ * section 7.5) never terminates it, and this test passes without that
+ * limit: the Fabric Crawl Out tests show it.
+ */
+static void test_hbr_tunnel_layers(const void *data)
+{
+    const QCXLTunnel two[] = { TUNNEL(0), TUNNEL(0) };
+    const QCXLTunnel three[] = { TUNNEL(0), TUNNEL(0), TUNNEL(0) };
+    uint8_t out[0x12];
+    size_t outlen = sizeof(out);
+    SwitchState s;
+    int level;
+
+    switch_boot_config(&s, data);
+
+    g_assert_cmphex(cxl_mbox_tunnel_via(&s.mb, two, ARRAY_SIZE(two),
+                                        CXL_OP_IDENTIFY, NULL, 0, out,
+                                        &outlen, &level),
+                    ==, CXL_MBOX_RC_SUCCESS);
+    g_assert_cmpint(level, ==, 2);
+    check_identify(out, outlen, T3_VENDOR_ID, T3_SN, 0x3 /* Type 3 */);
+
+    g_assert_cmphex(cxl_mbox_tunnel_via(&s.mb, three, ARRAY_SIZE(three),
+                                        CXL_OP_IDENTIFY, NULL, 0, NULL, NULL,
+                                        &level),
+                    ==, CXL_MBOX_RC_UNSUPPORTED);
+    g_assert_cmpint(level, ==, 2);
+
+    switch_shutdown(&s);
+}
+
 /*
  * A component returns Invalid Payload Length for a request whose Message
  * Payload Length exceeds the Maximum Supported Message Size that its
@@ -4336,6 +4375,7 @@ static const struct {
     { "tunnel", test_hbr_tunnel },
     { "tunnel-t3-timestamp", test_hbr_tunnel_t3_timestamp },
     { "tunnel-message-length", test_hbr_tunnel_message_length },
+    { "tunnel-layers", test_hbr_tunnel_layers },
     { "tunnel-request-size", test_hbr_tunnel_request_size },
     { "tunnel-t3-identify-pbr", test_hbr_tunnel_t3_identify_pbr },
     { "tunnel-t3-read-cdat", test_hbr_tunnel_t3_read_cdat },
