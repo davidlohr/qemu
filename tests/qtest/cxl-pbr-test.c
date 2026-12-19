@@ -122,6 +122,7 @@
 #define CXL_OP_READ_CDAT                0x0702
 #define CXL_OP_IDENTIFY_SWITCH_DEVICE   0x5100
 #define CXL_OP_GET_PHYSICAL_PORT_STATE  0x5101
+#define CXL_OP_PHYSICAL_PORT_CONTROL    0x5102
 #define CXL_OP_TUNNEL                   0x5300
 #define CXL_OP_IDENTIFY_PBR_SWITCH      0x5700
 #define CXL_OP_GET_PID_TARGET_LIST      0x5703
@@ -270,6 +271,7 @@ static void check_port_state_length(SwitchState *s)
 /* Table 7-21 */
 #define PORT_STATE_DSP                  0x3
 #define PORT_STATE_USP                  0x4
+#define PORT_STATE_FABRIC_PORT          0x5
 #define PORT_DEV_NONE                   0x00
 #define PORT_DEV_TYPE_3_SLD             0x04
 #define PORT_DEV_TYPE_3_MLD             0x05
@@ -3448,6 +3450,101 @@ static void test_pbr_link_drt(void)
     switch_shutdown(&s);
 }
 
+/*
+ * Identify Switch Device counts the Fabric Ports among the physical ports
+ * of the switch, and as active, but not among its vPPBs, which only the
+ * VCS has.
+ */
+static void test_pbr_link_identify_switch_device(void)
+{
+    uint8_t out[0x49];
+    size_t outlen = sizeof(out);
+    SwitchState s;
+
+    switch_boot(&s, QEMU_PBR_FABRIC(""));
+    claim_primary(&s);
+
+    g_assert_cmphex(cxl_mbox_cmd(&s.mb, CXL_OP_IDENTIFY_SWITCH_DEVICE,
+                                 NULL, 0, out, &outlen),
+                    ==, CXL_MBOX_RC_SUCCESS);
+    g_assert_cmpuint(outlen, ==, 0x49);
+    /* Number of Physical Ports: the USP, two DSPs and two Fabric Ports */
+    g_assert_cmpuint(out[0x2], ==, 5);
+    g_assert_cmpuint(out[0x3], ==, 1);
+    /* Active Port Bitmask: ports 0 to 2, and 8 and 9 */
+    g_assert_cmphex(out[0x4], ==, 0x07);
+    g_assert_cmphex(out[0x5], ==, 0x03);
+    g_assert_cmphex(out[0x24], ==, 0x1);
+    /* Total Number of vPPBs and Number of Bound vPPBs */
+    g_assert_cmpuint(lduw_le_p(out + 0x44), ==, 3);
+    g_assert_cmpuint(lduw_le_p(out + 0x46), ==, 3);
+
+    switch_shutdown(&s);
+}
+
+/*
+ * Get Physical Port State reports a Fabric Port as such, connected to a
+ * PBR component, with Connected Device Mode reserved, as for any port but
+ * a DSP (CXL r4.0 Table 7-21), and the link up, in L0.
+ */
+static void test_pbr_link_port_state(void)
+{
+    uint8_t info[0x10];
+    SwitchState s;
+    int port;
+
+    switch_boot(&s, QEMU_PBR_FABRIC(""));
+    claim_primary(&s);
+
+    for (port = PBR0_FPORT1; port <= PBR0_FPORT2; port++) {
+        get_port_state(&s, port, info);
+        g_assert_cmphex(info[0x1], ==, PORT_STATE_FABRIC_PORT);
+        g_assert_cmphex(info[0x2], ==, 0);
+        /* Connected Device Type: PBR component */
+        g_assert_cmphex(info[0x4], ==, 0x06);
+        g_assert_cmphex(info[0x5] & PORT_SUPPORTS_256B, ==,
+                        PORT_SUPPORTS_256B);
+        g_assert_cmphex(info[0x5] & PORT_SUPPORTS_PBR, ==,
+                        PORT_SUPPORTS_PBR);
+        /* x16 at 64 GT/s, of 2.5 to 64 GT/s */
+        g_assert_cmphex(info[0x6], ==, 16);
+        g_assert_cmphex(info[0x7], ==, 16);
+        g_assert_cmphex(info[0x8], ==, 0x3f);
+        g_assert_cmphex(info[0x9], ==, 6);
+        g_assert_cmphex(info[0xa], ==, 6);
+        /* LTSSM State: L0 */
+        g_assert_cmphex(info[0xb], ==, 0x04);
+    }
+
+    /* The edge ports are reported as before */
+    get_port_state(&s, 0, info);
+    g_assert_cmphex(info[0x1] & 0xf, ==, PORT_STATE_DSP);
+    get_port_state(&s, 2, info);
+    g_assert_cmphex(info[0x1] & 0xf, ==, PORT_STATE_USP);
+
+    switch_shutdown(&s);
+}
+
+/*
+ * Physical Port Control controls the PPB of a physical port. QEMU models
+ * no PPB for a Fabric Port, an ISL PPB (PBR design, section 3), so the
+ * port is Invalid Input, as a port the switch does not have.
+ */
+static void test_pbr_link_port_control(void)
+{
+    uint8_t in[2] = { PBR0_FPORT1, 0x2 /* Reset PPB */ };
+    SwitchState s;
+
+    switch_boot(&s, QEMU_PBR_FABRIC(""));
+    claim_primary(&s);
+
+    g_assert_cmphex(cxl_mbox_cmd(&s.mb, CXL_OP_PHYSICAL_PORT_CONTROL,
+                                 in, sizeof(in), NULL, NULL),
+                    ==, CXL_MBOX_RC_INVALID_INPUT);
+
+    switch_shutdown(&s);
+}
+
 /* A PBR link is part of the topology, which is fixed at startup */
 static void test_pbr_link_no_hotplug(void)
 {
@@ -3966,6 +4063,10 @@ int main(int argc, char **argv)
     qtest_add_func("/cxl/pbr/link/shared-pid", test_pbr_link_shared_pid);
     qtest_add_func("/cxl/pbr/link/drt", test_pbr_link_drt);
     qtest_add_func("/cxl/pbr/link/no-hotplug", test_pbr_link_no_hotplug);
+    qtest_add_func("/cxl/pbr/link/identify-switch-device",
+                   test_pbr_link_identify_switch_device);
+    qtest_add_func("/cxl/pbr/link/port-state", test_pbr_link_port_state);
+    qtest_add_func("/cxl/pbr/link/port-control", test_pbr_link_port_control);
     qtest_add_func("/cxl/pbr/pbr/mailbox-no-hotplug",
                    test_pbr_mailbox_no_hotplug);
     qtest_add_func("/cxl/pbr/pbr/mailbox-unplug", test_pbr_mailbox_unplug);

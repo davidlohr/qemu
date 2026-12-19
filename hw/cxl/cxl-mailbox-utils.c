@@ -581,6 +581,9 @@ static void cxl_pbr_identify_switch_ports(const CXLPBRSwitch *s,
         case CXL_PBR_PORT_DS_EDGE:
             vppbs++;
             break;
+        case CXL_PBR_PORT_FABRIC:
+            /* An FPort is a physical port, but no vPPB of a VCS */
+            break;
         default:
             continue;
         }
@@ -793,6 +796,39 @@ static CXLRetCode cxl_port_state_link(PCIDevice *port_dev,
 }
 
 /*
+ * The state of a Fabric Port of a PBR switch, linked to a Fabric Port of
+ * another PBR switch (CXL r4.0 Table 7-21). The link has no PCIe
+ * registers: it is reported up, in L0, at x16 and 64 GT/s.
+ */
+static void cxl_port_state_fabric(CXLPortStateInfo *port)
+{
+    port->config_state = CXL_PORT_CONFIG_STATE_FABRIC_PORT;
+    /*
+     * Connected Device Mode is "reserved for all values of Current Port
+     * Configuration State except DSP"
+     */
+    port->connected_device_mode = 0;
+    port->connected_device_type = CXL_PORT_CONNECTED_DEV_PBR_COMPONENT;
+    /*
+     * PBR Flit mode relies on PCIe Flit mode (Section 7.7.11.1, Table
+     * 6-13), so the port is 256B Flit capable as well as PBR capable.
+     */
+    port->supported_cxl_mode_bitmask = CXL_PORT_SUPPORTS_68B_VH |
+        CXL_PORT_SUPPORTS_256B | CXL_PORT_SUPPORTS_PBR;
+    port->max_link_width = QEMU_PCI_EXP_LNK_X16;
+    port->negotiated_link_width = QEMU_PCI_EXP_LNK_X16;
+    /* 2.5 GT/s to 64 GT/s, as Supported Link Speeds Vector bits 0 to 5 */
+    port->supported_link_speeds_vector = (1 << QEMU_PCI_EXP_LNK_64GT) - 1;
+    port->max_link_speed = QEMU_PCI_EXP_LNK_64GT;
+    port->current_link_speed = QEMU_PCI_EXP_LNK_64GT;
+    port->ltssm_state = CXL_PORT_LTSSM_L0;
+    port->first_lane_num = 0;
+    stw_le_p(&port->link_state, 0);
+    /* No MLD across a PBR link */
+    port->supported_ld_count = 0;
+}
+
+/*
  * The state of physical port @pn of the PBR switch @s, from the role of
  * the port: the switch may have ports that are no PCI device, and no
  * upstream port at all. Invalid Input for a port the switch does not
@@ -822,6 +858,9 @@ static CXLRetCode cxl_pbr_port_state(CXLPBRSwitch *s, uint8_t pn,
         }
         perst = cxl_dsp_get_perst(CXL_DSP(port_dev));
         break;
+    case CXL_PBR_PORT_FABRIC:
+        cxl_port_state_fabric(port);
+        return CXL_MBOX_SUCCESS;
     default:
         return CXL_MBOX_INVALID_INPUT;
     }
@@ -989,6 +1028,11 @@ static CXLRetCode cmd_physical_port_control(const struct cxl_cmd *cmd,
         return CXL_MBOX_INVALID_PAYLOAD_LENGTH;
     }
 
+    /*
+     * Only the PPBs of the VCS are modeled: not the PPB of a Fabric Port
+     * of a PBR switch, an ISL PPB (PBR design, section 3), Invalid Input
+     * as a port the switch does not have.
+     */
     if (PCIE_PORT(pp)->port == in->ppb_id) {
         dev = PCI_DEVICE(pp);
         perst = &pp->perst;
