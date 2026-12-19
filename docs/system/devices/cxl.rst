@@ -493,7 +493,9 @@ components: they have no PID and no FM registered.
 The spec does not say how a switch tells which FM sent a request that
 did not arrive over a PBR link. QEMU takes each CCI of the switch to be
 used by one FM: the one that last registered as, or was promoted to,
-primary FM through it.
+primary FM through it. A request that Fabric Crawl Out carries to the
+switch comes from the FM that sent the Fabric Crawl Out, as described
+under Fabric Crawl Out.
 FMs sharing a CCI cannot be told apart. Only one cxl-switch-mailbox-cci
 may target the upstream port of a PBR switch, as all the functions
 targeting a port share its CCI, and it cannot be hotplugged, though the
@@ -601,8 +603,8 @@ The commands implemented are:
 
 Set DRT and Set RGT set the entries of a request either all or, if one
 is invalid, none. Get DRT and Get RGT return no more entries than fit in
-a response. The tables are stored and reported only: QEMU routes no
-message by them yet.
+a response. QEMU routes only Fabric Crawl Out by the tables, as
+described under Fabric Crawl Out: they steer no host traffic.
 
 The targets are found when the machine is built, from the ports that
 name the switch. Two ports of a PBR switch with the same physical port
@@ -697,13 +699,88 @@ CCI, those of the upstream port, and the ``sn`` of the switch, which may
 differ from that of the upstream port. They are the Link Partner ID that
 the other end of a link reports. Read CDAT on it returns the CDAT of the
 upstream port of the switch, and Invalid Input for a switch that has
-none. Nothing reaches this CCI yet: QEMU has no MCTP transport for a
-switch, and Fabric Crawl Out is not modeled.
+none. QEMU has no MCTP transport for a switch: Fabric Crawl Out reaches
+this CCI.
+
+Fabric Crawl Out
+~~~~~~~~~~~~~~~~
+Fabric Crawl Out (opcode 5701h, CXL r4.0 Section 7.7.13.2) carries a
+command to another PBR switch of the fabric and returns its response.
+It is one of the PBR Switch Command Set, so it is sent to the
+MCTP-based CCI of a switch, or to its Switch Mailbox CCI with
+``x-mailbox-fmapi=on``, from the primary FM. The command reaches the
+MCTP-based CCI of the other switch, which processes it as one that
+arrived over a PBR link:
+
+* By port (Target Type 0), the command goes out a Fabric Port of the
+  switch, with DPID FFFh, to the switch at the other end of its link,
+  whatever its PID. This is how an FM reaches a switch it has not
+  assigned a PID yet. A port the switch does not have is Invalid
+  Input. So is an edge port: its far end is a host, or a device that is
+  no PBR component, and the spec makes PBR components the only valid
+  targets. The Tunnel Management Command does not reach the Type 3
+  devices below the switch either, as described under PBR switch
+  commands.
+* By PID (Target Type 1), the switch routes the command with its DRTs:
+  with the DRT of the port the command arrived on, which for the Switch
+  Mailbox CCI is the upstream port, and DRT 0 for a Fabric Crawl Out on
+  its MCTP-based CCI, which the switch processes itself, so that the
+  command carried leaves from no port. A DRT entry gives an egress
+  port, or an RGT entry, whose first egress port is used, as for static
+  routing; dynamic routing is not modeled. Each switch the command
+  reaches over a Fabric Port routes it on with the DRT of that port,
+  unless it has the PID. The PID of the switch itself reaches its own
+  MCTP-based CCI. The spec does not say which DRT routes a command
+  leaving from the switch itself, nor which DRT a port uses, which is
+  ``x-port-drt``.
+* The switch that receives the command fails it with Invalid Input if
+  the PID has no valid entry in its DRT, if the entry routes out an edge
+  port, or for PID FFFh, which is reserved. A switch further on drops
+  it, as PBR switches drop unroutable transactions, and so does a loop
+  in the DRTs, once the command has crossed 32 links: Fabric Crawl Out
+  then fails with Internal Error, as QEMU completes it at once. The
+  trace events ``cxl_pbr_crawl_out_*`` follow the command from switch to
+  switch.
+
+The switch that the command reaches takes it to come from the FM that
+sent the Fabric Crawl Out, the SPID of a request over a PBR link being
+the PID of its sender. The spec does not say whether that is the PID of
+the FM or of the forwarding switch: QEMU takes that of the FM. So an FM
+claims the other switch with Claim Ownership crawled out, and that switch
+accepts every command crawled out from its primary FM, but from any
+other only the five commands that it accepts from any FM. Claiming a switch this way does not make
+the FM the one using any of its CCIs.
+
+A crawled-out command may itself be a Fabric Crawl Out, as to a device
+with no PID beyond a switch reached by PID (CXL r4.0 Figure 7-56). A
+request with more than two layers of tunnelling, Fabric Crawl Out or
+Tunnel Management Command, is terminated with Unsupported (CXL r4.0
+Section 7.7.13.2). This limits the Tunnel Management Command of any
+switch too, which had no limit before: it reaches the LD of a Type 3
+device below an HBR switch with two layers. No CCI that QEMU reaches through
+two layers has the Tunnel Management Command, so in practice the limit
+only terminates Fabric Crawl Out.
+
+The response of the command crawled out must fit in that of Fabric
+Crawl Out, with 16 bytes of headers. While the CCI that the command
+reaches processes it, its response limit is what fits, as a power of 2,
+but not below 256 bytes, the smallest limit; a response that still does
+not fit fails Fabric Crawl Out with Internal Error. Through the 2048
+bytes of the Switch Mailbox CCI, another switch has its full 1024, and a
+switch beyond that 512. That limit is also what Identify reports there
+as the Maximum Supported Message Size, and a command crawled out with a
+longer payload is not processed: its response has Invalid Payload Length
+(CXL r4.0 Table 8-216). The same applies to the Tunnel Management
+Command.
+
+The response is returned at once: the spec does not say how it is
+routed back. No message crosses a link, and the switches that a command
+crosses on its way are not otherwise involved.
 
 Not modeled yet:
 
-* Fabric Crawl Out, routing by the DRTs and RGTs, PID bindings, GAEs and
-  GFDs.
+* PID bindings, GAEs and GFDs; routing by the DRTs and RGTs of anything
+  but Fabric Crawl Out, and dynamic routing.
 * Link Partner Info messages and the events of links going up or down;
   links between a switch and a GFD.
 * A PBR switch with more than one VCS.
