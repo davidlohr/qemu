@@ -93,6 +93,8 @@
 #define CXL_OP_GET_PID_TARGET_LIST      0x5703
 #define CXL_OP_CONFIGURE_PID_ASSIGNMENT 0x5704
 #define CXL_OP_GET_TABLE_DESCRIPTORS    0x5707
+#define CXL_OP_GET_DRT                  0x5708
+#define CXL_OP_SET_DRT                  0x5709
 
 /* CXL r4.0 Table 8-303: PID field value for none assigned or no FM */
 #define CXL_PBR_PID_NONE                0xfff
@@ -328,6 +330,8 @@ static const uint16_t pbr_switch_ops[] = {
     CXL_OP_GET_PID_TARGET_LIST,
     CXL_OP_CONFIGURE_PID_ASSIGNMENT,
     CXL_OP_GET_TABLE_DESCRIPTORS,
+    CXL_OP_GET_DRT,
+    CXL_OP_SET_DRT,
 };
 
 /*
@@ -2395,6 +2399,353 @@ static void test_pbr_table_descs_port_drt(void)
     switch_shutdown(&s);
 }
 
+/* CXL r4.0 Section 7.7.6.3: a DRT has an entry per DPID */
+#define DRT_ENTRIES                     4096
+
+/* CXL r4.0 Section 7.7.13.9, Table 7-133: Entry Type */
+#define DRT_INVALID                     0x0
+#define DRT_PORT                        0x1
+#define DRT_RGT                         0x2
+
+/*
+ * Associated RGT Index of a DRT with no RGT: the spec does not say what
+ * it is (CXL r4.0 Table 7-132), and QEMU reports FFh, which no RGT has.
+ */
+#define RGT_NONE                        0xff
+
+/* A DRT entry, CXL r4.0 Table 7-133 */
+typedef struct DRTEntry {
+    uint8_t type;
+    uint8_t target;
+} DRTEntry;
+
+/*
+ * CXL r4.0 Section 7.7.13.9: Get DRT (Opcode 5708h), Tables 7-131 to
+ * 7-133. Returns the return code; on success, the entries of DRT @drt
+ * from @start, at most @num of them, in @e, their number in *@n, and
+ * the Associated RGT Index in *@rgt.
+ */
+static uint16_t get_drt(SwitchState *s, uint8_t drt, uint16_t start,
+                        uint16_t num, DRTEntry *e, uint16_t *n, uint8_t *rgt)
+{
+    uint8_t in[6] = { 0 };
+    size_t outlen = s->mb.payload_max;
+    g_autofree uint8_t *out = g_malloc0(outlen);
+    uint16_t rc;
+    int i;
+
+    in[0x0] = drt;
+    stw_le_p(in + 0x2, num);
+    stw_le_p(in + 0x4, start);
+    rc = cxl_mbox_cmd(&s->mb, CXL_OP_GET_DRT, in, sizeof(in), out, &outlen);
+    if (rc != CXL_MBOX_RC_SUCCESS) {
+        return rc;
+    }
+
+    g_assert_cmpuint(outlen, >=, 8);
+    g_assert_cmpuint(out[0x0], ==, drt);
+    g_assert_cmphex(out[0x1], ==, 0);
+    *n = lduw_le_p(out + 0x2);
+    g_assert_cmpuint(*n, <=, num);
+    g_assert_cmpuint(lduw_le_p(out + 0x4), ==, start);
+    *rgt = out[0x6];
+    g_assert_cmphex(out[0x7], ==, 0);
+    g_assert_cmpuint(outlen, ==, 8 + 2 * *n);
+    for (i = 0; i < *n; i++) {
+        /* Bits[7:2] of Entry Type are reserved */
+        g_assert_cmphex(out[8 + 2 * i] & ~0x3, ==, 0);
+        e[i].type = out[8 + 2 * i];
+        e[i].target = out[8 + 2 * i + 1];
+    }
+
+    return rc;
+}
+
+/*
+ * CXL r4.0 Section 7.7.13.10: Set DRT (Opcode 5709h), Table 7-134, with
+ * the @n entries @e from @start. Returns the return code.
+ */
+static uint16_t set_drt(SwitchState *s, uint8_t drt, uint16_t start,
+                        const DRTEntry *e, uint16_t n)
+{
+    size_t inlen = 6 + 2 * n;
+    g_autofree uint8_t *in = g_malloc0(inlen);
+    size_t outlen = 0;
+    uint16_t rc;
+    int i;
+
+    in[0x0] = drt;
+    stw_le_p(in + 0x2, n);
+    stw_le_p(in + 0x4, start);
+    for (i = 0; i < n; i++) {
+        in[6 + 2 * i] = e[i].type;
+        in[6 + 2 * i + 1] = e[i].target;
+    }
+
+    rc = cxl_mbox_cmd(&s->mb, CXL_OP_SET_DRT, in, inlen, NULL, &outlen);
+    if (rc == CXL_MBOX_RC_SUCCESS) {
+        /* No output payload */
+        g_assert_cmpuint(outlen, ==, 0);
+    }
+
+    return rc;
+}
+
+/* Check that the @n entries of DRT @drt from @start are @e */
+static void check_drt(SwitchState *s, uint8_t drt, uint16_t start,
+                      const DRTEntry *e, uint16_t n)
+{
+    g_autofree DRTEntry *got = g_new0(DRTEntry, n);
+    uint16_t num;
+    uint8_t rgt;
+    int i;
+
+    g_assert_cmphex(get_drt(s, drt, start, n, got, &num, &rgt),
+                    ==, CXL_MBOX_RC_SUCCESS);
+    g_assert_cmpuint(num, ==, n);
+    for (i = 0; i < n; i++) {
+        g_assert_cmphex(got[i].type, ==, e[i].type);
+        g_assert_cmphex(got[i].target, ==, e[i].target);
+    }
+}
+
+static const DRTEntry drt_invalid[4];
+
+/*
+ * Set and get DRT entries, up to the last, 4095. A DRT entry may route to
+ * a port the switch has, DSP 0 or 1 or USP 2, and Entry Type 11b is
+ * reserved (CXL r4.0 Table 7-133). The switch has no RGT for an entry to
+ * route to. The entries are set all or none (PBR design, section 17,
+ * S10).
+ */
+static void test_pbr_drt(void)
+{
+    const DRTEntry ports[] = {
+        { DRT_PORT, 0 }, { DRT_PORT, 1 }, { DRT_PORT, 2 },
+    };
+    /* Bits[7:2] of Entry Type are reserved, and Routing Target if Invalid */
+    const DRTEntry reserved[] = { { 0xfc | DRT_PORT, 2 }, { 0xfc, 7 } };
+    const DRTEntry reserved_got[] = { { DRT_PORT, 2 }, { DRT_INVALID, 0 } };
+    const DRTEntry no_port[] = { { DRT_PORT, 1 }, { DRT_PORT, 3 } };
+    const DRTEntry type_11b[] = { { DRT_PORT, 1 }, { 0x3, 1 } };
+    const DRTEntry no_rgt[] = { { DRT_PORT, 1 }, { DRT_RGT, 0 } };
+    uint8_t in[7] = { 0 };
+    DRTEntry e[4];
+    uint16_t n;
+    uint8_t rgt;
+    SwitchState s;
+
+    switch_boot(&s, QEMU_PBR_SWITCH_FMAPI(""));
+    claim_primary(&s);
+
+    /* Every entry is Invalid, and DRT 0 has no RGT */
+    g_assert_cmphex(get_drt(&s, 0, 0, ARRAY_SIZE(e), e, &n, &rgt),
+                    ==, CXL_MBOX_RC_SUCCESS);
+    g_assert_cmpuint(n, ==, ARRAY_SIZE(e));
+    g_assert_cmphex(rgt, ==, RGT_NONE);
+    check_drt(&s, 0, 0, drt_invalid, ARRAY_SIZE(drt_invalid));
+    check_drt(&s, 0, DRT_ENTRIES - 4, drt_invalid, ARRAY_SIZE(drt_invalid));
+
+    g_assert_cmphex(set_drt(&s, 0, DRT_ENTRIES - 3, ports,
+                            ARRAY_SIZE(ports)),
+                    ==, CXL_MBOX_RC_SUCCESS);
+    check_drt(&s, 0, DRT_ENTRIES - 3, ports, ARRAY_SIZE(ports));
+    check_drt(&s, 0, DRT_ENTRIES - 4, drt_invalid, 1);
+    g_assert_cmphex(set_drt(&s, 0, 0, reserved, ARRAY_SIZE(reserved)),
+                    ==, CXL_MBOX_RC_SUCCESS);
+    check_drt(&s, 0, 0, reserved_got, ARRAY_SIZE(reserved_got));
+    /* An empty list */
+    g_assert_cmphex(set_drt(&s, 0, 0, NULL, 0), ==, CXL_MBOX_RC_SUCCESS);
+    g_assert_cmphex(get_drt(&s, 0, DRT_ENTRIES - 1, 0, e, &n, &rgt),
+                    ==, CXL_MBOX_RC_SUCCESS);
+    g_assert_cmpuint(n, ==, 0);
+
+    /* Invalid entries, alone or after valid ones, set none */
+    g_assert_cmphex(set_drt(&s, 0, 0, no_port, ARRAY_SIZE(no_port)),
+                    ==, CXL_MBOX_RC_INVALID_INPUT);
+    g_assert_cmphex(set_drt(&s, 0, 0, type_11b, ARRAY_SIZE(type_11b)),
+                    ==, CXL_MBOX_RC_INVALID_INPUT);
+    g_assert_cmphex(set_drt(&s, 0, 0, no_rgt, ARRAY_SIZE(no_rgt)),
+                    ==, CXL_MBOX_RC_INVALID_INPUT);
+    g_assert_cmphex(set_drt(&s, 0, 0, &no_rgt[1], 1),
+                    ==, CXL_MBOX_RC_INVALID_INPUT);
+    check_drt(&s, 0, 0, reserved_got, ARRAY_SIZE(reserved_got));
+
+    /* No such DRT, or entries past the end of the DRT */
+    g_assert_cmphex(get_drt(&s, 1, 0, 1, e, &n, &rgt),
+                    ==, CXL_MBOX_RC_INVALID_INPUT);
+    g_assert_cmphex(set_drt(&s, 1, 0, ports, 1),
+                    ==, CXL_MBOX_RC_INVALID_INPUT);
+    g_assert_cmphex(get_drt(&s, 0, DRT_ENTRIES - 1, 2, e, &n, &rgt),
+                    ==, CXL_MBOX_RC_INVALID_INPUT);
+    g_assert_cmphex(get_drt(&s, 0, DRT_ENTRIES, 0, e, &n, &rgt),
+                    ==, CXL_MBOX_RC_INVALID_INPUT);
+    g_assert_cmphex(set_drt(&s, 0, DRT_ENTRIES - 2, ports, 3),
+                    ==, CXL_MBOX_RC_INVALID_INPUT);
+    g_assert_cmphex(set_drt(&s, 0, DRT_ENTRIES, NULL, 0),
+                    ==, CXL_MBOX_RC_INVALID_INPUT);
+    check_drt(&s, 0, DRT_ENTRIES - 3, ports, ARRAY_SIZE(ports));
+
+    g_assert_cmphex(cxl_mbox_cmd(&s.mb, CXL_OP_GET_DRT, in, sizeof(in),
+                                 NULL, NULL),
+                    ==, CXL_MBOX_RC_INVALID_PAYLOAD_LEN);
+    /* Shorter than Number of Entries says */
+    stw_le_p(in + 0x2, 1);
+    g_assert_cmphex(cxl_mbox_cmd(&s.mb, CXL_OP_SET_DRT, in, 6, NULL, NULL),
+                    ==, CXL_MBOX_RC_INVALID_PAYLOAD_LEN);
+    g_assert_cmphex(cxl_mbox_cmd(&s.mb, CXL_OP_SET_DRT, in, 5, NULL, NULL),
+                    ==, CXL_MBOX_RC_INVALID_PAYLOAD_LEN);
+
+    switch_shutdown(&s);
+}
+
+/*
+ * Get DRT returns as many of the entries asked for as fit in a response:
+ * not a whole DRT.
+ */
+static void test_pbr_drt_payload_max(void)
+{
+    g_autofree DRTEntry *e = g_new0(DRTEntry, DRT_ENTRIES);
+    uint16_t n;
+    uint8_t rgt;
+    SwitchState s;
+
+    switch_boot(&s, QEMU_PBR_SWITCH_FMAPI(""));
+    claim_primary(&s);
+
+    g_assert_cmpuint(8 + 2 * DRT_ENTRIES, >, s.mb.payload_max);
+    g_assert_cmphex(get_drt(&s, 0, 0, DRT_ENTRIES, e, &n, &rgt),
+                    ==, CXL_MBOX_RC_SUCCESS);
+    g_assert_cmpuint(n, ==, (s.mb.payload_max - 8) / 2);
+
+    switch_shutdown(&s);
+}
+
+/*
+ * A DRT uses the RGT of its index, if there is one, and may route to its
+ * entries only. With two DRTs and one RGT of 16 entries, DRT 1 has none,
+ * which Get DRT reports as RGT FFh, not an index an RGT can have: the
+ * spec does not say what is reported for a DRT with no RGT.
+ */
+static void test_pbr_drt_rgt(void)
+{
+    const DRTEntry rgt_last[] = { { DRT_RGT, 15 } };
+    const DRTEntry rgt_past[] = { { DRT_RGT, 16 } };
+    const DRTEntry rgt_first[] = { { DRT_RGT, 0 } };
+    DRTEntry e[1];
+    uint16_t n;
+    uint8_t rgt;
+    SwitchState s;
+
+    switch_boot(&s, QEMU_PBR_SWITCH_FMAPI(",num-drts=2,num-rgts=1,"
+                                          "rgt-size=16"));
+    claim_primary(&s);
+
+    g_assert_cmphex(get_drt(&s, 0, 0, 1, e, &n, &rgt),
+                    ==, CXL_MBOX_RC_SUCCESS);
+    g_assert_cmpuint(rgt, ==, 0);
+    g_assert_cmphex(get_drt(&s, 1, 0, 1, e, &n, &rgt),
+                    ==, CXL_MBOX_RC_SUCCESS);
+    g_assert_cmphex(rgt, ==, RGT_NONE);
+
+    g_assert_cmphex(set_drt(&s, 0, 0x20, rgt_last, 1),
+                    ==, CXL_MBOX_RC_SUCCESS);
+    check_drt(&s, 0, 0x20, rgt_last, 1);
+    g_assert_cmphex(set_drt(&s, 0, 0x20, rgt_past, 1),
+                    ==, CXL_MBOX_RC_INVALID_INPUT);
+    g_assert_cmphex(set_drt(&s, 1, 0x20, rgt_first, 1),
+                    ==, CXL_MBOX_RC_INVALID_INPUT);
+    check_drt(&s, 0, 0x20, rgt_last, 1);
+    check_drt(&s, 1, 0x20, drt_invalid, 1);
+
+    switch_shutdown(&s);
+}
+
+/* Machine reset leaves every DRT entry Invalid */
+static void test_pbr_drt_reset(void)
+{
+    const DRTEntry ports[] = { { DRT_PORT, 0 }, { DRT_PORT, 2 } };
+    SwitchState s;
+
+    switch_boot(&s, QEMU_PBR_SWITCH_FMAPI(""));
+    claim_primary(&s);
+    g_assert_cmphex(set_drt(&s, 0, 0x20, ports, ARRAY_SIZE(ports)),
+                    ==, CXL_MBOX_RC_SUCCESS);
+
+    cxl_mbox_uninit(&s.mb);
+    qtest_system_reset(s.qs->qts);
+    cxl_mbox_init(&s.mb, s.qs->pcibus, SWCCI_VENDOR_ID, SWCCI_DEVICE_ID,
+                  SWCCI_BAR);
+
+    claim_primary(&s);
+    check_drt(&s, 0, 0x20, drt_invalid, ARRAY_SIZE(ports));
+
+    switch_shutdown(&s);
+}
+
+/*
+ * Migrate the switch booted with @cmdline from @src, which is shut down,
+ * to @dst.
+ */
+static void switch_migrate(SwitchState *src, SwitchState *dst,
+                           const char *cmdline)
+{
+    g_autofree char *path = NULL;
+    g_autofree char *uri = NULL;
+    g_autofree char *dst_cmdline = g_strdup_printf("%s -incoming defer",
+                                                   cmdline);
+    int fd;
+
+    fd = g_file_open_tmp("cxl-pbr-test-XXXXXX", &path, NULL);
+    g_assert(fd >= 0);
+    close(fd);
+    uri = g_strdup_printf("file:%s", path);
+
+    qtest_qmp_assert_success(src->qs->qts, "{ 'execute': 'migrate', "
+                             "'arguments': { 'uri': %s } }", uri);
+    wait_migration(src->qs->qts, "completed");
+    switch_shutdown(src);
+
+    dst->qs = qtest_pc_boot("%s", dst_cmdline);
+    qtest_qmp_assert_success(dst->qs->qts, "{ 'execute': 'migrate-incoming', "
+                             "'arguments': { 'uri': %s, "
+                             "'exit-on-error': false } }", uri);
+    wait_migration(dst->qs->qts, "completed");
+    cxl_mbox_init(&dst->mb, dst->qs->pcibus, SWCCI_VENDOR_ID,
+                  SWCCI_DEVICE_ID, SWCCI_BAR);
+
+    unlink(path);
+}
+
+#define QEMU_PBR_SWITCH_TABLES \
+    QEMU_PBR_SWITCH_FMAPI(",num-drts=2,num-rgts=1,rgt-size=16")
+
+/* The DRTs are migrated, and the destination's FM finds them as it left */
+static void test_pbr_drt_migrate(void)
+{
+    const DRTEntry drt0[] = { { DRT_RGT, 15 }, { DRT_PORT, 1 } };
+    const DRTEntry drt1[] = { { DRT_PORT, 2 } };
+    SwitchState src, dst;
+
+    switch_boot(&src, QEMU_PBR_SWITCH_TABLES);
+    claim_primary(&src);
+    g_assert_cmphex(set_drt(&src, 0, 0, drt0, ARRAY_SIZE(drt0)),
+                    ==, CXL_MBOX_RC_SUCCESS);
+    g_assert_cmphex(set_drt(&src, 1, DRT_ENTRIES - 1, drt1,
+                            ARRAY_SIZE(drt1)),
+                    ==, CXL_MBOX_RC_SUCCESS);
+
+    switch_migrate(&src, &dst, QEMU_PBR_SWITCH_TABLES);
+
+    check_pbr(&dst, SW_PID, FM_P_PID, fm_p_uuid, CXL_PBR_PID_NONE,
+              zero_uuid);
+    check_drt(&dst, 0, 0, drt0, ARRAY_SIZE(drt0));
+    check_drt(&dst, 0, 2, drt_invalid, 1);
+    check_drt(&dst, 1, DRT_ENTRIES - 2, drt_invalid, 1);
+    check_drt(&dst, 1, DRT_ENTRIES - 1, drt1, ARRAY_SIZE(drt1));
+    switch_shutdown(&dst);
+}
+
 /*
  * The ports of a PBR switch are PBR capable, the downstream ports, which
  * are 256B Flit capable, always, and the upstream port if it is 256B Flit
@@ -2864,6 +3215,12 @@ int main(int argc, char **argv)
     qtest_add_func("/cxl/pbr/pbr/fmapi/table-descs", test_pbr_table_descs);
     qtest_add_func("/cxl/pbr/pbr/fmapi/table-descs-port-drt",
                    test_pbr_table_descs_port_drt);
+    qtest_add_func("/cxl/pbr/pbr/fmapi/drt", test_pbr_drt);
+    qtest_add_func("/cxl/pbr/pbr/fmapi/drt-payload-max",
+                   test_pbr_drt_payload_max);
+    qtest_add_func("/cxl/pbr/pbr/fmapi/drt-rgt", test_pbr_drt_rgt);
+    qtest_add_func("/cxl/pbr/pbr/fmapi/drt-reset", test_pbr_drt_reset);
+    qtest_add_func("/cxl/pbr/pbr/fmapi/drt-migrate", test_pbr_drt_migrate);
     qtest_add_func("/cxl/pbr/pbr/port-state", test_pbr_port_state);
     qtest_add_func("/cxl/pbr/pbr/mailbox-no-hotplug",
                    test_pbr_mailbox_no_hotplug);

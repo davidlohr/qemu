@@ -141,6 +141,8 @@ enum {
         #define GET_PID_TARGET_LIST         0x3
         #define CONFIGURE_PID_ASSIGNMENT    0x4
         #define GET_TABLE_DESCRIPTORS       0x7
+        #define GET_DRT                     0x8
+        #define SET_DRT                     0x9
 };
 
 /* CCI Message Format CXL r3.1 Figure 7-19 */
@@ -2959,6 +2961,169 @@ static CXLRetCode cmd_pbr_get_table_descriptors(const struct cxl_cmd *cmd,
     return CXL_MBOX_SUCCESS;
 }
 
+/* CXL r4.0 Section 7.7.13.9, Table 7-131 */
+typedef struct CXLPBRGetDRTIn {
+    uint8_t drt;
+    uint8_t rsvd;
+    uint16_t num;
+    uint16_t start;
+} QEMU_PACKED CXLPBRGetDRTIn;
+QEMU_BUILD_BUG_ON(sizeof(CXLPBRGetDRTIn) != 0x6);
+
+/* CXL r4.0 Section 7.7.13.9, Table 7-132 */
+typedef struct CXLPBRGetDRTOut {
+    uint8_t drt;
+    uint8_t rsvd;
+    uint16_t num;
+    uint16_t start;
+    uint8_t rgt;
+    uint8_t rsvd2;
+    CXLPBRDRTEntry entries[];
+} QEMU_PACKED CXLPBRGetDRTOut;
+QEMU_BUILD_BUG_ON(sizeof(CXLPBRGetDRTOut) != 0x8);
+/* CXL r4.0 Section 7.7.13.9, Table 7-133 */
+QEMU_BUILD_BUG_ON(sizeof(CXLPBRDRTEntry) != 0x2);
+
+/* CXL r4.0 Section 7.7.13.10, Table 7-134 */
+typedef struct CXLPBRSetDRTIn {
+    uint8_t drt;
+    uint8_t rsvd;
+    uint16_t num;
+    uint16_t start;
+    CXLPBRDRTEntry entries[];
+} QEMU_PACKED CXLPBRSetDRTIn;
+QEMU_BUILD_BUG_ON(sizeof(CXLPBRSetDRTIn) != 0x6);
+
+/*
+ * Whether @num entries from @start are in a table of @size entries. A
+ * Start Entry past the end is not, even for no entry, as no Start Index
+ * past the end is for Get PID Target List.
+ */
+static bool cxl_pbr_entries_valid(uint32_t start, uint32_t num,
+                                  uint32_t size)
+{
+    return start < size && start + num <= size;
+}
+
+/*
+ * CXL r4.0 Section 7.7.13.9: Get DRT (Opcode 5708h)
+ *
+ * The entries asked for, from Start Entry, that fit in a response.
+ */
+static CXLRetCode cmd_pbr_get_drt(const struct cxl_cmd *cmd,
+                                  uint8_t *payload_in, size_t len_in,
+                                  uint8_t *payload_out, size_t *len_out,
+                                  CXLCCI *cci)
+{
+    CXLPBRGetDRTIn *in = (void *)payload_in;
+    CXLPBRGetDRTOut *out = (void *)payload_out;
+    CXLPBRSwitch *s = cxl_pbr_switch_from_cci(cci);
+    size_t max = (cci->payload_max - sizeof(*out)) / sizeof(out->entries[0]);
+    uint16_t start, num;
+
+    if (!s) {
+        return CXL_MBOX_UNSUPPORTED;
+    }
+
+    num = lduw_le_p(&in->num);
+    start = lduw_le_p(&in->start);
+    if (in->drt >= s->num_drts ||
+        !cxl_pbr_entries_valid(start, num, CXL_PBR_DRT_ENTRIES)) {
+        return CXL_MBOX_INVALID_INPUT;
+    }
+    num = MIN(num, max);
+
+    out->drt = in->drt;
+    out->rsvd = 0;
+    stw_le_p(&out->num, num);
+    stw_le_p(&out->start, start);
+    /*
+     * The spec does not say what Associated RGT Index is for a DRT with
+     * no RGT: it is CXL_PBR_RGT_NONE, FFh, which is not the index of any
+     * RGT, as Number of RGTs is at most FFh (Table 7-114).
+     */
+    out->rgt = cxl_pbr_switch_drt_rgt(s, in->drt);
+    out->rsvd2 = 0;
+    memcpy(out->entries, cxl_pbr_switch_drt(s, in->drt) + start,
+           num * sizeof(out->entries[0]));
+    *len_out = sizeof(*out) + num * sizeof(out->entries[0]);
+
+    return CXL_MBOX_SUCCESS;
+}
+
+/*
+ * CXL r4.0 Section 7.7.13.10: Set DRT (Opcode 5709h)
+ *
+ * An entry may route to a physical port the switch has, or to an entry of
+ * the RGT the DRT uses. Entry Type 11b is reserved. The entries are set
+ * either all or, if any is invalid, none: the spec does not say (PBR
+ * design, section 17, S10). The routing tables are only stored: QEMU does
+ * not route by them.
+ */
+static CXLRetCode cmd_pbr_set_drt(const struct cxl_cmd *cmd,
+                                  uint8_t *payload_in, size_t len_in,
+                                  uint8_t *payload_out, size_t *len_out,
+                                  CXLCCI *cci)
+{
+    CXLPBRSetDRTIn *in = (void *)payload_in;
+    CXLPBRSwitch *s = cxl_pbr_switch_from_cci(cci);
+    CXLPBRDRTEntry *drt;
+    uint16_t start, num;
+    uint8_t rgt;
+    int i;
+
+    if (!s) {
+        return CXL_MBOX_UNSUPPORTED;
+    }
+    if (len_in < sizeof(*in)) {
+        return CXL_MBOX_INVALID_PAYLOAD_LENGTH;
+    }
+    num = lduw_le_p(&in->num);
+    if (len_in != sizeof(*in) + num * sizeof(in->entries[0])) {
+        return CXL_MBOX_INVALID_PAYLOAD_LENGTH;
+    }
+
+    start = lduw_le_p(&in->start);
+    if (in->drt >= s->num_drts ||
+        !cxl_pbr_entries_valid(start, num, CXL_PBR_DRT_ENTRIES)) {
+        return CXL_MBOX_INVALID_INPUT;
+    }
+
+    rgt = cxl_pbr_switch_drt_rgt(s, in->drt);
+    for (i = 0; i < num; i++) {
+        const CXLPBRDRTEntry *e = &in->entries[i];
+
+        /* Bits[7:2] of Entry Type are reserved */
+        switch (e->type & 0x3) {
+        case CXL_PBR_DRT_INVALID:
+            break;
+        case CXL_PBR_DRT_PORT:
+            if (s->port_role[e->target] == CXL_PBR_PORT_UNUSED) {
+                return CXL_MBOX_INVALID_INPUT;
+            }
+            break;
+        case CXL_PBR_DRT_RGT:
+            if (rgt == CXL_PBR_RGT_NONE || e->target >= s->rgt_size) {
+                return CXL_MBOX_INVALID_INPUT;
+            }
+            break;
+        default:
+            return CXL_MBOX_INVALID_INPUT;
+        }
+    }
+
+    drt = cxl_pbr_switch_drt(s, in->drt) + start;
+    for (i = 0; i < num; i++) {
+        drt[i].type = in->entries[i].type & 0x3;
+        /* Routing Target is reserved for an Invalid entry */
+        drt[i].target = drt[i].type == CXL_PBR_DRT_INVALID ?
+            0 : in->entries[i].target;
+    }
+
+    *len_out = 0;
+    return CXL_MBOX_SUCCESS;
+}
+
 /* CXL r3.1 Section 8.2.9.9.1.1: Identify Memory Device (Opcode 4000h) */
 static CXLRetCode cmd_identify_memory_device(const struct cxl_cmd *cmd,
                                              uint8_t *payload_in,
@@ -5383,6 +5548,8 @@ static const struct cxl_cmd cxl_cmd_set_pbr_switch[256][256] = {
     [PBR_SWITCH][GET_TABLE_DESCRIPTORS] = {
         "PBR_SWITCH_GET_TABLE_DESCRIPTORS",
         cmd_pbr_get_table_descriptors, 4, 0 },
+    [PBR_SWITCH][GET_DRT] = { "PBR_SWITCH_GET_DRT", cmd_pbr_get_drt, 6, 0 },
+    [PBR_SWITCH][SET_DRT] = { "PBR_SWITCH_SET_DRT", cmd_pbr_set_drt, ~0, 0 },
 };
 
 static const struct cxl_cmd cxl_cmd_set_fm_dcd[256][256] = {
