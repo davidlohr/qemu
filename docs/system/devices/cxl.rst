@@ -532,10 +532,66 @@ a Type 3 device below it, must first claim the switch when it is a PBR
 switch. The Type 3 devices below the switch are not PBR components:
 their own CCIs are not gated.
 
+PBR switch commands
+~~~~~~~~~~~~~~~~~~~
+The PBR Switch Command Set (opcodes 57xxh, CXL r4.0 Section 7.7.13) is
+mandatory on the MCTP-based CCIs of a PBR switch and prohibited on its
+Switch Host Mailbox (CXL r4.0 Table 8-397). QEMU has no MCTP-based CCI
+for a switch, so for testing, ``x-mailbox-fmapi=on`` on cxl-pbr-switch
+puts the command set on its Switch Mailbox CCI, against Table 8-397.
+Without it, as on an HBR switch, the commands are Unsupported. Like any
+command other than the five above, they are accepted from the primary
+FM only, and listed in the Command Effects Log to it only.
+
+The properties of cxl-pbr-switch describe what the commands report:
+
+* ``num-drts``, the number of DPID Routing Tables, 1 to 16, default 1;
+* ``num-rgts``, the number of Routing Group Tables, 0 to 16, default 0;
+* ``rgt-size``, the entries of an RGT, a power of 2 up to 256, default
+  256;
+* ``host-pids``, the number of PIDs the Host Edge Port may be assigned,
+  1 to 8, default 1.
+
+For instance::
+
+  -device cxl-pbr-switch,id=pbr0,sn=0x5000,num-drts=2,num-rgts=1,rgt-size=16,x-mailbox-fmapi=on \
+
+The commands implemented are:
+
+* Identify PBR Switch reports the numbers of DRTs and RGTs, no GAE, and,
+  if the switch has RGTs, the Random dynamic routing mode as supported.
+* Get PID Target List lists the targets to which the FM may assign
+  PIDs: the edge ports of the switch, in ascending physical port order,
+  with their Target ID. The upstream port is the Host Edge Port of VCS
+  0, and the downstream ports are Downstream Edge Ports. The switch's
+  own PID is not a target. A Host Edge Port with more than one PID is
+  listed once per PID, with the same Target ID and its Instance ID, and
+  Start Index and the numbers of targets count these entries.
+* Configure PID Assignment assigns PIDs to targets or clears them. A
+  Downstream Edge Port has one PID and the Host Edge Port ``host-pids``,
+  each unique within the switch: Invalid Input is returned for a PID
+  that another target, or instance, has, for FFFh, for the PID of the
+  switch, and for a target or instance that does not exist. The
+  assignments of a request are made in order, and either all of them
+  or, if one is invalid, none. Claim Ownership does not assign the
+  switch the PID of a target either.
+
+The targets are found when the machine is built, from the ports that
+name the switch. Two ports of a PBR switch with the same physical port
+number are an error. Get Physical Port State reports the downstream
+ports of a PBR switch as PBR capable, and its upstream port too when it
+is 256B Flit capable (``x-256b-flit=on``), as PBR Flit mode relies on
+PCIe Flit mode.
+
+The PIDs of the targets are cleared on machine reset, with the PID and
+the FM registrations of the switch, and are migrated with them.
+
 Not modeled yet:
 
-* The PBR switch commands (opcodes 57xxh), PBR links between switches,
-  routing tables, Fabric Crawl Out and GFDs.
+* The routing table commands (opcodes 5707h to 570Bh), PBR links
+  between switches and Get PBR Link Partner Info, PID bindings, Fabric
+  Crawl Out, GAEs and GFDs.
+* Fabric ports, and so PIDs shared by fabric ports.
 * A PBR switch with more than one VCS, or with none visible to a host.
 
 Deprecations
