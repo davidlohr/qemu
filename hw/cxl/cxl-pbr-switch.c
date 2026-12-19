@@ -251,6 +251,44 @@ CXLPBRVdsp *cxl_pbr_switch_vusp_vdsp(CXLPBRSwitch *s, uint8_t vcs_id,
     return NULL;
 }
 
+/*
+ * The Downstream ES VCS of the switch whose upstream port, a vUSP, is
+ * @usp, if the FM has bound it to a PID, with the latency and bandwidth
+ * of its path to the Host ES VCS. NULL otherwise.
+ */
+const CXLPBRVCS *cxl_pbr_switch_bound_vcs(const CXLPBRSwitch *s,
+                                          const PCIDevice *usp)
+{
+    int id = cxl_pbr_switch_usp_vcs(s, usp);
+
+    if (id < 0 || !s->vcs[id].downstream_es ||
+        s->vcs[id].bind_pid == CXL_PBR_PID_NONE) {
+        return NULL;
+    }
+
+    return &s->vcs[id];
+}
+
+/*
+ * The binding of the Downstream ES VCS @vcs_id of the switch changed, and
+ * with it the latency and bandwidth that the CDAT of its vUSP reports
+ * (CXL r4.0 Section 7.7.12.4.1): the CDAT is built again when next read,
+ * unless it is the one loaded from a file.
+ */
+void cxl_pbr_switch_vcs_path_changed(CXLPBRSwitch *s, uint8_t vcs_id)
+{
+    PCIDevice *usp = s->vcs[vcs_id].usp;
+    CDATObject *cdat;
+
+    if (!usp || !s->vcs[vcs_id].downstream_es) {
+        return;
+    }
+    cdat = &CXL_USP(usp)->cxl_cstate.cdat;
+    if (!cdat->filename) {
+        cdat->to_update = true;
+    }
+}
+
 /* Whether a Fabric Port of the switch has been assigned @pid */
 bool cxl_pbr_switch_fport_has_pid(const CXLPBRSwitch *s, uint16_t pid)
 {
@@ -575,6 +613,9 @@ static void cxl_pbr_switch_reset_bindings(CXLPBRSwitch *s)
     int i;
 
     for (i = 0; i < CXL_PBR_MAX_VCS; i++) {
+        if (s->vcs[i].bind_pid != CXL_PBR_PID_NONE) {
+            cxl_pbr_switch_vcs_path_changed(s, i);
+        }
         s->vcs[i].bind_pid = CXL_PBR_PID_NONE;
         s->vcs[i].lat_base = 0;
         s->vcs[i].lat = 0;
@@ -1169,6 +1210,8 @@ static int cxl_pbr_switch_bindings_post_load(void *opaque, int version_id)
             !s->vcs[i].usp || !s->vcs[i].downstream_es) {
             return -EINVAL;
         }
+        /* The CDAT of its vUSP reports the path of the binding */
+        cxl_pbr_switch_vcs_path_changed(s, i);
     }
     for (i = 0; i < s->num_vdsp; i++) {
         if (s->vdsp[i].bind_pid != CXL_PBR_PID_NONE &&

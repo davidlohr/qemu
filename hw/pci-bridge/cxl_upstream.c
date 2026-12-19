@@ -198,6 +198,83 @@ enum {
     CXL_USP_CDAT_NUM_ENTRIES
 };
 
+/*
+ * The largest SSLBE entry QEMU gives, as FFFFh may have a meaning of its
+ * own in ACPI HMAT and the CDAT specification, which CXL r4.0 does not
+ * give
+ */
+#define CXL_USP_SSLBE_MAX 0xfffe
+
+/* @a * @b, or UINT64_MAX if it does not fit */
+static uint64_t mul_sat(uint64_t a, uint64_t b)
+{
+    uint64_t r;
+
+    return umul64_overflow(a, b, &r) ? UINT64_MAX : r;
+}
+
+/*
+ * Encode the latency @ps, in picoseconds, as an SSLBIS Entry Base Unit
+ * in *@base and an entry in *@entry, keeping @min_base when an entry can
+ * hold it with it, and rounding up. A latency too long for any entry is
+ * the longest that an entry gives.
+ */
+static void encode_latency(uint64_t ps, uint64_t min_base, uint64_t *base,
+                           uint16_t *entry)
+{
+    uint64_t b = ps / CXL_USP_SSLBE_MAX + !!(ps % CXL_USP_SSLBE_MAX);
+
+    b = MAX(b, min_base);
+    if (b > UINT64_MAX / CXL_USP_SSLBE_MAX) {
+        *base = UINT64_MAX / CXL_USP_SSLBE_MAX;
+        *entry = CXL_USP_SSLBE_MAX;
+        return;
+    }
+    *base = b;
+    *entry = ps / b + !!(ps % b);
+}
+
+/*
+ * The latency and bandwidth of the upstream port @us, from any of its
+ * ports to any other, as SSLBIS Entry Base Units and entries: 150 ns and
+ * 16 GB/s, for a switch with nothing else to give them. The upstream
+ * port of a Downstream ES VCS of a PBR switch, once the FM binds it,
+ * adds the latency of the path to the Host ES VCS to its own, and takes
+ * the lesser of its bandwidth and that of the path (CXL r4.0 Section
+ * 7.7.12.4.1). Configure PID Binding gives them as in ACPI HMAT; an entry
+ * of 0 is taken as no value given, which then has no effect (PBR design,
+ * section 8.8: the spec does not say).
+ */
+static void usp_latency_bandwidth(CXLUpstreamPort *us, uint64_t *lat_base,
+                                  uint16_t *lat, uint64_t *bw_base,
+                                  uint16_t *bw)
+{
+    const CXLPBRVCS *vcs;
+    uint64_t ps;
+
+    *lat_base = 10000;
+    *lat = 15;
+    *bw_base = 1024;
+    *bw = 16;
+
+    vcs = us->pbr ? cxl_pbr_switch_bound_vcs(us->pbr, PCI_DEVICE(us)) : NULL;
+    if (!vcs) {
+        return;
+    }
+    if (vcs->lat_base && vcs->lat) {
+        if (uadd64_overflow(*lat_base * *lat,
+                            mul_sat(vcs->lat_base, vcs->lat), &ps)) {
+            ps = UINT64_MAX;
+        }
+        encode_latency(ps, *lat_base, lat_base, lat);
+    }
+    if (vcs->bw_base && vcs->bw &&
+        mul_sat(vcs->bw_base, vcs->bw) < *bw_base * *bw) {
+        *bw_base = vcs->bw_base;
+        *bw = vcs->bw;
+    }
+}
+
 static int build_cdat_table(CDATSubHeader ***cdat_table, void *priv)
 {
     CDATSslbis *sslbis_latency;
@@ -207,6 +284,8 @@ static int build_cdat_table(CDATSubHeader ***cdat_table, void *priv)
     int devfn, sslbis_size, i;
     int count = 0;
     uint16_t port_ids[256];
+    uint64_t lat_base, bw_base;
+    uint16_t lat, bw;
 
     for (devfn = 0; devfn < ARRAY_SIZE(bus->devices); devfn++) {
         PCIDevice *d = bus->devices[devfn];
@@ -234,6 +313,8 @@ static int build_cdat_table(CDATSubHeader ***cdat_table, void *priv)
         return 0;
     }
 
+    usp_latency_bandwidth(us, &lat_base, &lat, &bw_base, &bw);
+
     sslbis_size = sizeof(CDATSslbis) + sizeof(*sslbis_latency->sslbe) * count;
     sslbis_latency = g_malloc(sslbis_size);
     *sslbis_latency = (CDATSslbis) {
@@ -243,7 +324,7 @@ static int build_cdat_table(CDATSubHeader ***cdat_table, void *priv)
                 .length = sslbis_size,
             },
             .data_type = HMAT_LB_DATA_TYPE_ACCESS_LATENCY,
-            .entry_base_unit = 10000,
+            .entry_base_unit = lat_base,
         },
     };
 
@@ -251,7 +332,7 @@ static int build_cdat_table(CDATSubHeader ***cdat_table, void *priv)
         sslbis_latency->sslbe[i] = (CDATSslbe) {
             .port_x_id = CDAT_PORT_ID_USP,
             .port_y_id = port_ids[i],
-            .latency_bandwidth = 15, /* 150ns */
+            .latency_bandwidth = lat,
         };
     }
 
@@ -263,7 +344,7 @@ static int build_cdat_table(CDATSubHeader ***cdat_table, void *priv)
                 .length = sslbis_size,
             },
             .data_type = HMAT_LB_DATA_TYPE_ACCESS_BANDWIDTH,
-            .entry_base_unit = 1024,
+            .entry_base_unit = bw_base,
         },
     };
 
@@ -271,7 +352,7 @@ static int build_cdat_table(CDATSubHeader ***cdat_table, void *priv)
         sslbis_bandwidth->sslbe[i] = (CDATSslbe) {
             .port_x_id = CDAT_PORT_ID_USP,
             .port_y_id = port_ids[i],
-            .latency_bandwidth = 16, /* 16 GB/s */
+            .latency_bandwidth = bw,
         };
     }
 

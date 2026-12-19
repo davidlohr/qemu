@@ -4064,6 +4064,7 @@ static CXLRetCode cmd_pbr_configure_pid_binding(const struct cxl_cmd *cmd,
         vcs->lat = lduw_le_p(&in->lat);
         vcs->bw_base = ldq_le_p(&in->bw_base);
         vcs->bw = lduw_le_p(&in->bw);
+        cxl_pbr_switch_vcs_path_changed(s, in->vcs);
     } else {
         /* Latency and bandwidth are reserved for a Host ES VCS */
         vdsp = cxl_pbr_switch_vdsp(s, in->vcs, in->vppb);

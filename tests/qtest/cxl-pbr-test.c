@@ -6047,6 +6047,160 @@ static void test_pbr_bind_reset(void)
     switch_shutdown(&s);
 }
 
+/* ACPI HMAT Data Types of an SSLBIS */
+#define HMAT_ACCESS_LATENCY             0
+#define HMAT_ACCESS_BANDWIDTH           3
+
+/* The SSLBIS that QEMU builds for an upstream port: 150 ns, 16 GB/s */
+#define USP_LATENCY_BASE                10000
+#define USP_LATENCY                     15
+#define USP_BW_BASE                     1024
+#define USP_BW                          16
+
+/*
+ * Find the SSLBIS of @data_type in the CDAT @cdat of @total bytes, and
+ * return its Entry Base Unit in *@base and the value of its entries,
+ * which are all the same for an upstream port QEMU builds, in *@entry.
+ * Returns the CDAT Sequence.
+ */
+static uint32_t cdat_sslbis(const uint8_t *cdat, uint64_t total,
+                            uint8_t data_type, uint64_t *base,
+                            uint16_t *entry)
+{
+    /* CDAT header: Sequence at 0Ch; structures after its 16 bytes */
+    uint64_t pos = 0x10;
+    bool found = false;
+
+    while (pos < total) {
+        const uint8_t *h = cdat + pos;
+        uint16_t len = lduw_le_p(h + 0x2);
+        uint16_t i;
+
+        g_assert_cmpuint(len, >=, 4);
+        /* SSLBIS: Type 5, a 16-byte header, 8-byte SSLBEs */
+        if (h[0] == 5 && h[0x4] == data_type) {
+            g_assert_false(found);
+            found = true;
+            g_assert_cmpuint(len, >, 0x10);
+            g_assert_cmpuint((len - 0x10) % 8, ==, 0);
+            *base = ldq_le_p(h + 0x8);
+            *entry = lduw_le_p(h + 0x10 + 0x4);
+            for (i = 0x10; i < len; i += 8) {
+                g_assert_cmpuint(lduw_le_p(h + i + 0x4), ==, *entry);
+            }
+        }
+        pos += len;
+    }
+    g_assert_true(found);
+
+    return ldl_le_p(cdat + 0xc);
+}
+
+/*
+ * Check the latency and bandwidth of the CDAT of the vUSP that @s reads
+ * as Read CDAT for the switch itself returns it: @lat_ps picoseconds,
+ * rounded up to the Entry Base Unit, and @bw_base and @bw. Returns the
+ * CDAT Sequence.
+ */
+static uint32_t check_vusp_cdat(SwitchState *s, uint64_t lat_ps,
+                                uint64_t bw_base, uint16_t bw)
+{
+    g_autofree uint8_t *cdat = NULL;
+    uint64_t total, base;
+    uint16_t entry;
+    uint32_t seq;
+
+    cdat = read_check_cdat(s, CDAT_DIRECT, CXL_PBR_PID_NONE, &total);
+    seq = cdat_sslbis(cdat, total, HMAT_ACCESS_LATENCY, &base, &entry);
+    g_assert_cmpuint(entry, >, 0);
+    g_assert_cmpuint(entry, <=, 0xfffe);
+    g_assert_cmpuint(base * entry, >=, lat_ps);
+    g_assert_cmpuint(base * entry - lat_ps, <, base);
+    g_assert_cmpuint(cdat_sslbis(cdat, total, HMAT_ACCESS_BANDWIDTH, &base,
+                                 &entry), ==, seq);
+    g_assert_cmpuint(base * entry, ==, bw_base * bw);
+
+    return seq;
+}
+
+/*
+ * The Downstream ES reports, in the CDAT of its vUSP, its own latency
+ * plus that of the path that Configure PID Binding gives, and the lesser
+ * of its bandwidth and that of the path (CXL r4.0 Section 7.7.12.4.1).
+ * The CDAT Sequence is incremented when they change. The host reads it
+ * from the DOE of the vUSP, and the FM with Read CDAT, on the CCI of the
+ * vUSP or on that of the switch.
+ */
+static void test_pbr_bind_cdat(void)
+{
+    const uint64_t usp_lat = USP_LATENCY * USP_LATENCY_BASE;
+    const PIDBinding path = { PID_A, 1000, 50, 1024, 8 };
+    const PIDBinding fine = { PID_A, 1, 2, 3, 4 };
+    const PIDBinding wide = { PID_A, 1, 1, 1024, 32 };
+    const PIDBinding huge = { PID_A, UINT64_MAX, 0xffff, 1, 1 };
+    const PIDBinding none = { PID_A, 0, 0, 0, 0 };
+    SwitchState s, r, v;
+    uint32_t seq;
+
+    ds_es_setup(&s, &r);
+    v.qs = s.qs;
+    v.via = NULL;
+    v.nvia = 0;
+    cxl_mbox_init_at(&v.mb, v.qs->pcibus, SWCCI2_DEVFN, SWCCI_BAR);
+
+    seq = check_vusp_cdat(&v, usp_lat, USP_BW_BASE, USP_BW);
+    g_assert_cmpuint(check_vusp_cdat(&r, usp_lat, USP_BW_BASE, USP_BW),
+                     ==, seq);
+
+    /* 150 ns + 50 ns; 8 GB/s, less than 16 GB/s */
+    g_assert_cmphex(bind_pid(&r, PID_BIND, 0, 0, &path),
+                    ==, CXL_MBOX_RC_SUCCESS);
+    g_assert_cmpuint(check_vusp_cdat(&v, usp_lat + 50000, 1024, 8),
+                     ==, seq + 1);
+    g_assert_cmpuint(check_vusp_cdat(&r, usp_lat + 50000, 1024, 8),
+                     ==, seq + 1);
+
+    /* 150 ns + 2 ps, rounded up; 12 MB/s */
+    g_assert_cmphex(bind_pid(&r, PID_BIND, 0, 0, &fine),
+                    ==, CXL_MBOX_RC_SUCCESS);
+    g_assert_cmpuint(check_vusp_cdat(&v, usp_lat + 2, 3, 4), ==, seq + 2);
+
+    /* A path wider than the switch leaves its bandwidth */
+    g_assert_cmphex(bind_pid(&r, PID_BIND, 0, 0, &wide),
+                    ==, CXL_MBOX_RC_SUCCESS);
+    g_assert_cmpuint(check_vusp_cdat(&v, usp_lat + 1, USP_BW_BASE, USP_BW),
+                     ==, seq + 3);
+
+    /*
+     * A latency too long for an entry is the longest an entry gives. 0 is
+     * taken as no value given (PBR design, section 8.8).
+     */
+    g_assert_cmphex(bind_pid(&r, PID_BIND, 0, 0, &huge),
+                    ==, CXL_MBOX_RC_SUCCESS);
+    g_assert_cmpuint(check_vusp_cdat(&v, UINT64_MAX - UINT64_MAX % 0xfffe,
+                                     1, 1), ==, seq + 4);
+    g_assert_cmphex(bind_pid(&r, PID_BIND, 0, 0, &none),
+                    ==, CXL_MBOX_RC_SUCCESS);
+    g_assert_cmpuint(check_vusp_cdat(&v, usp_lat, USP_BW_BASE, USP_BW),
+                     ==, seq + 5);
+
+    /* Machine reset unbinds the VCS */
+    g_assert_cmphex(bind_pid(&r, PID_BIND, 0, 0, &path),
+                    ==, CXL_MBOX_RC_SUCCESS);
+    cxl_mbox_uninit(&v.mb);
+    cxl_mbox_uninit(&s.mb);
+    qtest_system_reset(s.qs->qts);
+    cxl_mbox_init_at(&s.mb, s.qs->pcibus, SWCCI0_DEVFN, SWCCI_BAR);
+    cxl_mbox_init_at(&v.mb, v.qs->pcibus, SWCCI2_DEVFN, SWCCI_BAR);
+    claim_primary(&s);
+    r = SWITCH_VIA(&s, to_pbr2);
+    claim_remote(&r, SW_PID2);
+    check_vusp_cdat(&v, usp_lat, USP_BW_BASE, USP_BW);
+    cxl_mbox_uninit(&v.mb);
+
+    switch_shutdown(&s);
+}
+
 /* The bindings are migrated */
 static void test_pbr_bind_migrate(void)
 {
@@ -6066,6 +6220,8 @@ static void test_pbr_bind_migrate(void)
     check_pid_binding(&r, 0, 0, &ds);
     check_bound_vppbs(&dst, 3);
     check_bound_vppbs(&r, 2);
+    /* The CDAT of the vUSP has the latency and bandwidth of the path */
+    check_vusp_cdat(&r, USP_LATENCY * USP_LATENCY_BASE + 50000, 1024, 8);
 
     switch_shutdown(&dst);
 }
@@ -6824,6 +6980,7 @@ int main(int argc, char **argv)
     qtest_add_func("/cxl/pbr/bind/invalid", test_pbr_bind_invalid);
     qtest_add_func("/cxl/pbr/bind/reset", test_pbr_bind_reset);
     qtest_add_func("/cxl/pbr/bind/migrate", test_pbr_bind_migrate);
+    qtest_add_func("/cxl/pbr/bind/cdat", test_pbr_bind_cdat);
 
     return g_test_run();
 }

@@ -388,6 +388,9 @@ CXLPBRVdsp *cxl_pbr_switch_vusp_vdsp(CXLPBRSwitch *s, uint8_t vcs_id,
 bool cxl_pbr_switch_fport_has_pid(const CXLPBRSwitch *s, uint16_t pid);
 bool cxl_pbr_switch_usp_has_pid(const CXLPBRSwitch *s, uint8_t vcs_id,
                                 uint16_t pid);
+const CXLPBRVCS *cxl_pbr_switch_bound_vcs(const CXLPBRSwitch *s,
+                                          const PCIDevice *usp);
+void cxl_pbr_switch_vcs_path_changed(CXLPBRSwitch *s, uint8_t vcs_id);
 PCIDevice *cxl_pbr_switch_edge_port(const CXLPBRSwitch *s, uint8_t port);
 void cxl_pbr_switch_del_usp(CXLPBRSwitch *s, PCIDevice *usp);
 bool cxl_pbr_switch_add_link(CXLPBRSwitch *s, CXLPBRLink *link,
