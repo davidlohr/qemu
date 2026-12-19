@@ -129,6 +129,8 @@
 #define CXL_OP_GET_PBR_LINK_PARTNER     0x5702
 #define CXL_OP_GET_PID_TARGET_LIST      0x5703
 #define CXL_OP_CONFIGURE_PID_ASSIGNMENT 0x5704
+#define CXL_OP_GET_PID_BINDING          0x5705
+#define CXL_OP_CONFIGURE_PID_BINDING    0x5706
 #define CXL_OP_GET_TABLE_DESCRIPTORS    0x5707
 #define CXL_OP_GET_DRT                  0x5708
 #define CXL_OP_SET_DRT                  0x5709
@@ -475,6 +477,17 @@ static const uint16_t pbr_switch_ops[] = {
     CXL_OP_SET_DRT,
 };
 
+/*
+ * The commands of the PBR Switch Command Set on PID bindings, with the
+ * Background Operation Command Effect (CXL r4.0 Sections 7.7.13.6 and
+ * 7.7.13.7, Table 8-254)
+ */
+static const uint16_t pbr_switch_bind_ops[] = {
+    CXL_OP_GET_PID_BINDING,
+    CXL_OP_CONFIGURE_PID_BINDING,
+};
+#define CEL_EFFECT_BACKGROUND_OPERATION 0x40
+
 /* The commands of the PBR Switch Command Set a switch has with RGTs */
 static const uint16_t pbr_switch_rgt_ops[] = {
     CXL_OP_GET_RGT,
@@ -499,6 +512,11 @@ static void test_hbr_no_pbr_switch_commands(const void *data)
     }
     for (i = 0; i < ARRAY_SIZE(pbr_switch_rgt_ops); i++) {
         g_assert_cmphex(cxl_mbox_cmd(&s.mb, pbr_switch_rgt_ops[i], NULL, 0,
+                                     NULL, NULL),
+                        ==, CXL_MBOX_RC_UNSUPPORTED);
+    }
+    for (i = 0; i < ARRAY_SIZE(pbr_switch_bind_ops); i++) {
+        g_assert_cmphex(cxl_mbox_cmd(&s.mb, pbr_switch_bind_ops[i], NULL, 0,
                                      NULL, NULL),
                         ==, CXL_MBOX_RC_UNSUPPORTED);
     }
@@ -1903,6 +1921,13 @@ static void test_pbr_fmapi_off(void)
                         ==, CXL_MBOX_RC_UNSUPPORTED);
         g_assert_cmpint(cel_effect(cel, size, pbr_switch_ops[i]), ==, -1);
     }
+    for (i = 0; i < ARRAY_SIZE(pbr_switch_bind_ops); i++) {
+        g_assert_cmphex(cxl_mbox_cmd(&s.mb, pbr_switch_bind_ops[i], NULL, 0,
+                                     NULL, NULL),
+                        ==, CXL_MBOX_RC_UNSUPPORTED);
+        g_assert_cmpint(cel_effect(cel, size, pbr_switch_bind_ops[i]),
+                        ==, -1);
+    }
 
     switch_shutdown(&s);
 }
@@ -1910,7 +1935,9 @@ static void test_pbr_fmapi_off(void)
 /*
  * With x-mailbox-fmapi, the PBR Switch Command Set is accepted only from
  * the primary FM (CXL r4.0 Section 7.7.12.2), and only it sees it in the
- * CEL, each command with no Command Effect (Section 7.7.13).
+ * CEL, each command with no Command Effect (Section 7.7.13), but for Get
+ * PID Binding and Configure PID Binding, with the Background Operation
+ * one (Sections 7.7.13.6 and 7.7.13.7).
  */
 static void test_pbr_fmapi_gate(void)
 {
@@ -1930,6 +1957,13 @@ static void test_pbr_fmapi_gate(void)
                         ==, CXL_MBOX_RC_UNSUPPORTED);
         g_assert_cmpint(cel_effect(cel, size, pbr_switch_ops[i]), ==, -1);
     }
+    for (i = 0; i < ARRAY_SIZE(pbr_switch_bind_ops); i++) {
+        g_assert_cmphex(cxl_mbox_cmd(&s.mb, pbr_switch_bind_ops[i], NULL, 0,
+                                     NULL, NULL),
+                        ==, CXL_MBOX_RC_UNSUPPORTED);
+        g_assert_cmpint(cel_effect(cel, size, pbr_switch_bind_ops[i]),
+                        ==, -1);
+    }
 
     claim_primary(&s);
 
@@ -1937,6 +1971,10 @@ static void test_pbr_fmapi_gate(void)
     for (i = 0; i < ARRAY_SIZE(pbr_switch_ops); i++) {
         g_assert_cmpint(cel_effect(full, full_size, pbr_switch_ops[i]),
                         ==, 0);
+    }
+    for (i = 0; i < ARRAY_SIZE(pbr_switch_bind_ops); i++) {
+        g_assert_cmpint(cel_effect(full, full_size, pbr_switch_bind_ops[i]),
+                        ==, CEL_EFFECT_BACKGROUND_OPERATION);
     }
 
     switch_shutdown(&s);
@@ -3050,12 +3088,13 @@ static void switch_migrate(SwitchState *src, SwitchState *dst,
     g_autofree char *uri = NULL;
     g_autofree char *dst_cmdline = g_strdup_printf("%s -incoming defer",
                                                    cmdline);
-    int fd;
+    int fd, devfn;
 
     fd = g_file_open_tmp("cxl-pbr-test-XXXXXX", &path, NULL);
     g_assert(fd >= 0);
     close(fd);
     uri = g_strdup_printf("file:%s", path);
+    devfn = src->mb.dev->devfn;
 
     qtest_qmp_assert_success(src->qs->qts, "{ 'execute': 'migrate', "
                              "'arguments': { 'uri': %s } }", uri);
@@ -3067,8 +3106,8 @@ static void switch_migrate(SwitchState *src, SwitchState *dst,
                              "'arguments': { 'uri': %s, "
                              "'exit-on-error': false } }", uri);
     wait_migration(dst->qs->qts, "completed");
-    cxl_mbox_init(&dst->mb, dst->qs->pcibus, SWCCI_VENDOR_ID,
-                  SWCCI_DEVICE_ID, SWCCI_BAR);
+    /* The Switch Mailbox CCI of the switch, at the same address */
+    cxl_mbox_init_at(&dst->mb, dst->qs->pcibus, devfn, SWCCI_BAR);
 
     unlink(path);
 }
@@ -5688,6 +5727,327 @@ static void test_pbr_ds_es_unplug(void)
     switch_shutdown(&s);
 }
 
+/* CXL r4.0 Section 7.7.13.7, Table 7-127: Operation */
+#define PID_BIND                        0x0
+#define PID_UNBIND                      0x1
+
+/* The vDSP, dsp1, is vPPB 2 of VCS 0 of pbr0, after the USP and dsp0 */
+#define PBR0_VDSP_VPPB                  2
+
+/* PIDs for the Downstream Edge Ports of pbr0 and pbr2 */
+#define PID_D                           0x023
+#define PID_E                           0x024
+
+typedef struct PIDBinding {
+    uint16_t pid;
+    uint64_t lat_base;
+    uint16_t lat;
+    uint64_t bw_base;
+    uint16_t bw;
+} PIDBinding;
+
+static const PIDBinding unbound = { CXL_PBR_PID_NONE };
+
+/*
+ * CXL r4.0 Section 7.7.13.7: Configure PID Binding (Opcode 5706h), Table
+ * 7-127, of vPPB @vppb of VCS @vcs, to @b. Returns the return code.
+ */
+static uint16_t bind_pid(SwitchState *s, uint8_t op, uint8_t vcs,
+                         uint8_t vppb, const PIDBinding *b)
+{
+    uint8_t in[0x1c] = { 0 };
+    size_t outlen = 0;
+    uint16_t rc;
+
+    in[0x0] = op;
+    in[0x1] = vcs;
+    in[0x2] = vppb;
+    stw_le_p(in + 0x4, b->pid);
+    stq_le_p(in + 0x8, b->lat_base);
+    stw_le_p(in + 0x10, b->lat);
+    stq_le_p(in + 0x12, b->bw_base);
+    stw_le_p(in + 0x1a, b->bw);
+    rc = switch_cmd(s, CXL_OP_CONFIGURE_PID_BINDING, in, sizeof(in),
+                    NULL, &outlen);
+    if (rc == CXL_MBOX_RC_SUCCESS) {
+        /* No output payload */
+        g_assert_cmpuint(outlen, ==, 0);
+    }
+
+    return rc;
+}
+
+/*
+ * CXL r4.0 Section 7.7.13.6: Get PID Binding (Opcode 5705h), Tables 7-125
+ * and 7-126, of vPPB @vppb of VCS @vcs, in @b. Returns the return code.
+ */
+static uint16_t get_pid_binding(SwitchState *s, uint8_t vcs, uint8_t vppb,
+                                PIDBinding *b)
+{
+    uint8_t in[2] = { vcs, vppb };
+    uint8_t out[0x18];
+    size_t outlen = sizeof(out);
+    uint16_t rc;
+
+    rc = switch_cmd(s, CXL_OP_GET_PID_BINDING, in, sizeof(in), out, &outlen);
+    if (rc != CXL_MBOX_RC_SUCCESS) {
+        return rc;
+    }
+
+    g_assert_cmpuint(outlen, ==, sizeof(out));
+    /* Bits[15:12] of PID and bytes 02h-03h are reserved */
+    g_assert_cmphex(lduw_le_p(out + 0x0) & ~0xfff, ==, 0);
+    g_assert_cmphex(lduw_le_p(out + 0x2), ==, 0);
+    b->pid = lduw_le_p(out + 0x0);
+    b->lat_base = ldq_le_p(out + 0x4);
+    b->lat = lduw_le_p(out + 0xc);
+    b->bw_base = ldq_le_p(out + 0xe);
+    b->bw = lduw_le_p(out + 0x16);
+
+    return rc;
+}
+
+static void check_pid_binding(SwitchState *s, uint8_t vcs, uint8_t vppb,
+                              const PIDBinding *want)
+{
+    PIDBinding b;
+
+    g_assert_cmphex(get_pid_binding(s, vcs, vppb, &b),
+                    ==, CXL_MBOX_RC_SUCCESS);
+    g_assert_cmphex(b.pid, ==, want->pid);
+    g_assert_cmpuint(b.lat_base, ==, want->lat_base);
+    g_assert_cmpuint(b.lat, ==, want->lat);
+    g_assert_cmpuint(b.bw_base, ==, want->bw_base);
+    g_assert_cmpuint(b.bw, ==, want->bw);
+}
+
+/* Check the Number of Bound vPPBs that Identify Switch Device reports */
+static void check_bound_vppbs(SwitchState *s, uint16_t bound)
+{
+    uint8_t out[0x49];
+
+    identify_switch_device(s, out);
+    g_assert_cmpuint(lduw_le_p(out + 0x46), ==, bound);
+}
+
+static const QCXLTunnel to_pbr2[] = { CRAWL(CRAWL_PORT, PBR0_FPORT2) };
+
+/*
+ * Boot QEMU_PBR_DS_ES, claim pbr0 and, by Fabric Crawl Out, pbr2, which
+ * *@r then reaches, and assign the PIDs: PID_A to the Host Edge Port of
+ * pbr0 and PID_D to its DSP, PID_B and PID_C to the Fabric Ports of pbr2
+ * and PID_E to its DSP.
+ */
+static void ds_es_setup(SwitchState *s, SwitchState *r)
+{
+    const PIDAssignment pbr0[] = {
+        { PID_A, DS_ES_PBR0_TARGET_USP, 0 },
+        { PID_D, DS_ES_PBR0_TARGET_DSP0, 0 },
+    };
+    const PIDAssignment pbr2[] = {
+        { PID_B, DS_ES_PBR2_TARGET_FPORT0, 0 },
+        { PID_C, DS_ES_PBR2_TARGET_FPORT1, 0 },
+        { PID_E, DS_ES_PBR2_TARGET_DSP, 0 },
+    };
+
+    switch_boot_at(s, QEMU_PBR_DS_ES, QPCI_DEVFN(0x5, 0));
+    claim_primary(s);
+    *r = SWITCH_VIA(s, to_pbr2);
+    claim_remote(r, SW_PID2);
+    g_assert_cmphex(configure_pids(s, PID_ASSIGN, pbr0, ARRAY_SIZE(pbr0)),
+                    ==, CXL_MBOX_RC_SUCCESS);
+    g_assert_cmphex(configure_pids(r, PID_ASSIGN, pbr2, ARRAY_SIZE(pbr2)),
+                    ==, CXL_MBOX_RC_SUCCESS);
+}
+
+/*
+ * Configure PID Binding binds the vDSP of the Host ES VCS to a PID of a
+ * Fabric Port of the Downstream ES, and the Downstream ES VCS to a PID of
+ * the Host Edge Port of the Host ES, with the latency and bandwidth of
+ * the path between them (CXL r4.0 Section 7.7.12.3). Get PID Binding
+ * reads them back. The FM reaches the Downstream ES by Fabric Crawl Out.
+ *
+ * Target vPPB is reserved for a Downstream ES VCS (Table 7-127), for Get
+ * PID Binding too, though Table 7-125 says the opposite (PBR design,
+ * section 17, S16), and the latency and bandwidth for a Host ES VCS.
+ */
+static void test_pbr_bind(void)
+{
+    const PIDBinding host = { PID_B };
+    const PIDBinding host_rsvd = { PID_B, 1000, 50, 1024, 8 };
+    const PIDBinding host2 = { PID_C };
+    const PIDBinding ds = { PID_A, 1000, 50, 1024, 8 };
+    const PIDBinding ds2 = { PID_A, 1, 2, 3, 4 };
+    SwitchState s, r;
+
+    ds_es_setup(&s, &r);
+
+    check_pid_binding(&s, 0, PBR0_VDSP_VPPB, &unbound);
+    check_pid_binding(&r, 0, 0, &unbound);
+    check_bound_vppbs(&s, 2);
+    check_bound_vppbs(&r, 1);
+
+    g_assert_cmphex(bind_pid(&s, PID_BIND, 0, PBR0_VDSP_VPPB, &host_rsvd),
+                    ==, CXL_MBOX_RC_SUCCESS);
+    check_pid_binding(&s, 0, PBR0_VDSP_VPPB, &host);
+    check_bound_vppbs(&s, 3);
+    check_bound_vppbs(&r, 1);
+
+    g_assert_cmphex(bind_pid(&r, PID_BIND, 0, 0x55, &ds),
+                    ==, CXL_MBOX_RC_SUCCESS);
+    check_pid_binding(&r, 0, 0xaa, &ds);
+    check_bound_vppbs(&r, 2);
+
+    /*
+     * Binding a bound target again replaces its binding. Bits[7:3] of
+     * Operation are reserved.
+     */
+    g_assert_cmphex(bind_pid(&s, 0xf8 | PID_BIND, 0, PBR0_VDSP_VPPB, &host2),
+                    ==, CXL_MBOX_RC_SUCCESS);
+    check_pid_binding(&s, 0, PBR0_VDSP_VPPB, &host2);
+    g_assert_cmphex(bind_pid(&r, PID_BIND, 0, 0, &ds2),
+                    ==, CXL_MBOX_RC_SUCCESS);
+    check_pid_binding(&r, 0, 0, &ds2);
+
+    switch_shutdown(&s);
+}
+
+/*
+ * A binding must agree with the topology, which the FM cannot change
+ * (PBR design, section 8.7): a vDSP of the Host ES VCS is bound to a PID
+ * of a Fabric Port of the switch of the vUSP below it, and the Downstream
+ * ES VCS to a PID of the Host Edge Port of the VCS of the vDSP above it.
+ * Anything else is Invalid Input, as is Unbind, which would hot-remove
+ * what the host sees (CXL r4.0 Section 7.7.12.6.2), and changes nothing.
+ */
+static void test_pbr_bind_invalid(void)
+{
+    const PIDBinding host = { PID_B };
+    const PIDBinding pid_none = { CXL_PBR_PID_NONE };
+    const PIDBinding pid_unassigned = { 0x030 };
+    const PIDBinding pid_host_usp = { PID_A };
+    const PIDBinding pid_host_dsp = { PID_D };
+    const PIDBinding pid_ds_dsp = { PID_E };
+    const PIDBinding ds = { PID_A, 1000, 50, 1024, 8 };
+    uint8_t in[0x1c] = { 0 };
+    SwitchState s, r;
+    int op;
+
+    ds_es_setup(&s, &r);
+
+    /* Host ES: dsp0, a Downstream Edge Port, the USP, and no vPPB */
+    g_assert_cmphex(bind_pid(&s, PID_BIND, 0, 1, &host),
+                    ==, CXL_MBOX_RC_INVALID_INPUT);
+    g_assert_cmphex(bind_pid(&s, PID_BIND, 0, 0, &host),
+                    ==, CXL_MBOX_RC_INVALID_INPUT);
+    g_assert_cmphex(bind_pid(&s, PID_BIND, 0, 3, &host),
+                    ==, CXL_MBOX_RC_INVALID_INPUT);
+    g_assert_cmphex(bind_pid(&s, PID_BIND, 1, PBR0_VDSP_VPPB, &host),
+                    ==, CXL_MBOX_RC_INVALID_INPUT);
+    g_assert_cmphex(bind_pid(&s, PID_BIND, 0xff, PBR0_VDSP_VPPB, &host),
+                    ==, CXL_MBOX_RC_INVALID_INPUT);
+    /* PIDs that are not those of a Fabric Port of pbr2 */
+    g_assert_cmphex(bind_pid(&s, PID_BIND, 0, PBR0_VDSP_VPPB, &pid_none),
+                    ==, CXL_MBOX_RC_INVALID_INPUT);
+    g_assert_cmphex(bind_pid(&s, PID_BIND, 0, PBR0_VDSP_VPPB,
+                             &pid_unassigned),
+                    ==, CXL_MBOX_RC_INVALID_INPUT);
+    g_assert_cmphex(bind_pid(&s, PID_BIND, 0, PBR0_VDSP_VPPB, &pid_host_usp),
+                    ==, CXL_MBOX_RC_INVALID_INPUT);
+    g_assert_cmphex(bind_pid(&s, PID_BIND, 0, PBR0_VDSP_VPPB, &pid_ds_dsp),
+                    ==, CXL_MBOX_RC_INVALID_INPUT);
+    for (op = PID_UNBIND; op <= 7; op++) {
+        g_assert_cmphex(bind_pid(&s, op, 0, PBR0_VDSP_VPPB, &host),
+                        ==, CXL_MBOX_RC_INVALID_INPUT);
+    }
+
+    /* Downstream ES: PIDs that are not those of the Host Edge Port */
+    g_assert_cmphex(bind_pid(&r, PID_BIND, 0, 0, &host),
+                    ==, CXL_MBOX_RC_INVALID_INPUT);
+    g_assert_cmphex(bind_pid(&r, PID_BIND, 0, 0, &pid_host_dsp),
+                    ==, CXL_MBOX_RC_INVALID_INPUT);
+    g_assert_cmphex(bind_pid(&r, PID_BIND, 0, 0, &pid_none),
+                    ==, CXL_MBOX_RC_INVALID_INPUT);
+    g_assert_cmphex(bind_pid(&r, PID_BIND, 1, 0, &ds),
+                    ==, CXL_MBOX_RC_INVALID_INPUT);
+    g_assert_cmphex(bind_pid(&r, PID_UNBIND, 0, 0, &ds),
+                    ==, CXL_MBOX_RC_INVALID_INPUT);
+
+    /* Get PID Binding of no binding target */
+    g_assert_cmphex(get_pid_binding(&s, 0, 1, NULL),
+                    ==, CXL_MBOX_RC_INVALID_INPUT);
+    g_assert_cmphex(get_pid_binding(&s, 0, 0, NULL),
+                    ==, CXL_MBOX_RC_INVALID_INPUT);
+    g_assert_cmphex(get_pid_binding(&s, 1, PBR0_VDSP_VPPB, NULL),
+                    ==, CXL_MBOX_RC_INVALID_INPUT);
+    g_assert_cmphex(get_pid_binding(&r, 1, 0, NULL),
+                    ==, CXL_MBOX_RC_INVALID_INPUT);
+
+    /* Payloads of the wrong length */
+    g_assert_cmphex(switch_cmd(&s, CXL_OP_GET_PID_BINDING, in, 1,
+                               NULL, NULL),
+                    ==, CXL_MBOX_RC_INVALID_PAYLOAD_LEN);
+    g_assert_cmphex(switch_cmd(&s, CXL_OP_CONFIGURE_PID_BINDING, in, 0x1b,
+                               NULL, NULL),
+                    ==, CXL_MBOX_RC_INVALID_PAYLOAD_LEN);
+
+    check_pid_binding(&s, 0, PBR0_VDSP_VPPB, &unbound);
+    check_pid_binding(&r, 0, 0, &unbound);
+
+    switch_shutdown(&s);
+}
+
+/* Machine reset unbinds all, with the rest of the PBR state */
+static void test_pbr_bind_reset(void)
+{
+    const PIDBinding host = { PID_B };
+    const PIDBinding ds = { PID_A, 1000, 50, 1024, 8 };
+    SwitchState s, r;
+
+    ds_es_setup(&s, &r);
+    g_assert_cmphex(bind_pid(&s, PID_BIND, 0, PBR0_VDSP_VPPB, &host),
+                    ==, CXL_MBOX_RC_SUCCESS);
+    g_assert_cmphex(bind_pid(&r, PID_BIND, 0, 0, &ds),
+                    ==, CXL_MBOX_RC_SUCCESS);
+
+    cxl_mbox_uninit(&s.mb);
+    qtest_system_reset(s.qs->qts);
+    cxl_mbox_init_at(&s.mb, s.qs->pcibus, SWCCI0_DEVFN, SWCCI_BAR);
+    claim_primary(&s);
+    r = SWITCH_VIA(&s, to_pbr2);
+    claim_remote(&r, SW_PID2);
+
+    check_pid_binding(&s, 0, PBR0_VDSP_VPPB, &unbound);
+    check_pid_binding(&r, 0, 0, &unbound);
+    check_bound_vppbs(&s, 2);
+    check_bound_vppbs(&r, 1);
+
+    switch_shutdown(&s);
+}
+
+/* The bindings are migrated */
+static void test_pbr_bind_migrate(void)
+{
+    const PIDBinding host = { PID_B };
+    const PIDBinding ds = { PID_A, 1000, 50, 1024, 8 };
+    SwitchState s, r, dst = {};
+
+    ds_es_setup(&s, &r);
+    g_assert_cmphex(bind_pid(&s, PID_BIND, 0, PBR0_VDSP_VPPB, &host),
+                    ==, CXL_MBOX_RC_SUCCESS);
+    g_assert_cmphex(bind_pid(&r, PID_BIND, 0, 0, &ds),
+                    ==, CXL_MBOX_RC_SUCCESS);
+
+    switch_migrate(&s, &dst, QEMU_PBR_DS_ES);
+    r = SWITCH_VIA(&dst, to_pbr2);
+    check_pid_binding(&dst, 0, PBR0_VDSP_VPPB, &host);
+    check_pid_binding(&r, 0, 0, &ds);
+    check_bound_vppbs(&dst, 3);
+    check_bound_vppbs(&r, 2);
+
+    switch_shutdown(&dst);
+}
+
 typedef struct WarnConfig {
     const char *name;
     const char *cmdline;
@@ -5924,6 +6284,10 @@ int main(int argc, char **argv)
     qtest_add_func("/cxl/pbr/ds-es/host", test_pbr_ds_es_host);
     qtest_add_func("/cxl/pbr/ds-es/remote", test_pbr_ds_es_remote);
     qtest_add_func("/cxl/pbr/ds-es/unplug", test_pbr_ds_es_unplug);
+    qtest_add_func("/cxl/pbr/bind/bind", test_pbr_bind);
+    qtest_add_func("/cxl/pbr/bind/invalid", test_pbr_bind_invalid);
+    qtest_add_func("/cxl/pbr/bind/reset", test_pbr_bind_reset);
+    qtest_add_func("/cxl/pbr/bind/migrate", test_pbr_bind_migrate);
 
     return g_test_run();
 }

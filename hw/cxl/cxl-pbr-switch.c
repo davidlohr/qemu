@@ -166,6 +166,7 @@ void cxl_pbr_switch_add_usp(CXLPBRSwitch *s, PCIDevice *usp, uint8_t vcs_id)
     assert(id >= 0);
     s->vcs[id].usp = usp;
     s->vcs[id].downstream_es = cxl_pbr_usp_is_vusp(usp);
+    s->vcs[id].bind_pid = CXL_PBR_PID_NONE;
 }
 
 /* The VCS ID of the upstream port @usp of the PBR switch @s, -1 if none */
@@ -185,9 +186,8 @@ int cxl_pbr_switch_usp_vcs(const CXLPBRSwitch *s, const PCIDevice *usp)
 /*
  * The total number of vPPBs of the VCSs of the PBR switch @s, and of those
  * bound. A vUSP or a vDSP is bound once the FM binds it with Configure PID
- * Binding (CXL r4.0 Section 7.7.12.3), which is not supported: until then
- * the switch reports it unbound, though the host sees its link up (PBR
- * design, section 11).
+ * Binding (CXL r4.0 Section 7.7.12.3): until then the switch reports it
+ * unbound, though the host sees its link up (PBR design, section 11).
  */
 void cxl_pbr_switch_count_vppbs(const CXLPBRSwitch *s, uint16_t *total,
                                 uint16_t *bound)
@@ -201,9 +201,94 @@ void cxl_pbr_switch_count_vppbs(const CXLPBRSwitch *s, uint16_t *total,
             continue;
         }
         *total += s->vcs[i].num_vppbs;
-        *bound += s->vcs[i].num_vppbs - s->vcs[i].downstream_es;
+        *bound += s->vcs[i].num_vppbs;
+        if (s->vcs[i].downstream_es &&
+            s->vcs[i].bind_pid == CXL_PBR_PID_NONE) {
+            (*bound)--;
+        }
     }
-    *bound -= s->num_vdsp;
+    for (i = 0; i < s->num_vdsp; i++) {
+        if (s->vdsp[i].bind_pid == CXL_PBR_PID_NONE) {
+            (*bound)--;
+        }
+    }
+}
+
+/* The vDSP that is vPPB @vppb of VCS @vcs_id of @s, NULL if none */
+CXLPBRVdsp *cxl_pbr_switch_vdsp(CXLPBRSwitch *s, uint8_t vcs_id,
+                                uint8_t vppb)
+{
+    int i;
+
+    for (i = 0; i < s->num_vdsp; i++) {
+        if (s->vdsp[i].vcs_id == vcs_id && s->vdsp[i].vppb == vppb) {
+            return &s->vdsp[i];
+        }
+    }
+
+    return NULL;
+}
+
+/*
+ * The vDSP above the vUSP of the Downstream ES VCS @vcs_id of @s, and in
+ * *@host_es its PBR switch, that of the Host ES
+ */
+CXLPBRVdsp *cxl_pbr_switch_vusp_vdsp(CXLPBRSwitch *s, uint8_t vcs_id,
+                                     CXLPBRSwitch **host_es)
+{
+    PCIDevice *dsp = pci_bridge_get_device(pci_get_bus(s->vcs[vcs_id].usp));
+    PCIDevice *up = pci_bridge_get_device(pci_get_bus(dsp));
+    CXLPBRSwitch *h = CXL_USP(up)->pbr;
+    int i;
+
+    for (i = 0; i < h->num_vdsp; i++) {
+        if (h->vdsp[i].dsp == dsp) {
+            *host_es = h;
+            return &h->vdsp[i];
+        }
+    }
+
+    return NULL;
+}
+
+/* Whether a Fabric Port of the switch has been assigned @pid */
+bool cxl_pbr_switch_fport_has_pid(const CXLPBRSwitch *s, uint16_t pid)
+{
+    int i;
+
+    for (i = 0; i < s->ntargets; i++) {
+        if (s->targets[i].type == CXL_PBR_TARGET_FABRIC_PORT &&
+            s->targets[i].pid[0] == pid && pid != CXL_PBR_PID_NONE) {
+            return true;
+        }
+    }
+
+    return false;
+}
+
+/*
+ * Whether the Host Edge Port of VCS @vcs_id of the switch has been
+ * assigned @pid, as any of its instances
+ */
+bool cxl_pbr_switch_usp_has_pid(const CXLPBRSwitch *s, uint8_t vcs_id,
+                                uint16_t pid)
+{
+    int i, j;
+
+    for (i = 0; i < s->ntargets; i++) {
+        const CXLPBRTarget *t = &s->targets[i];
+
+        if (t->type != CXL_PBR_TARGET_HOST_EDGE_PORT || t->vcs_id != vcs_id) {
+            continue;
+        }
+        for (j = 0; j < t->ninst; j++) {
+            if (t->pid[j] == pid && pid != CXL_PBR_PID_NONE) {
+                return true;
+            }
+        }
+    }
+
+    return false;
 }
 
 /* The number of VCSs of the PBR switch @s */
@@ -269,10 +354,19 @@ static void cxl_pbr_switch_build_ports(CXLPBRSwitch *s, PCIDevice *gone);
 static void cxl_pbr_switch_rebuild(CXLPBRSwitch *s, PCIDevice *gone)
 {
     g_autofree CXLPBRTarget *old = g_memdup2(s->targets, sizeof(s->targets));
-    uint16_t nold = s->ntargets;
+    g_autofree CXLPBRVdsp *old_vdsp = g_memdup2(s->vdsp, sizeof(s->vdsp));
+    uint16_t nold = s->ntargets, nold_vdsp = s->num_vdsp;
     int i, j;
 
     cxl_pbr_switch_build_ports(s, gone);
+    /* The vDSPs left keep their bindings */
+    for (i = 0; i < s->num_vdsp; i++) {
+        for (j = 0; j < nold_vdsp; j++) {
+            if (old_vdsp[j].dsp == s->vdsp[i].dsp) {
+                s->vdsp[i].bind_pid = old_vdsp[j].bind_pid;
+            }
+        }
+    }
     for (i = 0; i < s->ntargets; i++) {
         for (j = 0; j < nold; j++) {
             if (old[j].type == s->targets[i].type &&
@@ -305,6 +399,7 @@ void cxl_pbr_switch_del_usp(CXLPBRSwitch *s, PCIDevice *usp)
         cxl_pbr_switch_rebuild(CXL_USP(up)->pbr, usp);
     }
     memset(&s->vcs[id], 0, sizeof(s->vcs[id]));
+    s->vcs[id].bind_pid = CXL_PBR_PID_NONE;
     cxl_pbr_switch_rebuild(s, NULL);
 }
 
@@ -408,6 +503,23 @@ uint8_t cxl_pbr_switch_drt_rgt(const CXLPBRSwitch *s, uint8_t drt)
     return drt < s->num_rgts ? drt : CXL_PBR_RGT_NONE;
 }
 
+/* No vDSP or Downstream ES VCS is bound */
+static void cxl_pbr_switch_reset_bindings(CXLPBRSwitch *s)
+{
+    int i;
+
+    for (i = 0; i < CXL_PBR_MAX_VCS; i++) {
+        s->vcs[i].bind_pid = CXL_PBR_PID_NONE;
+        s->vcs[i].lat_base = 0;
+        s->vcs[i].lat = 0;
+        s->vcs[i].bw_base = 0;
+        s->vcs[i].bw = 0;
+    }
+    for (i = 0; i < s->num_vdsp; i++) {
+        s->vdsp[i].bind_pid = CXL_PBR_PID_NONE;
+    }
+}
+
 /* Every DRT entry Invalid, and every RGT entry 0 */
 static void cxl_pbr_switch_reset_tables(CXLPBRSwitch *s)
 {
@@ -473,6 +585,7 @@ static void cxl_pbr_switch_add_vdsp(CXLPBRSwitch *s, PCIDevice *dsp,
     v->dsp = dsp;
     v->remote = remote;
     v->remote_vcs = cxl_pbr_switch_usp_vcs(remote, vusp);
+    v->bind_pid = CXL_PBR_PID_NONE;
 }
 
 /*
@@ -793,13 +906,17 @@ static void cxl_pbr_switch_reset_hold(Object *obj, ResetType type)
     cxl_pbr_component_reset(&s->comp);
     cxl_pbr_switch_reset_targets(s);
     cxl_pbr_switch_reset_tables(s);
+    cxl_pbr_switch_reset_bindings(s);
     /* Set Response Message Limit lasts until reset */
     s->fm_cci.payload_max = CXL_PBR_FM_CCI_PAYLOAD_MAX;
 }
 
 static void cxl_pbr_switch_instance_init(Object *obj)
 {
-    cxl_pbr_component_init(&CXL_PBR_SWITCH(obj)->comp);
+    CXLPBRSwitch *s = CXL_PBR_SWITCH(obj);
+
+    cxl_pbr_component_init(&s->comp);
+    cxl_pbr_switch_reset_bindings(s);
 }
 
 static const VMStateDescription vmstate_cxl_pbr_target = {
@@ -925,6 +1042,99 @@ static const VMStateDescription vmstate_cxl_pbr_switch_fm_cci = {
     },
 };
 
+static const VMStateDescription vmstate_cxl_pbr_vcs = {
+    .name = "cxl-pbr-vcs",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .fields = (const VMStateField[]) {
+        VMSTATE_UINT16(bind_pid, CXLPBRVCS),
+        VMSTATE_UINT64(lat_base, CXLPBRVCS),
+        VMSTATE_UINT16(lat, CXLPBRVCS),
+        VMSTATE_UINT64(bw_base, CXLPBRVCS),
+        VMSTATE_UINT16(bw, CXLPBRVCS),
+        VMSTATE_END_OF_LIST()
+    },
+};
+
+static const VMStateDescription vmstate_cxl_pbr_vdsp = {
+    .name = "cxl-pbr-vdsp",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .fields = (const VMStateField[]) {
+        VMSTATE_UINT16(bind_pid, CXLPBRVdsp),
+        VMSTATE_END_OF_LIST()
+    },
+};
+
+/* Sent only once the FM has bound a vDSP or a Downstream ES VCS */
+static bool cxl_pbr_switch_bindings_needed(void *opaque)
+{
+    CXLPBRSwitch *s = opaque;
+    int i;
+
+    for (i = 0; i < CXL_PBR_MAX_VCS; i++) {
+        if (s->vcs[i].bind_pid != CXL_PBR_PID_NONE) {
+            return true;
+        }
+    }
+    for (i = 0; i < s->num_vdsp; i++) {
+        if (s->vdsp[i].bind_pid != CXL_PBR_PID_NONE) {
+            return true;
+        }
+    }
+
+    return false;
+}
+
+/*
+ * Only a Downstream ES VCS of the switch, or a vDSP, as Configure PID
+ * Binding sets them, may be bound to a PID
+ */
+static int cxl_pbr_switch_bindings_post_load(void *opaque, int version_id)
+{
+    CXLPBRSwitch *s = opaque;
+    int i;
+
+    for (i = 0; i < CXL_PBR_MAX_VCS; i++) {
+        if (s->vcs[i].bind_pid == CXL_PBR_PID_NONE) {
+            continue;
+        }
+        if (s->vcs[i].bind_pid > CXL_PBR_PID_MASK ||
+            !s->vcs[i].usp || !s->vcs[i].downstream_es) {
+            return -EINVAL;
+        }
+    }
+    for (i = 0; i < s->num_vdsp; i++) {
+        if (s->vdsp[i].bind_pid != CXL_PBR_PID_NONE &&
+            s->vdsp[i].bind_pid > CXL_PBR_PID_MASK) {
+            return -EINVAL;
+        }
+    }
+
+    return 0;
+}
+
+/*
+ * The VCSs and vDSPs are found when the machine is built, so a
+ * destination built with the same devices has the same: only their
+ * bindings are migrated, for each VCS ID, and each vDSP in order.
+ */
+static const VMStateDescription vmstate_cxl_pbr_switch_bindings = {
+    .name = TYPE_CXL_PBR_SWITCH "/bindings",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .needed = cxl_pbr_switch_bindings_needed,
+    .post_load = cxl_pbr_switch_bindings_post_load,
+    .fields = (const VMStateField[]) {
+        VMSTATE_STRUCT_ARRAY(vcs, CXLPBRSwitch, CXL_PBR_MAX_VCS, 1,
+                             vmstate_cxl_pbr_vcs, CXLPBRVCS),
+        VMSTATE_UINT16_EQUAL(num_vdsp, CXLPBRSwitch),
+        VMSTATE_STRUCT_VARRAY(vdsp, CXLPBRSwitch, num_vdsp, 1,
+                              vmstate_cxl_pbr_vdsp, CXLPBRVdsp),
+        VMSTATE_END_OF_LIST()
+    },
+};
+
 static const VMStateDescription vmstate_cxl_pbr_switch = {
     .name = TYPE_CXL_PBR_SWITCH,
     .version_id = 1,
@@ -938,6 +1148,7 @@ static const VMStateDescription vmstate_cxl_pbr_switch = {
         &vmstate_cxl_pbr_switch_targets,
         &vmstate_cxl_pbr_switch_tables,
         &vmstate_cxl_pbr_switch_fm_cci,
+        &vmstate_cxl_pbr_switch_bindings,
         NULL
     },
 };

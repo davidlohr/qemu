@@ -143,6 +143,8 @@ enum {
         #define GET_PBR_LINK_PARTNER_INFO   0x2
         #define GET_PID_TARGET_LIST         0x3
         #define CONFIGURE_PID_ASSIGNMENT    0x4
+        #define GET_PID_BINDING             0x5
+        #define CONFIGURE_PID_BINDING       0x6
         #define GET_TABLE_DESCRIPTORS       0x7
         #define GET_DRT                     0x8
         #define SET_DRT                     0x9
@@ -3637,6 +3639,194 @@ static CXLRetCode cmd_pbr_configure_pid_assignment(const struct cxl_cmd *cmd,
     return CXL_MBOX_SUCCESS;
 }
 
+/* CXL r4.0 Section 7.7.13.6, Table 7-125 */
+typedef struct CXLPBRGetPIDBindingIn {
+    uint8_t vcs;
+    uint8_t vppb;
+} QEMU_PACKED CXLPBRGetPIDBindingIn;
+QEMU_BUILD_BUG_ON(sizeof(CXLPBRGetPIDBindingIn) != 0x2);
+
+/* CXL r4.0 Section 7.7.13.6, Table 7-126 */
+typedef struct CXLPBRGetPIDBindingOut {
+    uint16_t pid;
+    uint16_t rsvd;
+    uint64_t lat_base;
+    uint16_t lat;
+    uint64_t bw_base;
+    uint16_t bw;
+} QEMU_PACKED CXLPBRGetPIDBindingOut;
+QEMU_BUILD_BUG_ON(sizeof(CXLPBRGetPIDBindingOut) != 0x18);
+
+/* CXL r4.0 Section 7.7.13.7, Table 7-127 */
+typedef struct CXLPBRConfigurePIDBindingIn {
+    uint8_t op;
+    uint8_t vcs;
+    uint8_t vppb;
+    uint8_t rsvd;
+    uint16_t pid;
+    uint16_t rsvd2;
+    uint64_t lat_base;
+    uint16_t lat;
+    uint64_t bw_base;
+    uint16_t bw;
+} QEMU_PACKED CXLPBRConfigurePIDBindingIn;
+QEMU_BUILD_BUG_ON(sizeof(CXLPBRConfigurePIDBindingIn) != 0x1c);
+
+/* Operation of Configure PID Binding, CXL r4.0 Table 7-127 */
+enum {
+    CXL_PBR_PID_BIND = 0x0,
+    CXL_PBR_PID_UNBIND = 0x1,
+};
+
+/*
+ * The VCS @vcs_id of the PBR switch @s, if it may be bound to a PID: any
+ * VCS with an upstream port, a Host ES VCS through its vDSPs, a
+ * Downstream ES VCS itself. NULL if there is no such VCS.
+ */
+static CXLPBRVCS *cxl_pbr_binding_vcs(CXLPBRSwitch *s, uint8_t vcs_id)
+{
+    if (vcs_id >= CXL_PBR_MAX_VCS || !s->vcs[vcs_id].usp) {
+        return NULL;
+    }
+    return &s->vcs[vcs_id];
+}
+
+/*
+ * CXL r4.0 Section 7.7.13.6: Get PID Binding (Opcode 5705h)
+ *
+ * The binding target is a vDSP of a Host ES VCS, which Target vPPB
+ * gives, or a Downstream ES VCS, for which Target vPPB is reserved. Table
+ * 7-125 says the opposite, that Target vPPB is reserved for a Host ES VCS,
+ * but the vPPBs bound to PIDs are the vDSPs of the Host ES (Sections
+ * 7.7.6.4 and 7.7.12.3), as Configure PID Binding has it (Table 7-127):
+ * QEMU follows Table 7-127 (PBR design, section 17, S16). Latency and
+ * bandwidth are valid for a Downstream ES VCS only, and 0 otherwise. Any
+ * other target is Invalid Input.
+ *
+ * The command has the Background Operation Command Effect, but completes
+ * at once, as Background Command Started is not one of its return codes
+ * (PBR design, section 17, S15).
+ */
+static CXLRetCode cmd_pbr_get_pid_binding(const struct cxl_cmd *cmd,
+                                          uint8_t *payload_in, size_t len_in,
+                                          uint8_t *payload_out,
+                                          size_t *len_out, CXLCCI *cci)
+{
+    CXLPBRGetPIDBindingIn *in = (void *)payload_in;
+    CXLPBRGetPIDBindingOut *out = (void *)payload_out;
+    CXLPBRSwitch *s = cxl_pbr_switch_from_cci(cci);
+    CXLPBRVCS *vcs;
+    CXLPBRVdsp *vdsp;
+    uint8_t vcs_id, vppb;
+
+    if (!s) {
+        return CXL_MBOX_UNSUPPORTED;
+    }
+
+    /* The input and output payloads may be the same buffer */
+    vcs_id = in->vcs;
+    vppb = in->vppb;
+    vcs = cxl_pbr_binding_vcs(s, vcs_id);
+    if (!vcs) {
+        return CXL_MBOX_INVALID_INPUT;
+    }
+
+    memset(out, 0, sizeof(*out));
+    if (vcs->downstream_es) {
+        stw_le_p(&out->pid, vcs->bind_pid);
+        stq_le_p(&out->lat_base, vcs->lat_base);
+        stw_le_p(&out->lat, vcs->lat);
+        stq_le_p(&out->bw_base, vcs->bw_base);
+        stw_le_p(&out->bw, vcs->bw);
+    } else {
+        vdsp = cxl_pbr_switch_vdsp(s, vcs_id, vppb);
+        if (!vdsp) {
+            return CXL_MBOX_INVALID_INPUT;
+        }
+        stw_le_p(&out->pid, vdsp->bind_pid);
+    }
+
+    *len_out = sizeof(*out);
+    return CXL_MBOX_SUCCESS;
+}
+
+/*
+ * CXL r4.0 Section 7.7.13.7: Configure PID Binding (Opcode 5706h)
+ *
+ * Bind a vDSP of a Host ES VCS, which Target vPPB gives, to the PID of
+ * the Downstream ES FPort that it is to route to, or a Downstream ES VCS,
+ * for which Target vPPB is reserved, to the PID of the Host Edge Port of
+ * the Host ES VCS, with the latency and bandwidth of the path between the
+ * two (Sections 7.7.6.4, 7.7.12.3 and 7.7.12.4.1). Table 7-127 is followed
+ * for Get PID Binding too (PBR design, section 17, S16).
+ *
+ * The host sees the vDSP, the vUSP and what is below as the command line
+ * builds them, so a binding must agree with that topology (PBR design,
+ * section 8.7): the PID must be one assigned to a Fabric Port of the
+ * switch of the vUSP below the vDSP, or to the Host Edge Port of the VCS
+ * of the vDSP above the vUSP. Anything else is Invalid Input, as is
+ * Unbind: the spec models it as a hot-remove (Section 7.7.12.6.2), which
+ * QEMU cannot do to what the command line built. Binding a bound target
+ * again replaces its binding, as for a new path: the spec does not say
+ * otherwise. A binding is not checked again once the FM assigns other
+ * PIDs.
+ *
+ * The vDSP or vUSP is not put in Hot Reset (Section 7.7.11.3.4): QEMU
+ * models no vDSP/vUSP link. The command has the Background Operation
+ * Command Effect, but completes at once (PBR design, section 17, S15).
+ */
+static CXLRetCode cmd_pbr_configure_pid_binding(const struct cxl_cmd *cmd,
+                                                uint8_t *payload_in,
+                                                size_t len_in,
+                                                uint8_t *payload_out,
+                                                size_t *len_out,
+                                                CXLCCI *cci)
+{
+    CXLPBRConfigurePIDBindingIn *in = (void *)payload_in;
+    CXLPBRSwitch *s = cxl_pbr_switch_from_cci(cci);
+    CXLPBRSwitch *host_es;
+    CXLPBRVCS *vcs;
+    CXLPBRVdsp *vdsp;
+    uint16_t pid;
+
+    if (!s) {
+        return CXL_MBOX_UNSUPPORTED;
+    }
+
+    /* Bits[7:3] of Operation and Bits[15:12] of PID are reserved */
+    if ((in->op & 0x7) != CXL_PBR_PID_BIND) {
+        return CXL_MBOX_INVALID_INPUT;
+    }
+    pid = lduw_le_p(&in->pid) & CXL_PBR_PID_MASK;
+    vcs = cxl_pbr_binding_vcs(s, in->vcs);
+    /* PID FFFh is reserved (Section 7.7.6.5), and no target has it */
+    if (!vcs || pid == CXL_PBR_PID_NONE) {
+        return CXL_MBOX_INVALID_INPUT;
+    }
+
+    if (vcs->downstream_es) {
+        vdsp = cxl_pbr_switch_vusp_vdsp(s, in->vcs, &host_es);
+        if (!vdsp ||
+            !cxl_pbr_switch_usp_has_pid(host_es, vdsp->vcs_id, pid)) {
+            return CXL_MBOX_INVALID_INPUT;
+        }
+        vcs->bind_pid = pid;
+        vcs->lat_base = ldq_le_p(&in->lat_base);
+        vcs->lat = lduw_le_p(&in->lat);
+        vcs->bw_base = ldq_le_p(&in->bw_base);
+        vcs->bw = lduw_le_p(&in->bw);
+    } else {
+        /* Latency and bandwidth are reserved for a Host ES VCS */
+        vdsp = cxl_pbr_switch_vdsp(s, in->vcs, in->vppb);
+        if (!vdsp || !cxl_pbr_switch_fport_has_pid(vdsp->remote, pid)) {
+            return CXL_MBOX_INVALID_INPUT;
+        }
+        vdsp->bind_pid = pid;
+    }
+
+    return CXL_MBOX_SUCCESS;
+}
+
 /* CXL r4.0 Section 7.7.13.8, Table 7-128 */
 typedef struct CXLPBRGetTableDescsIn {
     uint16_t start;
@@ -6502,6 +6692,11 @@ static const struct cxl_cmd cxl_cmd_set_pbr_switch[256][256] = {
     [PBR_SWITCH][CONFIGURE_PID_ASSIGNMENT] = {
         "PBR_SWITCH_CONFIGURE_PID_ASSIGNMENT",
         cmd_pbr_configure_pid_assignment, ~0, 0 },
+    [PBR_SWITCH][GET_PID_BINDING] = { "PBR_SWITCH_GET_PID_BINDING",
+        cmd_pbr_get_pid_binding, 2, CXL_MBOX_BACKGROUND_OPERATION },
+    [PBR_SWITCH][CONFIGURE_PID_BINDING] = {
+        "PBR_SWITCH_CONFIGURE_PID_BINDING", cmd_pbr_configure_pid_binding,
+        0x1c, CXL_MBOX_BACKGROUND_OPERATION },
     [PBR_SWITCH][GET_TABLE_DESCRIPTORS] = {
         "PBR_SWITCH_GET_TABLE_DESCRIPTORS",
         cmd_pbr_get_table_descriptors, 4, 0 },

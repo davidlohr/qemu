@@ -151,6 +151,17 @@ typedef struct CXLPBRVCS {
      * port, vPPB 0, and its downstream ports
      */
     uint16_t num_vppbs;
+    /*
+     * For a Downstream ES VCS, its binding by the FM (CXL r4.0 Section
+     * 7.7.13.7): the PID of the Host Edge Port of the Host ES VCS,
+     * CXL_PBR_PID_NONE if unbound, and the latency and bandwidth of the
+     * path between the two, as ACPI HMAT entries and their base units.
+     */
+    uint16_t bind_pid;
+    uint64_t lat_base;
+    uint16_t lat;
+    uint64_t bw_base;
+    uint16_t bw;
 } CXLPBRVCS;
 
 /* The role of a physical port of a PBR switch (CXL r4.0 Section 7.7.6.1) */
@@ -256,6 +267,11 @@ typedef struct CXLPBRVdsp {
     /* The switch of the vUSP, and the ID of its VCS there */
     CXLPBRSwitch *remote;
     uint8_t remote_vcs;
+    /*
+     * Its binding by the FM (CXL r4.0 Section 7.7.13.7): the PID of a
+     * Fabric Port of the remote switch, CXL_PBR_PID_NONE if unbound
+     */
+    uint16_t bind_pid;
 } CXLPBRVdsp;
 
 struct CXLPBRLink {
@@ -362,6 +378,13 @@ int cxl_pbr_switch_usp_vcs(const CXLPBRSwitch *s, const PCIDevice *usp);
 bool cxl_pbr_usp_is_vusp(PCIDevice *usp);
 void cxl_pbr_switch_count_vppbs(const CXLPBRSwitch *s, uint16_t *total,
                                 uint16_t *bound);
+CXLPBRVdsp *cxl_pbr_switch_vdsp(CXLPBRSwitch *s, uint8_t vcs_id,
+                                uint8_t vppb);
+CXLPBRVdsp *cxl_pbr_switch_vusp_vdsp(CXLPBRSwitch *s, uint8_t vcs_id,
+                                     CXLPBRSwitch **host_es);
+bool cxl_pbr_switch_fport_has_pid(const CXLPBRSwitch *s, uint16_t pid);
+bool cxl_pbr_switch_usp_has_pid(const CXLPBRSwitch *s, uint8_t vcs_id,
+                                uint16_t pid);
 PCIDevice *cxl_pbr_switch_edge_port(const CXLPBRSwitch *s, uint8_t port);
 void cxl_pbr_switch_del_usp(CXLPBRSwitch *s, PCIDevice *usp);
 bool cxl_pbr_switch_add_link(CXLPBRSwitch *s, CXLPBRLink *link,
