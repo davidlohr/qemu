@@ -607,6 +607,7 @@ static CXLRetCode cmd_get_physical_port_state(const struct cxl_cmd *cmd,
     } QEMU_PACKED *out;
     PCIBus *bus = &PCI_BRIDGE(cci->d)->sec_bus;
     PCIEPort *usp = PCIE_PORT(cci->d);
+    CXLPBRSwitch *pbr = cxl_pbr_switch_from_cci(cci);
     size_t pl_size;
     int i;
 
@@ -675,6 +676,10 @@ static CXLRetCode cmd_get_physical_port_state(const struct cxl_cmd *cmd,
             /* DSP currently always support modes implemented in QEMU */
             port->supported_cxl_mode_bitmask = CXL_PORT_SUPPORTS_68B_VH |
                 CXL_PORT_SUPPORTS_256B;
+            /* The ports of a PBR switch are PBR capable */
+            if (pbr) {
+                port->supported_cxl_mode_bitmask |= CXL_PORT_SUPPORTS_PBR;
+            }
             port->supported_ld_count = 3;
             perst = cxl_dsp_get_perst(CXL_DSP(port_dev));
         } else if (usp->port == in->ports[i]) { /* USP */
@@ -684,6 +689,15 @@ static CXLRetCode cmd_get_physical_port_state(const struct cxl_cmd *cmd,
             port->connected_device_mode = 0; /* Reserved for USP */
             port->supported_cxl_mode_bitmask = CXL_PORT_SUPPORTS_68B_VH |
                 (CXL_USP(usp)->flitmode ? CXL_PORT_SUPPORTS_256B : 0);
+            /*
+             * PBR Flit mode relies on PCIe Flit mode (CXL r4.0 Section
+             * 7.7.11.1, Table 6-13), so the USP of a PBR switch is PBR
+             * capable only if it is 256B Flit capable. No GAE is modeled,
+             * so GAE Support, valid for the USP of a PBR switch, is 0.
+             */
+            if (pbr && CXL_USP(usp)->flitmode) {
+                port->supported_cxl_mode_bitmask |= CXL_PORT_SUPPORTS_PBR;
+            }
             perst = &CXL_USP(usp)->perst;
         } else {
             return CXL_MBOX_INVALID_INPUT;

@@ -87,6 +87,7 @@
 #define CXL_OP_CLAIM_OWNERSHIP          0x0701
 #define CXL_OP_READ_CDAT                0x0702
 #define CXL_OP_IDENTIFY_SWITCH_DEVICE   0x5100
+#define CXL_OP_GET_PHYSICAL_PORT_STATE  0x5101
 #define CXL_OP_TUNNEL                   0x5300
 #define CXL_OP_IDENTIFY_PBR_SWITCH      0x5700
 #define CXL_OP_GET_PID_TARGET_LIST      0x5703
@@ -182,6 +183,52 @@ static void test_hbr_identify_switch_device(const void *data)
     g_assert_cmphex(out[0x4], ==, 0x7);
     /* Active VCS Bitmask */
     g_assert_cmphex(out[0x24], ==, 0x1);
+
+    switch_shutdown(&s);
+}
+
+/*
+ * CXL r4.0 Section 7.6.7.1.2: Get Physical Port State (Opcode 5101h),
+ * Tables 7-19 to 7-21: the Port Information Block of @port in @info.
+ */
+static void get_port_state(SwitchState *s, uint8_t port, uint8_t *info)
+{
+    uint8_t in[2] = { 1, port };
+    uint8_t out[4 + 0x10];
+    size_t outlen = sizeof(out);
+
+    g_assert_cmphex(cxl_mbox_cmd(&s->mb, CXL_OP_GET_PHYSICAL_PORT_STATE,
+                                 in, sizeof(in), out, &outlen),
+                    ==, CXL_MBOX_RC_SUCCESS);
+    g_assert_cmpuint(outlen, ==, sizeof(out));
+    g_assert_cmpuint(out[0], ==, 1);
+    g_assert_cmpuint(out[4], ==, port);
+    memcpy(info, out + 4, 0x10);
+}
+
+/* Table 7-21 */
+#define PORT_STATE_DSP                  0x3
+#define PORT_STATE_USP                  0x4
+#define PORT_GAE_SUPPORT                0x10
+#define PORT_SUPPORTS_256B              0x04
+#define PORT_SUPPORTS_PBR               0x10
+
+/* The ports of an HBR switch are not PBR capable */
+static void test_hbr_port_state(const void *data)
+{
+    uint8_t info[0x10];
+    SwitchState s;
+    int port;
+
+    switch_boot_config(&s, data);
+
+    for (port = 0; port <= 2; port++) {
+        get_port_state(&s, port, info);
+        g_assert_cmphex(info[0x1] & 0xf, ==,
+                        port == 2 ? PORT_STATE_USP : PORT_STATE_DSP);
+        g_assert_cmphex(info[0x1] & PORT_GAE_SUPPORT, ==, 0);
+        g_assert_cmphex(info[0x5] & PORT_SUPPORTS_PBR, ==, 0);
+    }
 
     switch_shutdown(&s);
 }
@@ -2188,6 +2235,48 @@ static void test_pbr_configure_pids_migrate(void)
     unlink(path);
 }
 
+/*
+ * The ports of a PBR switch are PBR capable, the downstream ports, which
+ * are 256B Flit capable, always, and the upstream port if it is 256B Flit
+ * capable: PBR Flit mode relies on PCIe Flit mode (CXL r4.0 Section
+ * 7.7.11.1, Table 6-13). The upstream port has no GAE (Table 7-21).
+ */
+static void check_pbr_port_state(const char *cmdline, bool usp_flit)
+{
+    uint8_t info[0x10];
+    SwitchState s;
+    int port;
+
+    switch_boot(&s, cmdline);
+    claim_primary(&s);
+
+    for (port = 0; port <= 1; port++) {
+        get_port_state(&s, port, info);
+        g_assert_cmphex(info[0x1] & 0xf, ==, PORT_STATE_DSP);
+        g_assert_cmphex(info[0x5] & PORT_SUPPORTS_256B, ==,
+                        PORT_SUPPORTS_256B);
+        g_assert_cmphex(info[0x5] & PORT_SUPPORTS_PBR, ==, PORT_SUPPORTS_PBR);
+    }
+
+    get_port_state(&s, 2, info);
+    g_assert_cmphex(info[0x1] & 0xf, ==, PORT_STATE_USP);
+    g_assert_cmphex(info[0x1] & PORT_GAE_SUPPORT, ==, 0);
+    g_assert_cmphex(info[0x5] & PORT_SUPPORTS_256B, ==,
+                    usp_flit ? PORT_SUPPORTS_256B : 0);
+    g_assert_cmphex(info[0x5] & PORT_SUPPORTS_PBR, ==,
+                    usp_flit ? PORT_SUPPORTS_PBR : 0);
+
+    switch_shutdown(&s);
+}
+
+static void test_pbr_port_state(void)
+{
+    check_pbr_port_state(QEMU_PBR_SWITCH, false);
+    check_pbr_port_state(QEMU_PBR_SWITCH_DEV " "
+                         QEMU_SWITCH(",pbr-switch=pbr0,x-256b-flit=on"),
+                         true);
+}
+
 /* Command lines QEMU must refuse to start with */
 typedef struct BadConfig {
     const char *name;
@@ -2491,6 +2580,7 @@ static const struct {
     { "tunnel-t3-read-cdat", test_hbr_tunnel_t3_read_cdat },
     { "cel", test_hbr_cel },
     { "cel-get-log", test_hbr_cel_get_log },
+    { "port-state", test_hbr_port_state },
 };
 
 static const SwitchConfig hbr_switch = { QEMU_HBR_SWITCH, false };
@@ -2582,6 +2672,7 @@ int main(int argc, char **argv)
                    test_pbr_configure_pids_reset);
     qtest_add_func("/cxl/pbr/pbr/fmapi/configure-pids-migrate",
                    test_pbr_configure_pids_migrate);
+    qtest_add_func("/cxl/pbr/pbr/port-state", test_pbr_port_state);
     qtest_add_func("/cxl/pbr/pbr/mailbox-no-hotplug",
                    test_pbr_mailbox_no_hotplug);
     qtest_add_func("/cxl/pbr/pbr/mailbox-unplug", test_pbr_mailbox_unplug);
