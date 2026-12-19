@@ -8,6 +8,7 @@ system_ss.add(when: 'CONFIG_CXL',
                    'cxl-events.c',
                    'cxl-pbr.c',
                    'cxl-pbr-switch.c',
+                   'cxl-pbr-link.c',
                    'switch-mailbox-cci.c',
                ))
 stub_ss.add(files(

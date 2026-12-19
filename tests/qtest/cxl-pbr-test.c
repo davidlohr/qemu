@@ -78,6 +78,39 @@
 #define QEMU_HBR_SWITCH_UNLINKED_PBR \
     QEMU_HBR_SWITCH " " QEMU_PBR_SWITCH_DEV
 
+/* Two more PBR switches, which no host sees */
+#define PBR1_SN             0x5001
+#define PBR2_SN             0x5002
+#define QEMU_PBR_SWITCH1_DEV "-device cxl-pbr-switch,id=pbr1,sn=" \
+    stringify(PBR1_SN)
+#define QEMU_PBR_SWITCH2_DEV "-device cxl-pbr-switch,id=pbr2,sn=" \
+    stringify(PBR2_SN)
+
+/* A PBR link (ISL) between port @ap of switch @a and port @bp of @b */
+#define QEMU_PBR_LINK(id, a, ap, b, bp) \
+    "-device cxl-pbr-link,id=" id ",a=" a ",a-port=" stringify(ap) \
+    ",b=" b ",b-port=" stringify(bp)
+
+/* The Fabric Ports of the PBR switches */
+#define PBR0_FPORT1         8
+#define PBR0_FPORT2         9
+#define PBR1_FPORT0         0
+#define PBR1_FPORT2         1
+#define PBR2_FPORT0         0
+#define PBR2_FPORT1         1
+
+/*
+ * The PBR switch with the PBR Switch Command Set, as
+ * QEMU_PBR_SWITCH_FMAPI(), in a fabric with two switches no host sees,
+ * pbr1 and pbr2, each linked to the other and to the PBR switch.
+ */
+#define QEMU_PBR_FABRIC(sw_opts) \
+    QEMU_PBR_SWITCH_FMAPI(sw_opts) " " \
+    QEMU_PBR_SWITCH1_DEV " " QEMU_PBR_SWITCH2_DEV " " \
+    QEMU_PBR_LINK("isl0", "pbr0", PBR0_FPORT1, "pbr1", PBR1_FPORT0) " " \
+    QEMU_PBR_LINK("isl1", "pbr0", PBR0_FPORT2, "pbr2", PBR2_FPORT0) " " \
+    QEMU_PBR_LINK("isl2", "pbr1", PBR1_FPORT2, "pbr2", PBR2_FPORT1)
+
 /* CXL r4.0 Table 8-215 and Table 8-397 */
 #define CXL_OP_IDENTIFY                 0x0001
 #define CXL_OP_GET_TIMESTAMP            0x0300
@@ -3278,6 +3311,168 @@ static void test_pbr_tunnel(void)
 }
 
 /* Command lines QEMU must refuse to start with */
+/* The targets of the PBR switch in the fabric, by Target ID */
+#define TARGET_FPORT1                   3
+#define TARGET_FPORT2                   4
+
+/*
+ * The Fabric Ports of a PBR switch, its ports linked to other PBR
+ * switches, are targets as well, of Target Type Fabric Port, one per
+ * port (CXL r4.0 Section 7.7.13.4), after the edge ports with lower port
+ * numbers.
+ */
+static void test_pbr_link_pid_targets(void)
+{
+    PIDTarget t[8];
+    uint16_t total, n;
+    SwitchState s;
+
+    switch_boot(&s, QEMU_PBR_FABRIC(""));
+    claim_primary(&s);
+
+    g_assert_cmphex(get_pid_targets(&s, 0, ARRAY_SIZE(t), &total, t, &n),
+                    ==, CXL_MBOX_RC_SUCCESS);
+    g_assert_cmpuint(total, ==, 5);
+    g_assert_cmpuint(n, ==, 5);
+    check_pid_target(&t[0], TARGET_DSP0, PID_TARGET_DS_EDGE_PORT, 0, 0,
+                     CXL_PBR_PID_NONE);
+    check_pid_target(&t[1], TARGET_DSP1, PID_TARGET_DS_EDGE_PORT, 0, 1,
+                     CXL_PBR_PID_NONE);
+    check_pid_target(&t[2], TARGET_USP, PID_TARGET_HOST_EDGE_PORT, 0, 2,
+                     CXL_PBR_PID_NONE);
+    check_pid_target(&t[3], TARGET_FPORT1, PID_TARGET_FABRIC_PORT, 0,
+                     PBR0_FPORT1, CXL_PBR_PID_NONE);
+    check_pid_target(&t[4], TARGET_FPORT2, PID_TARGET_FABRIC_PORT, 0,
+                     PBR0_FPORT2, CXL_PBR_PID_NONE);
+
+    switch_shutdown(&s);
+}
+
+/*
+ * Get the PIDs of the targets of the PBR switch in the fabric into @pid,
+ * by Target ID
+ */
+static void get_fabric_target_pids(SwitchState *s, uint16_t *pid)
+{
+    PIDTarget t[8];
+    uint16_t total, n;
+    int i;
+
+    g_assert_cmphex(get_pid_targets(s, 0, ARRAY_SIZE(t), &total, t, &n),
+                    ==, CXL_MBOX_RC_SUCCESS);
+    g_assert_cmpuint(n, ==, 5);
+    for (i = 0; i < n; i++) {
+        pid[i] = t[i].pid;
+    }
+}
+
+/*
+ * "A fabric port may be assigned one PID that can be shared among
+ * multiple fabric ports", but an edge port PID must be unique (CXL r4.0
+ * Section 7.7.13.4): two Fabric Ports may have the same PID, but no other
+ * target the PID of a Fabric Port, nor a Fabric Port that of another
+ * target. Machine reset clears the PIDs of the Fabric Ports.
+ */
+static void test_pbr_link_shared_pid(void)
+{
+    const PIDAssignment fports[] = {
+        { PID_A, TARGET_FPORT1, 0 },
+        { PID_A, TARGET_FPORT2, 0 },
+    };
+    const PIDAssignment dsp0_a[] = { { PID_A, TARGET_DSP0, 0 } };
+    const PIDAssignment dsp0_b[] = { { PID_B, TARGET_DSP0, 0 } };
+    const PIDAssignment fport2_b[] = { { PID_B, TARGET_FPORT2, 0 } };
+    const uint16_t shared[] = {
+        CXL_PBR_PID_NONE, CXL_PBR_PID_NONE, CXL_PBR_PID_NONE, PID_A, PID_A,
+    };
+    const uint16_t none[] = {
+        CXL_PBR_PID_NONE, CXL_PBR_PID_NONE, CXL_PBR_PID_NONE,
+        CXL_PBR_PID_NONE, CXL_PBR_PID_NONE,
+    };
+    uint16_t pid[5];
+    SwitchState s;
+
+    switch_boot(&s, QEMU_PBR_FABRIC(""));
+    claim_primary(&s);
+
+    g_assert_cmphex(configure_pids(&s, PID_ASSIGN, fports,
+                                   ARRAY_SIZE(fports)),
+                    ==, CXL_MBOX_RC_SUCCESS);
+    get_fabric_target_pids(&s, pid);
+    g_assert_cmpmem(pid, sizeof(pid), shared, sizeof(shared));
+
+    g_assert_cmphex(configure_pids(&s, PID_ASSIGN, dsp0_a,
+                                   ARRAY_SIZE(dsp0_a)),
+                    ==, CXL_MBOX_RC_INVALID_INPUT);
+    g_assert_cmphex(configure_pids(&s, PID_ASSIGN, dsp0_b,
+                                   ARRAY_SIZE(dsp0_b)),
+                    ==, CXL_MBOX_RC_SUCCESS);
+    g_assert_cmphex(configure_pids(&s, PID_ASSIGN, fport2_b,
+                                   ARRAY_SIZE(fport2_b)),
+                    ==, CXL_MBOX_RC_INVALID_INPUT);
+    g_assert_cmphex(configure_pids(&s, PID_CLEAR, dsp0_b,
+                                   ARRAY_SIZE(dsp0_b)),
+                    ==, CXL_MBOX_RC_SUCCESS);
+    get_fabric_target_pids(&s, pid);
+    g_assert_cmpmem(pid, sizeof(pid), shared, sizeof(shared));
+
+    cxl_mbox_uninit(&s.mb);
+    qtest_system_reset(s.qs->qts);
+    cxl_mbox_init(&s.mb, s.qs->pcibus, SWCCI_VENDOR_ID, SWCCI_DEVICE_ID,
+                  SWCCI_BAR);
+    claim_primary(&s);
+    get_fabric_target_pids(&s, pid);
+    g_assert_cmpmem(pid, sizeof(pid), none, sizeof(none));
+
+    switch_shutdown(&s);
+}
+
+/* A DRT entry may route to a Fabric Port, a physical port of the switch */
+static void test_pbr_link_drt(void)
+{
+    const DRTEntry fports[] = {
+        { DRT_PORT, PBR0_FPORT1 }, { DRT_PORT, PBR0_FPORT2 },
+    };
+    const DRTEntry no_port[] = { { DRT_PORT, PBR0_FPORT2 + 1 } };
+    SwitchState s;
+
+    switch_boot(&s, QEMU_PBR_FABRIC(""));
+    claim_primary(&s);
+
+    g_assert_cmphex(set_drt(&s, 0, PID_A, fports, ARRAY_SIZE(fports)),
+                    ==, CXL_MBOX_RC_SUCCESS);
+    check_drt(&s, 0, PID_A, fports, ARRAY_SIZE(fports));
+    g_assert_cmphex(set_drt(&s, 0, PID_C, no_port, ARRAY_SIZE(no_port)),
+                    ==, CXL_MBOX_RC_INVALID_INPUT);
+
+    switch_shutdown(&s);
+}
+
+/* A PBR link is part of the topology, which is fixed at startup */
+static void test_pbr_link_no_hotplug(void)
+{
+    QTestState *qts;
+    QDict *rsp;
+
+    qts = qtest_init("-machine q35 " QEMU_PBR_SWITCH1_DEV " "
+                     QEMU_PBR_SWITCH2_DEV);
+
+    rsp = qtest_qmp(qts, "{ 'execute': 'device_add', 'arguments': "
+                    "{ 'driver': 'cxl-pbr-link', 'id': 'isl0', "
+                    "'a': 'pbr1', 'a-port': 0, 'b': 'pbr2', 'b-port': 0 } }");
+    g_assert(qdict_haskey(rsp, "error"));
+    g_assert(strstr(qdict_get_str(qdict_get_qdict(rsp, "error"), "desc"),
+                    "does not support hotplugging"));
+    qobject_unref(rsp);
+
+    rsp = qtest_qmp(qts, "{ 'execute': 'qom-list', 'arguments': "
+                    "{ 'path': '/machine/peripheral/isl0' } }");
+    g_assert(qdict_haskey(rsp, "error"));
+    qobject_unref(rsp);
+
+    qtest_quit(qts);
+}
+
 typedef struct BadConfig {
     const char *name;
     const char *cmdline;
@@ -3384,6 +3579,53 @@ static const BadConfig bad_configs[] = {
         "-device cxl-downstream,id=dsp2,bus=us0,port=1,chassis=0,slot=6",
         "*'dsp2' has physical port number 1 of PBR switch 'pbr0', already "
         "used by 'dsp1'*",
+    }, {
+        /*
+         * CXL r4.0 Section 7.7.5: "PBR FPort may be connected only to a
+         * PBR FPort of a different PBR switch"
+         */
+        "link-same-switch",
+        QEMU_PBR_SWITCH1_DEV " "
+        QEMU_PBR_LINK("isl0", "pbr1", 0, "pbr1", 1),
+        "*PBR link 'isl0' must link two different PBR switches*",
+    }, {
+        /* Links are resolved when set: the switches must already exist */
+        "link-before-switch",
+        QEMU_PBR_SWITCH1_DEV " "
+        QEMU_PBR_LINK("isl0", "pbr1", 0, "pbr2", 0) " "
+        QEMU_PBR_SWITCH2_DEV,
+        "*Device 'pbr2' not found*",
+    }, {
+        "link-not-a-switch",
+        QEMU_PBR_SWITCH " "
+        QEMU_PBR_LINK("isl0", "pbr0", 8, "us0", 0),
+        "*Invalid parameter type for 'b', expected: cxl-pbr-switch*",
+    }, {
+        "link-one-end",
+        QEMU_PBR_SWITCH1_DEV " "
+        "-device cxl-pbr-link,id=isl0,a=pbr1,a-port=0,b-port=0",
+        "*PBR link 'isl0' must have both ends set*",
+    }, {
+        /* The physical ports of a switch have one number each */
+        "link-port-twice",
+        QEMU_PBR_SWITCH1_DEV " " QEMU_PBR_SWITCH2_DEV " "
+        "-device cxl-pbr-switch,id=pbr3 "
+        QEMU_PBR_LINK("isl0", "pbr1", 0, "pbr2", 0) " "
+        QEMU_PBR_LINK("isl1", "pbr1", 0, "pbr3", 0),
+        "*'isl1' has physical port number 0 of PBR switch 'pbr1', already "
+        "used by 'isl0'*",
+    }, {
+        "link-port-dsp",
+        QEMU_PBR_SWITCH " " QEMU_PBR_SWITCH1_DEV " "
+        QEMU_PBR_LINK("isl0", "pbr0", 1, "pbr1", 0),
+        "*'isl0' has physical port number 1 of PBR switch 'pbr0', already "
+        "used by 'dsp1'*",
+    }, {
+        "link-port-usp",
+        QEMU_PBR_SWITCH " " QEMU_PBR_SWITCH1_DEV " "
+        QEMU_PBR_LINK("isl0", "pbr1", 0, "pbr0", 2),
+        "*'isl0' has physical port number 2 of PBR switch 'pbr0', already "
+        "used by 'us0'*",
     },
 };
 
@@ -3720,6 +3962,10 @@ int main(int argc, char **argv)
     qtest_add_func("/cxl/pbr/pbr/fmapi/rgt-migrate", test_pbr_rgt_migrate);
     qtest_add_func("/cxl/pbr/pbr/port-state", test_pbr_port_state);
     qtest_add_func("/cxl/pbr/pbr/tunnel", test_pbr_tunnel);
+    qtest_add_func("/cxl/pbr/link/pid-targets", test_pbr_link_pid_targets);
+    qtest_add_func("/cxl/pbr/link/shared-pid", test_pbr_link_shared_pid);
+    qtest_add_func("/cxl/pbr/link/drt", test_pbr_link_drt);
+    qtest_add_func("/cxl/pbr/link/no-hotplug", test_pbr_link_no_hotplug);
     qtest_add_func("/cxl/pbr/pbr/mailbox-no-hotplug",
                    test_pbr_mailbox_no_hotplug);
     qtest_add_func("/cxl/pbr/pbr/mailbox-unplug", test_pbr_mailbox_unplug);

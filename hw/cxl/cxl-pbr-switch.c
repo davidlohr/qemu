@@ -88,19 +88,73 @@ static void cxl_pbr_switch_reset_targets(CXLPBRSwitch *s)
 static void cxl_pbr_switch_clear_ports(CXLPBRSwitch *s)
 {
     memset(s->port_role, 0, sizeof(s->port_role));
+    memset(s->port_link, 0, sizeof(s->port_link));
     memset(s->targets, 0, sizeof(s->targets));
     s->ntargets = 0;
 }
 
+static void cxl_pbr_switch_build_ports(CXLPBRSwitch *s);
+
 /*
  * The upstream port @usp of the switch is being unplugged, and the
- * downstream ports below it with it: the switch has no port left.
+ * downstream ports below it with it: the switch is left with its Fabric
+ * Ports, which keep their PIDs. Its targets are then those of a switch
+ * built without the upstream port, as on the destination of a migration.
  */
 void cxl_pbr_switch_del_usp(CXLPBRSwitch *s, PCIDevice *usp)
 {
-    if (s->usp == usp) {
-        s->usp = NULL;
-        cxl_pbr_switch_clear_ports(s);
+    g_autofree CXLPBRTarget *old = NULL;
+    uint16_t nold = s->ntargets;
+    int i, j;
+
+    if (s->usp != usp) {
+        return;
+    }
+
+    old = g_memdup2(s->targets, sizeof(s->targets));
+    s->usp = NULL;
+    cxl_pbr_switch_build_ports(s);
+    for (i = 0; i < s->ntargets; i++) {
+        for (j = 0; j < nold; j++) {
+            if (old[j].type == s->targets[i].type &&
+                old[j].phys_port == s->targets[i].phys_port) {
+                memcpy(s->targets[i].pid, old[j].pid,
+                       sizeof(s->targets[i].pid));
+            }
+        }
+    }
+}
+
+/*
+ * Add @link, a PBR link being realized, to the links of the switch. Its
+ * Fabric Port is found with the other ports when the machine is built.
+ */
+bool cxl_pbr_switch_add_link(CXLPBRSwitch *s, CXLPBRLink *link,
+                             Error **errp)
+{
+    if (s->num_links == ARRAY_SIZE(s->links)) {
+        error_setg(errp, "PBR switch '%s' has more than %zu links",
+                   object_get_canonical_path_component(OBJECT(s)),
+                   ARRAY_SIZE(s->links));
+        return false;
+    }
+    s->links[s->num_links++] = link;
+
+    return true;
+}
+
+/* Remove @link, being unrealized, from the links of the switch */
+void cxl_pbr_switch_del_link(CXLPBRSwitch *s, CXLPBRLink *link)
+{
+    int i;
+
+    for (i = 0; i < s->num_links; i++) {
+        if (s->links[i] == link) {
+            memmove(&s->links[i], &s->links[i + 1],
+                    (s->num_links - i - 1) * sizeof(s->links[0]));
+            s->links[--s->num_links] = NULL;
+            return;
+        }
     }
 }
 
@@ -165,14 +219,13 @@ static void cxl_pbr_switch_reset_tables(CXLPBRSwitch *s)
 typedef struct CXLPBRPortScan {
     CXLPBRSwitch *s;
     /* The device having each physical port number, while scanning */
-    PCIDevice *dev[CXL_PBR_MAX_PORTS];
+    DeviceState *dev[CXL_PBR_MAX_PORTS];
 } CXLPBRPortScan;
 
-static void cxl_pbr_switch_add_port(CXLPBRPortScan *scan, PCIDevice *d,
-                                    CXLPBRPortRole role)
+static void cxl_pbr_switch_add_port(CXLPBRPortScan *scan, DeviceState *d,
+                                    uint8_t port, CXLPBRPortRole role)
 {
     CXLPBRSwitch *s = scan->s;
-    uint8_t port = PCIE_PORT(d)->port;
 
     /* The physical ports of a switch have one number each */
     if (s->port_role[port] != CXL_PBR_PORT_UNUSED) {
@@ -191,38 +244,49 @@ static void cxl_pbr_switch_add_port(CXLPBRPortScan *scan, PCIDevice *d,
 static void cxl_pbr_switch_add_dsp(PCIBus *bus, PCIDevice *d, void *opaque)
 {
     if (object_dynamic_cast(OBJECT(d), TYPE_CXL_DSP)) {
-        cxl_pbr_switch_add_port(opaque, d, CXL_PBR_PORT_DS_EDGE);
+        cxl_pbr_switch_add_port(opaque, DEVICE(d), PCIE_PORT(d)->port,
+                                CXL_PBR_PORT_DS_EDGE);
     }
 }
 
 /*
  * Find the roles of the physical ports of the switch, and the targets to
  * which PIDs may be assigned (CXL r4.0 Section 7.7.13.4), once the
- * machine is built: its upstream port, the Host Edge Port of its one VCS,
- * VCS 0, and the downstream ports below that, its Downstream Edge Ports.
+ * machine is built: its upstream port, if any, the Host Edge Port of its
+ * one VCS, VCS 0, the downstream ports below that, its Downstream Edge
+ * Ports, and the ends of its PBR links, its Fabric Ports.
  */
 static void cxl_pbr_switch_build_ports(CXLPBRSwitch *s)
 {
     g_autofree CXLPBRPortScan *scan = g_new0(CXLPBRPortScan, 1);
-    int port;
+    int i, port;
 
     cxl_pbr_switch_clear_ports(s);
-    if (!s->usp) {
-        return;
-    }
 
     scan->s = s;
-    cxl_pbr_switch_add_port(scan, s->usp, CXL_PBR_PORT_HOST_EDGE);
-    pci_for_each_device_under_bus(&PCI_BRIDGE(s->usp)->sec_bus,
-                                  cxl_pbr_switch_add_dsp, scan);
+    if (s->usp) {
+        cxl_pbr_switch_add_port(scan, DEVICE(s->usp), PCIE_PORT(s->usp)->port,
+                                CXL_PBR_PORT_HOST_EDGE);
+        pci_for_each_device_under_bus(&PCI_BRIDGE(s->usp)->sec_bus,
+                                      cxl_pbr_switch_add_dsp, scan);
+    }
+    for (i = 0; i < s->num_links; i++) {
+        CXLPBRLink *link = s->links[i];
+
+        port = link->a == s ? link->a_port : link->b_port;
+        cxl_pbr_switch_add_port(scan, DEVICE(link), port,
+                                CXL_PBR_PORT_FABRIC);
+        s->port_link[port] = link;
+    }
 
     /*
-     * One target per edge port, in ascending physical port order. A Host
-     * Edge Port may be assigned several PIDs, one per instance, and a
+     * One target per port, in ascending physical port order. A Host Edge
+     * Port may be assigned several PIDs, one per instance, and a
      * Downstream Edge Port one (CXL r4.0 Section 7.7.13.4). Section
      * 7.7.6.5 allows a DSP more for CacheID or BI-ID translation, which is
      * not modeled: QEMU follows Section 7.7.13.4 (PBR design, section
-     * 17, S7).
+     * 17, S7). A Fabric Port may be assigned one PID, which it may share
+     * with other Fabric Ports (Section 7.7.13.4).
      */
     for (port = 0; port < CXL_PBR_MAX_PORTS; port++) {
         CXLPBRTarget *t = &s->targets[s->ntargets];
@@ -235,6 +299,10 @@ static void cxl_pbr_switch_build_ports(CXLPBRSwitch *s)
             break;
         case CXL_PBR_PORT_DS_EDGE:
             t->type = CXL_PBR_TARGET_DS_EDGE_PORT;
+            t->ninst = 1;
+            break;
+        case CXL_PBR_PORT_FABRIC:
+            t->type = CXL_PBR_TARGET_FABRIC_PORT;
             t->ninst = 1;
             break;
         default:

@@ -134,6 +134,8 @@ typedef enum CXLPBRPortRole {
     CXL_PBR_PORT_HOST_EDGE,
     /* A DSP of a VCS */
     CXL_PBR_PORT_DS_EDGE,
+    /* A Fabric Port, linked to a Fabric Port of another PBR switch */
+    CXL_PBR_PORT_FABRIC,
 } CXLPBRPortRole;
 
 /* Target Type, CXL r4.0 Section 7.7.13.4, Table 7-122 */
@@ -200,6 +202,26 @@ typedef struct CXLPBRRGTEntry {
 #define TYPE_CXL_PBR_SWITCH "cxl-pbr-switch"
 OBJECT_DECLARE_SIMPLE_TYPE(CXLPBRSwitch, CXL_PBR_SWITCH)
 
+/*
+ * A PBR link between Fabric Ports of two PBR switches, an Inter-Switch
+ * Link (CXL r4.0 Section 7.7.5). Neither end is a PCI device: ISL PPBs
+ * need no PCIe enumeration (Section 7.7.11.6).
+ */
+#define TYPE_CXL_PBR_LINK "cxl-pbr-link"
+OBJECT_DECLARE_SIMPLE_TYPE(CXLPBRLink, CXL_PBR_LINK)
+
+struct CXLPBRLink {
+    /*< private >*/
+    DeviceState parent_obj;
+
+    /*< public >*/
+    CXLPBRSwitch *a;
+    CXLPBRSwitch *b;
+    /* The physical port numbers of the Fabric Ports of a and b */
+    uint8_t a_port;
+    uint8_t b_port;
+};
+
 struct CXLPBRSwitch {
     /*< private >*/
     DeviceState parent_obj;
@@ -255,6 +277,9 @@ struct CXLPBRSwitch {
     uint32_t rgt_bytes;
     /* The upstream port of the switch's one VCS, NULL until it is realized */
     PCIDevice *usp;
+    /* The PBR links of the switch, as they are realized */
+    CXLPBRLink *links[CXL_PBR_MAX_PORTS];
+    uint16_t num_links;
 
     /*
      * The roles of the physical ports and the PID targets, found when the
@@ -262,6 +287,8 @@ struct CXLPBRSwitch {
      * The PIDs of the targets are FM-assigned state, the rest is derived.
      */
     CXLPBRPortRole port_role[CXL_PBR_MAX_PORTS];
+    /* The link of each Fabric Port */
+    CXLPBRLink *port_link[CXL_PBR_MAX_PORTS];
     /* In ascending physical port order: at most one per port */
     CXLPBRTarget targets[CXL_PBR_MAX_PORTS];
     uint16_t ntargets;
@@ -271,6 +298,9 @@ struct CXLPBRSwitch {
 CXLPBRSwitch *cxl_pbr_switch_from_cci(CXLCCI *cci);
 bool cxl_pbr_switch_check_usp(CXLPBRSwitch *s, PCIDevice *usp, Error **errp);
 void cxl_pbr_switch_del_usp(CXLPBRSwitch *s, PCIDevice *usp);
+bool cxl_pbr_switch_add_link(CXLPBRSwitch *s, CXLPBRLink *link,
+                             Error **errp);
+void cxl_pbr_switch_del_link(CXLPBRSwitch *s, CXLPBRLink *link);
 bool cxl_pbr_switch_target_has_pid(const CXLPBRSwitch *s, uint16_t pid);
 CXLPBRDRTEntry *cxl_pbr_switch_drt(CXLPBRSwitch *s, uint8_t drt);
 CXLPBRRGTEntry *cxl_pbr_switch_rgt(CXLPBRSwitch *s, uint8_t rgt);
