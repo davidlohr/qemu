@@ -10,13 +10,17 @@
 
 #include "qemu/osdep.h"
 #include "qapi/error.h"
+#include "qemu/error-report.h"
+#include "qemu/host-utils.h"
 #include "qemu/module.h"
 #include "migration/vmstate.h"
 #include "hw/core/qdev-properties.h"
 #include "hw/pci/pci_bridge.h"
+#include "hw/pci/pcie_port.h"
 #include "hw/cxl/cxl.h"
 #include "hw/cxl/cxl_pbr.h"
 #include "system/reset.h"
+#include "system/system.h"
 
 #define UI64_NULL (~0ULL)
 
@@ -48,6 +52,127 @@ bool cxl_pbr_switch_check_usp(CXLPBRSwitch *s, PCIDevice *usp, Error **errp)
     return true;
 }
 
+/* No PID is assigned to any target */
+static void cxl_pbr_switch_reset_targets(CXLPBRSwitch *s)
+{
+    int i, j;
+
+    for (i = 0; i < s->ntargets; i++) {
+        for (j = 0; j < ARRAY_SIZE(s->targets[i].pid); j++) {
+            s->targets[i].pid[j] = CXL_PBR_PID_NONE;
+        }
+    }
+}
+
+/* The switch has no port, and so no target */
+static void cxl_pbr_switch_clear_ports(CXLPBRSwitch *s)
+{
+    memset(s->port_role, 0, sizeof(s->port_role));
+    memset(s->targets, 0, sizeof(s->targets));
+    s->ntargets = 0;
+}
+
+/*
+ * The upstream port @usp of the switch is being unplugged, and the
+ * downstream ports below it with it: the switch has no port left.
+ */
+void cxl_pbr_switch_del_usp(CXLPBRSwitch *s, PCIDevice *usp)
+{
+    if (s->usp == usp) {
+        s->usp = NULL;
+        cxl_pbr_switch_clear_ports(s);
+    }
+}
+
+typedef struct CXLPBRPortScan {
+    CXLPBRSwitch *s;
+    /* The device having each physical port number, while scanning */
+    PCIDevice *dev[CXL_PBR_MAX_PORTS];
+} CXLPBRPortScan;
+
+static void cxl_pbr_switch_add_port(CXLPBRPortScan *scan, PCIDevice *d,
+                                    CXLPBRPortRole role)
+{
+    CXLPBRSwitch *s = scan->s;
+    uint8_t port = PCIE_PORT(d)->port;
+
+    /* The physical ports of a switch have one number each */
+    if (s->port_role[port] != CXL_PBR_PORT_UNUSED) {
+        error_report("'%s' has physical port number %u of PBR switch '%s', "
+                     "already used by '%s'",
+                     object_get_canonical_path_component(OBJECT(d)), port,
+                     object_get_canonical_path_component(OBJECT(s)),
+                     object_get_canonical_path_component(
+                         OBJECT(scan->dev[port])));
+        exit(1);
+    }
+    s->port_role[port] = role;
+    scan->dev[port] = d;
+}
+
+static void cxl_pbr_switch_add_dsp(PCIBus *bus, PCIDevice *d, void *opaque)
+{
+    if (object_dynamic_cast(OBJECT(d), TYPE_CXL_DSP)) {
+        cxl_pbr_switch_add_port(opaque, d, CXL_PBR_PORT_DS_EDGE);
+    }
+}
+
+/*
+ * Find the roles of the physical ports of the switch, and the targets to
+ * which PIDs may be assigned (CXL r4.0 Section 7.7.13.4), once the
+ * machine is built: its upstream port, the Host Edge Port of its one VCS,
+ * VCS 0, and the downstream ports below that, its Downstream Edge Ports.
+ */
+static void cxl_pbr_switch_build_ports(CXLPBRSwitch *s)
+{
+    g_autofree CXLPBRPortScan *scan = g_new0(CXLPBRPortScan, 1);
+    int port;
+
+    cxl_pbr_switch_clear_ports(s);
+    if (!s->usp) {
+        return;
+    }
+
+    scan->s = s;
+    cxl_pbr_switch_add_port(scan, s->usp, CXL_PBR_PORT_HOST_EDGE);
+    pci_for_each_device_under_bus(&PCI_BRIDGE(s->usp)->sec_bus,
+                                  cxl_pbr_switch_add_dsp, scan);
+
+    /*
+     * One target per edge port, in ascending physical port order. A Host
+     * Edge Port may be assigned several PIDs, one per instance, and a
+     * Downstream Edge Port one (CXL r4.0 Section 7.7.13.4). Section
+     * 7.7.6.5 allows a DSP more for CacheID or BI-ID translation, which is
+     * not modeled: QEMU follows Section 7.7.13.4 (PBR design, section
+     * 17, S7).
+     */
+    for (port = 0; port < CXL_PBR_MAX_PORTS; port++) {
+        CXLPBRTarget *t = &s->targets[s->ntargets];
+
+        switch (s->port_role[port]) {
+        case CXL_PBR_PORT_HOST_EDGE:
+            t->type = CXL_PBR_TARGET_HOST_EDGE_PORT;
+            t->vcs_id = 0;
+            t->ninst = s->host_pids;
+            break;
+        case CXL_PBR_PORT_DS_EDGE:
+            t->type = CXL_PBR_TARGET_DS_EDGE_PORT;
+            t->ninst = 1;
+            break;
+        default:
+            continue;
+        }
+        t->phys_port = port;
+        s->ntargets++;
+    }
+    cxl_pbr_switch_reset_targets(s);
+}
+
+static void cxl_pbr_switch_machine_done(Notifier *n, void *opaque)
+{
+    cxl_pbr_switch_build_ports(container_of(n, CXLPBRSwitch, machine_done));
+}
+
 static CXLPBRComponentState *cxl_pbr_switch_get_state(Object *obj)
 {
     return &CXL_PBR_SWITCH(obj)->comp;
@@ -55,6 +180,38 @@ static CXLPBRComponentState *cxl_pbr_switch_get_state(Object *obj)
 
 static void cxl_pbr_switch_realize(DeviceState *dev, Error **errp)
 {
+    CXLPBRSwitch *s = CXL_PBR_SWITCH(dev);
+
+    /* Number of DRTs "shall be greater than 0" (CXL r4.0 Table 7-114) */
+    if (s->num_drts < 1 || s->num_drts > CXL_PBR_MAX_DRTS) {
+        error_setg(errp, "num-drts must be between 1 and %d",
+                   CXL_PBR_MAX_DRTS);
+        return;
+    }
+    if (s->num_rgts > CXL_PBR_MAX_RGTS) {
+        error_setg(errp, "num-rgts must be at most %d", CXL_PBR_MAX_RGTS);
+        return;
+    }
+    /* "An RGT is a power-of-2-sized table with up to 256 entries" (7.7.6.3) */
+    if (!is_power_of_2(s->rgt_size) || s->rgt_size > CXL_PBR_RGT_MAX_SIZE) {
+        error_setg(errp, "rgt-size must be a power of 2 up to %d",
+                   CXL_PBR_RGT_MAX_SIZE);
+        return;
+    }
+    if (s->host_pids < 1 || s->host_pids > CXL_PBR_MAX_HOST_PIDS) {
+        error_setg(errp, "host-pids must be between 1 and %d",
+                   CXL_PBR_MAX_HOST_PIDS);
+        return;
+    }
+
+    /*
+     * The ports of the switch refer to it, and so are realized after it:
+     * they are known once the machine is built. The switch cannot be
+     * hotplugged, so that is still to come.
+     */
+    s->machine_done.notify = cxl_pbr_switch_machine_done;
+    qemu_add_machine_init_done_notifier(&s->machine_done);
+
     /*
      * The switch is reset with the machine only: the guest resetting the
      * ports or the devices below them leaves FM ownership and PIDs alone.
@@ -65,18 +222,69 @@ static void cxl_pbr_switch_realize(DeviceState *dev, Error **errp)
 
 static void cxl_pbr_switch_unrealize(DeviceState *dev)
 {
+    CXLPBRSwitch *s = CXL_PBR_SWITCH(dev);
+
     qemu_unregister_resettable(OBJECT(dev));
+    qemu_remove_machine_init_done_notifier(&s->machine_done);
 }
 
 static void cxl_pbr_switch_reset_hold(Object *obj, ResetType type)
 {
-    cxl_pbr_component_reset(&CXL_PBR_SWITCH(obj)->comp);
+    CXLPBRSwitch *s = CXL_PBR_SWITCH(obj);
+
+    cxl_pbr_component_reset(&s->comp);
+    cxl_pbr_switch_reset_targets(s);
 }
 
 static void cxl_pbr_switch_instance_init(Object *obj)
 {
     cxl_pbr_component_init(&CXL_PBR_SWITCH(obj)->comp);
 }
+
+static const VMStateDescription vmstate_cxl_pbr_target = {
+    .name = "cxl-pbr-target",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .fields = (const VMStateField[]) {
+        VMSTATE_UINT16_ARRAY(pid, CXLPBRTarget, CXL_PBR_MAX_HOST_PIDS),
+        VMSTATE_END_OF_LIST()
+    },
+};
+
+/* Sent only once the FM has assigned a PID to a target */
+static bool cxl_pbr_switch_targets_needed(void *opaque)
+{
+    CXLPBRSwitch *s = opaque;
+    int i, j;
+
+    for (i = 0; i < s->ntargets; i++) {
+        for (j = 0; j < s->targets[i].ninst; j++) {
+            if (s->targets[i].pid[j] != CXL_PBR_PID_NONE) {
+                return true;
+            }
+        }
+    }
+
+    return false;
+}
+
+/*
+ * The targets are found when the machine is built, before an incoming
+ * migration is loaded, so a destination built with the same devices has
+ * the same targets: only their PIDs are migrated.
+ */
+static const VMStateDescription vmstate_cxl_pbr_switch_targets = {
+    .name = TYPE_CXL_PBR_SWITCH "/targets",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .needed = cxl_pbr_switch_targets_needed,
+    .fields = (const VMStateField[]) {
+        VMSTATE_UINT16_EQUAL(ntargets, CXLPBRSwitch),
+        VMSTATE_STRUCT_VARRAY(targets, CXLPBRSwitch, ntargets, 1,
+                              vmstate_cxl_pbr_target, CXLPBRTarget),
+        VMSTATE_END_OF_LIST()
+    },
+};
 
 static const VMStateDescription vmstate_cxl_pbr_switch = {
     .name = TYPE_CXL_PBR_SWITCH,
@@ -87,10 +295,19 @@ static const VMStateDescription vmstate_cxl_pbr_switch = {
                        CXLPBRComponentState),
         VMSTATE_END_OF_LIST()
     },
+    .subsections = (const VMStateDescription * const []) {
+        &vmstate_cxl_pbr_switch_targets,
+        NULL
+    },
 };
 
 static const Property cxl_pbr_switch_props[] = {
     DEFINE_PROP_UINT64("sn", CXLPBRSwitch, sn, UI64_NULL),
+    DEFINE_PROP_UINT8("num-drts", CXLPBRSwitch, num_drts, 1),
+    DEFINE_PROP_UINT8("num-rgts", CXLPBRSwitch, num_rgts, 0),
+    DEFINE_PROP_UINT16("rgt-size", CXLPBRSwitch, rgt_size,
+                       CXL_PBR_RGT_MAX_SIZE),
+    DEFINE_PROP_UINT8("host-pids", CXLPBRSwitch, host_pids, 1),
 };
 
 static void cxl_pbr_switch_class_init(ObjectClass *oc, const void *data)

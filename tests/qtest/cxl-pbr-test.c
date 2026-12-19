@@ -520,6 +520,15 @@ static void test_pbr_switch_create(void)
     /* No serial number by default */
     g_assert_cmphex(qom_get_uint(qts, "/machine/peripheral/pbr1", "sn"),
                     ==, UINT64_MAX);
+    /* One DRT, no RGT, one PID for the upstream port by default */
+    g_assert_cmpuint(qom_get_uint(qts, "/machine/peripheral/pbr1",
+                                  "num-drts"), ==, 1);
+    g_assert_cmpuint(qom_get_uint(qts, "/machine/peripheral/pbr1",
+                                  "num-rgts"), ==, 0);
+    g_assert_cmpuint(qom_get_uint(qts, "/machine/peripheral/pbr1",
+                                  "rgt-size"), ==, 256);
+    g_assert_cmpuint(qom_get_uint(qts, "/machine/peripheral/pbr1",
+                                  "host-pids"), ==, 1);
 
     qtest_quit(qts);
 }
@@ -1550,8 +1559,66 @@ static const BadConfig bad_configs[] = {
         "-global cxl-switch-mailbox-cci.x-ingress-fm-pid=0x10",
         "*x-ingress-fm-pid needs a target that is an upstream port of a "
         "PBR switch*",
+    }, {
+        /* CXL r4.0 Table 7-114: Number of DRTs shall be greater than 0 */
+        "num-drts-0",
+        "-device cxl-pbr-switch,id=pbr0,num-drts=0",
+        "*num-drts must be between 1 and 16*",
+    }, {
+        "num-drts-17",
+        "-device cxl-pbr-switch,id=pbr0,num-drts=17",
+        "*num-drts must be between 1 and 16*",
+    }, {
+        "num-rgts-17",
+        "-device cxl-pbr-switch,id=pbr0,num-rgts=17",
+        "*num-rgts must be at most 16*",
+    }, {
+        /* CXL r4.0 Section 7.7.6.3: an RGT is a power of 2, up to 256 */
+        "rgt-size-0",
+        "-device cxl-pbr-switch,id=pbr0,num-rgts=1,rgt-size=0",
+        "*rgt-size must be a power of 2 up to 256*",
+    }, {
+        "rgt-size-3",
+        "-device cxl-pbr-switch,id=pbr0,num-rgts=1,rgt-size=3",
+        "*rgt-size must be a power of 2 up to 256*",
+    }, {
+        "rgt-size-512",
+        "-device cxl-pbr-switch,id=pbr0,num-rgts=1,rgt-size=512",
+        "*rgt-size must be a power of 2 up to 256*",
+    }, {
+        "host-pids-0",
+        "-device cxl-pbr-switch,id=pbr0,host-pids=0",
+        "*host-pids must be between 1 and 8*",
+    }, {
+        "host-pids-9",
+        "-device cxl-pbr-switch,id=pbr0,host-pids=9",
+        "*host-pids must be between 1 and 8*",
+    }, {
+        /* The physical ports of a switch have one number each */
+        "port-number-usp-dsp",
+        QEMU_PBR_SWITCH " "
+        "-device cxl-downstream,id=dsp2,bus=us0,port=2,chassis=0,slot=6",
+        "*'dsp2' has physical port number 2 of PBR switch 'pbr0', already "
+        "used by 'us0'*",
+    }, {
+        "port-number-dsp-dsp",
+        QEMU_PBR_SWITCH " "
+        "-device cxl-downstream,id=dsp2,bus=us0,port=1,chassis=0,slot=6",
+        "*'dsp2' has physical port number 1 of PBR switch 'pbr0', already "
+        "used by 'dsp1'*",
     },
 };
+
+/*
+ * An HBR switch is not checked for physical port numbers used twice, as
+ * before.
+ */
+static void test_hbr_port_number_twice(void)
+{
+    qtest_quit(qtest_init(QEMU_HBR_SWITCH " "
+                          "-device cxl-downstream,id=dsp2,bus=us0,port=1,"
+                          "chassis=0,slot=6"));
+}
 
 static void test_bad_config(const void *data)
 {
@@ -1784,6 +1851,8 @@ int main(int argc, char **argv)
 
     qtest_add_func("/cxl/pbr/hbr/tunnel-t3-read-cdat-limit",
                    test_hbr_tunnel_t3_read_cdat_limit);
+    qtest_add_func("/cxl/pbr/hbr/port-number-twice",
+                   test_hbr_port_number_twice);
     qtest_add_func("/cxl/pbr/switch/create", test_pbr_switch_create);
     qtest_add_func("/cxl/pbr/switch/bad-sn", test_pbr_switch_bad_sn);
     qtest_add_func("/cxl/pbr/switch/no-hotplug", test_pbr_switch_no_hotplug);

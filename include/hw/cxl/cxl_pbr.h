@@ -7,6 +7,7 @@
 #ifndef CXL_PBR_H
 #define CXL_PBR_H
 
+#include "qemu/notify.h"
 #include "qemu/uuid.h"
 #include "qom/object.h"
 #include "hw/cxl/cxl_device.h"
@@ -102,6 +103,52 @@ bool cxl_pbr_is_secondary(const CXLPBRComponentState *s, uint16_t req);
 bool cxl_pbr_cmd_allowed_unowned(uint8_t set, uint8_t cmd);
 bool cxl_pbr_cci_restricted(CXLCCI *cci);
 
+/* Physical port numbers are 8-bit, CXL r4.0 Section 7.6.7.1.1 */
+#define CXL_PBR_MAX_PORTS 256
+
+/*
+ * DRTs and RGTs a switch may have. Number of DRTs and Number of RGTs are
+ * 8-bit (CXL r4.0 Table 7-114); QEMU supports fewer.
+ */
+#define CXL_PBR_MAX_DRTS 16
+#define CXL_PBR_MAX_RGTS 16
+/* An RGT has a power of 2 entries, up to 256 (CXL r4.0 Section 7.7.6.3) */
+#define CXL_PBR_RGT_MAX_SIZE 256
+/*
+ * PIDs a Host Edge Port may be assigned, as instances of one PID target
+ * (CXL r4.0 Section 7.7.6.5). Instance ID is 8-bit (Table 7-122); QEMU
+ * supports fewer.
+ */
+#define CXL_PBR_MAX_HOST_PIDS 8
+
+/* The role of a physical port of a PBR switch (CXL r4.0 Section 7.7.6.1) */
+typedef enum CXLPBRPortRole {
+    CXL_PBR_PORT_UNUSED = 0,
+    /* The USP of a VCS, connected to a host root port */
+    CXL_PBR_PORT_HOST_EDGE,
+    /* A DSP of a VCS */
+    CXL_PBR_PORT_DS_EDGE,
+} CXLPBRPortRole;
+
+/* Target Type, CXL r4.0 Section 7.7.13.4, Table 7-122 */
+#define CXL_PBR_TARGET_FABRIC_PORT          0x0
+#define CXL_PBR_TARGET_HOST_EDGE_PORT       0x1
+#define CXL_PBR_TARGET_DS_EDGE_PORT         0x2
+
+/*
+ * A target to which PIDs may be assigned (CXL r4.0 Section 7.7.13.4):
+ * one per edge port, with one PID for each of its instances.
+ */
+typedef struct CXLPBRTarget {
+    uint8_t type;
+    uint8_t phys_port;
+    /* Valid for a Host Edge Port only */
+    uint8_t vcs_id;
+    uint8_t ninst;
+    /* CXL_PBR_PID_NONE if unassigned */
+    uint16_t pid[CXL_PBR_MAX_HOST_PIDS];
+} CXLPBRTarget;
+
 /* A PBR switch, a cxl-pbr-component */
 #define TYPE_CXL_PBR_SWITCH "cxl-pbr-switch"
 OBJECT_DECLARE_SIMPLE_TYPE(CXLPBRSwitch, CXL_PBR_SWITCH)
@@ -112,11 +159,29 @@ struct CXLPBRSwitch {
 
     /*< public >*/
     uint64_t sn;
+    uint8_t num_drts;
+    uint8_t num_rgts;
+    uint16_t rgt_size;
+    /* PIDs that may be assigned to the Host Edge Port */
+    uint8_t host_pids;
+
     CXLPBRComponentState comp;
     /* The upstream port of the switch's one VCS, NULL until it is realized */
     PCIDevice *usp;
+
+    /*
+     * The roles of the physical ports and the PID targets, found when the
+     * machine is built, as is the topology (cxl_pbr_switch_build_ports()).
+     * The PIDs of the targets are FM-assigned state, the rest is derived.
+     */
+    CXLPBRPortRole port_role[CXL_PBR_MAX_PORTS];
+    /* In ascending physical port order: at most one per port */
+    CXLPBRTarget targets[CXL_PBR_MAX_PORTS];
+    uint16_t ntargets;
+    Notifier machine_done;
 };
 
 bool cxl_pbr_switch_check_usp(CXLPBRSwitch *s, PCIDevice *usp, Error **errp);
+void cxl_pbr_switch_del_usp(CXLPBRSwitch *s, PCIDevice *usp);
 
 #endif /* CXL_PBR_H */

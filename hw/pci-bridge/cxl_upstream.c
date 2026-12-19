@@ -372,8 +372,8 @@ static void cxl_usp_exitfn(PCIDevice *d)
 {
     CXLUpstreamPort *usp = CXL_USP(d);
 
-    if (usp->pbr && usp->pbr->usp == d) {
-        usp->pbr->usp = NULL;
+    if (usp->pbr) {
+        cxl_pbr_switch_del_usp(usp->pbr, d);
     }
     pcie_aer_exit(d);
     pcie_cap_exit(d);
