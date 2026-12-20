@@ -305,7 +305,12 @@ static void cxl_usp_realize(PCIDevice *d, Error **errp)
     MemoryRegion *component_bar = &cregs->component_registers;
     int rc;
 
-    if (usp->pbr && !cxl_pbr_switch_check_usp(usp->pbr, d, errp)) {
+    if (usp->pbr) {
+        if (!cxl_pbr_switch_check_usp(usp->pbr, d, usp->vcs_id, errp)) {
+            return;
+        }
+    } else if (usp->vcs_id != CXL_PBR_VCS_ID_AUTO) {
+        error_setg(errp, "vcs-id needs pbr-switch");
         return;
     }
 
@@ -355,7 +360,7 @@ static void cxl_usp_realize(PCIDevice *d, Error **errp)
     }
 
     if (usp->pbr) {
-        usp->pbr->usp = d;
+        cxl_pbr_switch_add_usp(usp->pbr, d, usp->vcs_id);
     }
 
     return;
@@ -391,6 +396,7 @@ static const Property cxl_upstream_props[] = {
     DEFINE_PROP_BOOL("x-256b-flit", CXLUpstreamPort, flitmode, false),
     DEFINE_PROP_LINK("pbr-switch", CXLUpstreamPort, pbr, TYPE_CXL_PBR_SWITCH,
                      CXLPBRSwitch *),
+    DEFINE_PROP_UINT8("vcs-id", CXLUpstreamPort, vcs_id, CXL_PBR_VCS_ID_AUTO),
 };
 
 static void cxl_upstream_class_init(ObjectClass *oc, const void *data)

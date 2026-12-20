@@ -27,6 +27,11 @@ typedef struct CXLUpstreamPort {
     CXLTimestamp timestamp;
     /* The PBR switch this is an upstream port of, NULL in an HBR switch */
     struct CXLPBRSwitch *pbr;
+    /*
+     * The ID of the VCS of the port in the PBR switch, CXL_PBR_VCS_ID_AUTO
+     * for the lowest free one
+     */
+    uint8_t vcs_id;
 } CXLUpstreamPort;
 
 #endif /* CXL_SUP_H */

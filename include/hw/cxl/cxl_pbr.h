@@ -128,6 +128,20 @@ bool cxl_pbr_cci_restricted(CXLCCI *cci);
  */
 #define CXL_PBR_MAX_HOST_PIDS 8
 
+/*
+ * VCSs a PBR switch may have. VCS IDs are 8-bit (CXL r4.0 Table 7-18,
+ * Active VCS Bitmask); QEMU supports fewer.
+ */
+#define CXL_PBR_MAX_VCS 16
+/* vcs-id of an upstream port whose VCS takes the lowest free VCS ID */
+#define CXL_PBR_VCS_ID_AUTO 0xff
+
+/* A VCS of a PBR switch (CXL r4.0 Section 7.7.6.1) */
+typedef struct CXLPBRVCS {
+    /* The upstream port of the VCS, NULL if there is no VCS of this ID */
+    PCIDevice *usp;
+} CXLPBRVCS;
+
 /* The role of a physical port of a PBR switch (CXL r4.0 Section 7.7.6.1) */
 typedef enum CXLPBRPortRole {
     CXL_PBR_PORT_UNUSED = 0,
@@ -276,8 +290,11 @@ struct CXLPBRSwitch {
     uint32_t drt_bytes;
     uint8_t *rgt;
     uint32_t rgt_bytes;
-    /* The upstream port of the switch's one VCS, NULL until it is realized */
-    PCIDevice *usp;
+    /*
+     * The VCSs of the switch, by VCS ID, as their upstream ports are
+     * realized. A VCS keeps its ID until its upstream port is unplugged.
+     */
+    CXLPBRVCS vcs[CXL_PBR_MAX_VCS];
     /* The PBR links of the switch, as they are realized */
     CXLPBRLink *links[CXL_PBR_MAX_PORTS];
     uint16_t num_links;
@@ -288,6 +305,10 @@ struct CXLPBRSwitch {
      * The PIDs of the targets are FM-assigned state, the rest is derived.
      */
     CXLPBRPortRole port_role[CXL_PBR_MAX_PORTS];
+    /* The upstream or downstream port of each edge port */
+    PCIDevice *port_dev[CXL_PBR_MAX_PORTS];
+    /* The VCS of each Host Edge Port */
+    uint8_t port_vcs[CXL_PBR_MAX_PORTS];
     /* The link of each Fabric Port */
     CXLPBRLink *port_link[CXL_PBR_MAX_PORTS];
     /* In ascending physical port order: at most one per port */
@@ -297,7 +318,11 @@ struct CXLPBRSwitch {
 };
 
 CXLPBRSwitch *cxl_pbr_switch_from_cci(CXLCCI *cci);
-bool cxl_pbr_switch_check_usp(CXLPBRSwitch *s, PCIDevice *usp, Error **errp);
+bool cxl_pbr_switch_check_usp(CXLPBRSwitch *s, PCIDevice *usp,
+                              uint8_t vcs_id, Error **errp);
+void cxl_pbr_switch_add_usp(CXLPBRSwitch *s, PCIDevice *usp, uint8_t vcs_id);
+int cxl_pbr_switch_num_vcs(const CXLPBRSwitch *s);
+PCIDevice *cxl_pbr_switch_edge_port(const CXLPBRSwitch *s, uint8_t port);
 void cxl_pbr_switch_del_usp(CXLPBRSwitch *s, PCIDevice *usp);
 bool cxl_pbr_switch_add_link(CXLPBRSwitch *s, CXLPBRLink *link,
                              Error **errp);

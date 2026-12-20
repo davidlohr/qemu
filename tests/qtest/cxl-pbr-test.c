@@ -135,6 +135,12 @@
 #define CXL_OP_GET_RGT                  0x570a
 #define CXL_OP_SET_RGT                  0x570b
 
+/*
+ * Number of VCSs that Identify Switch Device reports for a PBR switch, the
+ * most it supports (CXL r4.0 Table 7-18)
+ */
+#define PBR_MAX_VCS                     16
+
 /* CXL r4.0 Table 8-303: PID field value for none assigned or no FM */
 #define CXL_PBR_PID_NONE                0xfff
 
@@ -194,6 +200,8 @@ typedef struct SwitchConfig {
      * accepts only a few commands until then (CXL r4.0 Section 7.7.12.2).
      */
     bool claim;
+    /* The Number of VCSs that Identify Switch Device reports */
+    uint8_t num_vcss;
 } SwitchConfig;
 
 static void claim_primary(SwitchState *s);
@@ -249,8 +257,8 @@ static void test_hbr_identify_switch_device(const void *data)
     g_assert_cmpuint(outlen, ==, 0x49);
     /* Number of Physical Ports: the USP and two DSPs */
     g_assert_cmpuint(out[0x2], ==, 3);
-    /* Number of VCSs */
-    g_assert_cmpuint(out[0x3], ==, 1);
+    /* Number of VCSs, the most the switch supports */
+    g_assert_cmpuint(out[0x3], ==, ((const SwitchConfig *)data)->num_vcss);
     /* Active Port Bitmask: DSP ports 0 and 1, USP port 2 */
     g_assert_cmphex(out[0x4], ==, 0x7);
     /* Active VCS Bitmask */
@@ -3619,7 +3627,7 @@ static void test_pbr_link_identify_switch_device(void)
     g_assert_cmpuint(outlen, ==, 0x49);
     /* Number of Physical Ports: the USP, two DSPs and two Fabric Ports */
     g_assert_cmpuint(out[0x2], ==, 5);
-    g_assert_cmpuint(out[0x3], ==, 1);
+    g_assert_cmpuint(out[0x3], ==, PBR_MAX_VCS);
     /* Active Port Bitmask: ports 0 to 2, and 8 and 9 */
     g_assert_cmphex(out[0x4], ==, 0x07);
     g_assert_cmphex(out[0x5], ==, 0x03);
@@ -4395,7 +4403,7 @@ static void test_pbr_crawl_identify_switch_device(void)
     g_assert_cmpuint(outlen, ==, sizeof(out));
     /* Two Fabric Ports */
     g_assert_cmpuint(out[0x2], ==, 2);
-    g_assert_cmpuint(out[0x3], ==, 1);
+    g_assert_cmpuint(out[0x3], ==, PBR_MAX_VCS);
     g_assert_cmphex(out[0x24], ==, 0);
     g_assert_cmpuint(lduw_le_p(out + 0x44), ==, 0);
 
@@ -4724,6 +4732,33 @@ static void test_pbr_crawl_pid_peer_drt(void)
     switch_shutdown(&s);
 }
 
+/*
+ * A second VCS of the PBR switch of QEMU_PBR_SWITCH_FMAPI(), with upstream
+ * port us1, physical port 3, below a second root port, and a DSP, port 4,
+ * with a Type 3 device below it. us1 comes after us0, and so has VCS ID 1.
+ */
+#define T3B_SN              0x4
+#define QEMU_PBR_VCS1(usp_opts) \
+    "-object memory-backend-ram,id=vmem1,size=256M " \
+    "-device cxl-rp,id=rp1,bus=cxl.1,port=1,chassis=0,slot=3 " \
+    "-device cxl-upstream,id=us1,bus=rp1,port=3,sn=0x1235," \
+    "pbr-switch=pbr0" usp_opts " " \
+    "-device cxl-downstream,id=dsp3,bus=us1,port=4,chassis=0,slot=6 " \
+    "-device cxl-type3,id=t3b,bus=dsp3,volatile-memdev=vmem1," \
+    "sn=" stringify(T3B_SN)
+#define QEMU_PBR_TWO_VCS \
+    QEMU_PBR_SWITCH_FMAPI("") " " QEMU_PBR_VCS1("")
+
+/* The Switch Mailbox CCI of us1, at 00:06.0, used by the FM of PID @pid */
+#define QEMU_PBR_VCS1_MBOX(pid) \
+    "-device cxl-switch-mailbox-cci,id=swcci1,bus=pcie.0,addr=0x6," \
+    "target=us1,x-ingress-fm-pid=" stringify(pid)
+
+/* The targets of the PBR switch with two VCSs, by Target ID */
+#define TARGET_VCS0_USP                 2
+#define TARGET_VCS1_USP                 3
+#define TARGET_VCS1_DSP                 4
+
 /* A PBR link is part of the topology, which is fixed at startup */
 static void test_pbr_link_no_hotplug(void)
 {
@@ -4774,12 +4809,26 @@ static const BadConfig bad_configs[] = {
         "*'us1', an upstream port of PBR switch 'pbr0', must be connected "
         "to a cxl-rp*",
     }, {
-        /* One VCS only */
-        "second-usp",
+        /* The physical ports of all VCSs have one number each */
+        "port-number-two-vcs",
         QEMU_PBR_SWITCH " "
         "-device cxl-rp,id=rp1,bus=cxl.1,port=1,chassis=0,slot=3 "
-        "-device cxl-upstream,id=us1,bus=rp1,pbr-switch=pbr0",
-        "*PBR switch 'pbr0' already has upstream port 'us0'*",
+        "-device cxl-upstream,id=us1,bus=rp1,port=0,pbr-switch=pbr0",
+        "*'us1' has physical port number 0 of PBR switch 'pbr0', already "
+        "used by 'dsp0'*",
+    }, {
+        "vcs-id-twice",
+        QEMU_PBR_SWITCH_DEV " " QEMU_SWITCH(",pbr-switch=pbr0,vcs-id=1") " "
+        QEMU_PBR_VCS1(",vcs-id=1"),
+        "*VCS 1 of PBR switch 'pbr0' already has upstream port 'us0'*",
+    }, {
+        "vcs-id-too-big",
+        QEMU_PBR_SWITCH_DEV " " QEMU_SWITCH(",pbr-switch=pbr0,vcs-id=16"),
+        "*vcs-id must be below 16*",
+    }, {
+        "vcs-id-hbr",
+        QEMU_SWITCH(",vcs-id=1"),
+        "*vcs-id needs pbr-switch*",
     }, {
         /* The functions targeting a USP share its CCI, one ingress */
         "second-mailbox",
@@ -5110,6 +5159,282 @@ static void test_pbr_mailbox_unplug(void)
     unlink(path);
 }
 
+/*
+ * CXL r4.0 Section 7.6.7.1.1: Identify Switch Device (Opcode 5100h),
+ * Table 7-18, in @out
+ */
+static void identify_switch_device(SwitchState *s, uint8_t *out)
+{
+    size_t outlen = 0x49;
+
+    g_assert_cmphex(switch_cmd(s, CXL_OP_IDENTIFY_SWITCH_DEVICE, NULL, 0,
+                               out, &outlen), ==, CXL_MBOX_RC_SUCCESS);
+    g_assert_cmpuint(outlen, ==, 0x49);
+}
+
+/*
+ * A PBR switch may have several VCSs, each with its upstream port below a
+ * root port (CXL r4.0 Section 7.7.6.1): Identify Switch Device counts and
+ * lists them, with the ports and vPPBs of all of them.
+ */
+static void test_pbr_vcs_identify_switch_device(void)
+{
+    uint8_t out[0x49];
+    SwitchState s;
+
+    switch_boot(&s, QEMU_PBR_TWO_VCS);
+    claim_primary(&s);
+
+    identify_switch_device(&s, out);
+    /*
+     * Number of Physical Ports, and Number of VCSs, the most the switch
+     * supports (CXL r4.0 Table 7-18)
+     */
+    g_assert_cmpuint(out[0x2], ==, 5);
+    g_assert_cmpuint(out[0x3], ==, PBR_MAX_VCS);
+    /* Active Port Bitmask: ports 0 to 4, and Active VCS Bitmask */
+    g_assert_cmphex(out[0x4], ==, 0x1f);
+    g_assert_cmphex(out[0x24], ==, 0x3);
+    /* Total Number of vPPBs and Number of Bound vPPBs: 3 + 2 */
+    g_assert_cmpuint(lduw_le_p(out + 0x44), ==, 5);
+    g_assert_cmpuint(lduw_le_p(out + 0x46), ==, 5);
+
+    switch_shutdown(&s);
+}
+
+/*
+ * Get PID Target List lists the Host Edge Port of each VCS with its VCS
+ * ID, and the Downstream Edge Ports of all VCSs, in physical port order.
+ */
+static void test_pbr_vcs_pid_targets(void)
+{
+    PIDTarget t[8];
+    uint16_t total, n;
+    SwitchState s;
+
+    switch_boot(&s, QEMU_PBR_TWO_VCS);
+    claim_primary(&s);
+
+    g_assert_cmphex(get_pid_targets(&s, 0, ARRAY_SIZE(t), &total, t, &n),
+                    ==, CXL_MBOX_RC_SUCCESS);
+    g_assert_cmpuint(total, ==, 5);
+    g_assert_cmpuint(n, ==, 5);
+    check_pid_target(&t[0], 0, PID_TARGET_DS_EDGE_PORT, 0, 0,
+                     CXL_PBR_PID_NONE);
+    check_pid_target(&t[1], 1, PID_TARGET_DS_EDGE_PORT, 0, 1,
+                     CXL_PBR_PID_NONE);
+    check_pid_target(&t[2], TARGET_VCS0_USP, PID_TARGET_HOST_EDGE_PORT, 0,
+                     2, CXL_PBR_PID_NONE);
+    g_assert_cmpuint(t[3].id, ==, TARGET_VCS1_USP);
+    g_assert_cmpuint(t[3].type, ==, PID_TARGET_HOST_EDGE_PORT);
+    g_assert_cmpuint(t[3].vcs, ==, 1);
+    g_assert_cmpuint(t[3].port, ==, 3);
+    check_pid_target(&t[4], TARGET_VCS1_DSP, PID_TARGET_DS_EDGE_PORT, 0, 4,
+                     CXL_PBR_PID_NONE);
+
+    switch_shutdown(&s);
+}
+
+/*
+ * The physical ports of a switch are those of all its VCSs: the Switch
+ * Mailbox CCI of one VCS reports the state of the ports of another, and
+ * the device below them, an SLD that the Tunnel Management Command does
+ * not reach.
+ */
+static void test_pbr_vcs_ports(void)
+{
+    uint8_t info[0x10];
+    SwitchState s;
+    uint16_t rc;
+
+    switch_boot(&s, QEMU_PBR_TWO_VCS);
+    claim_primary(&s);
+
+    get_port_state(&s, 3, info);
+    g_assert_cmphex(info[0x1] & 0xf, ==, PORT_STATE_USP);
+    get_port_state(&s, 4, info);
+    g_assert_cmphex(info[0x1] & 0xf, ==, PORT_STATE_DSP);
+    g_assert_cmphex(info[0x4], ==, PORT_DEV_TYPE_3_SLD);
+    g_assert_cmphex(info[0x5] & PORT_SUPPORTS_PBR, ==, PORT_SUPPORTS_PBR);
+
+    g_assert_cmphex(cxl_mbox_tunnel(&s.mb, 4, CXL_OP_IDENTIFY, NULL, 0,
+                                    NULL, NULL, &rc),
+                    ==, CXL_MBOX_RC_INVALID_INPUT);
+    g_assert_cmphex(cxl_mbox_tunnel(&s.mb, 3, CXL_OP_IDENTIFY, NULL, 0,
+                                    NULL, NULL, &rc),
+                    ==, CXL_MBOX_RC_INVALID_INPUT);
+
+    switch_shutdown(&s);
+}
+
+/*
+ * vcs-id gives the VCS of an upstream port its ID, which is otherwise the
+ * lowest free one when the port is realized.
+ */
+static void test_pbr_vcs_id(void)
+{
+    uint8_t out[0x49];
+    PIDTarget t[8];
+    uint16_t total, n;
+    SwitchState s;
+
+    switch_boot(&s, QEMU_PBR_SWITCH_DEV ",x-mailbox-fmapi=on "
+                QEMU_SWITCH(",pbr-switch=pbr0,vcs-id=5") " "
+                QEMU_PBR_VCS1(""));
+    claim_primary(&s);
+
+    identify_switch_device(&s, out);
+    g_assert_cmpuint(out[0x3], ==, PBR_MAX_VCS);
+    g_assert_cmphex(out[0x24], ==, 0x21);
+
+    g_assert_cmphex(get_pid_targets(&s, 0, ARRAY_SIZE(t), &total, t, &n),
+                    ==, CXL_MBOX_RC_SUCCESS);
+    g_assert_cmpuint(n, ==, 5);
+    g_assert_cmpuint(t[TARGET_VCS0_USP].vcs, ==, 5);
+    g_assert_cmpuint(t[TARGET_VCS1_USP].vcs, ==, 0);
+
+    switch_shutdown(&s);
+
+    /*
+     * A switch whose one VCS has ID 5 supports as many VCSs as another,
+     * the VCS IDs an FM may find in the Active VCS Bitmask
+     */
+    switch_boot(&s, QEMU_PBR_SWITCH_DEV ",x-mailbox-fmapi=on "
+                QEMU_SWITCH(",pbr-switch=pbr0,vcs-id=5"));
+    claim_primary(&s);
+
+    identify_switch_device(&s, out);
+    g_assert_cmpuint(out[0x3], ==, PBR_MAX_VCS);
+    g_assert_cmphex(out[0x24], ==, 0x20);
+
+    switch_shutdown(&s);
+}
+
+/*
+ * Each VCS has its own Switch Mailbox CCI, an ingress of the switch of its
+ * own: the secondary FM, which uses that of us1, is promoted there with
+ * Claim Ownership operation 3 (PBR design, section 7.3), and then manages
+ * the switch, while the FM using that of us0 no longer may.
+ */
+static void test_pbr_vcs_promote(void)
+{
+    uint8_t out[0x49];
+    SwitchState s0 = {}, s1 = {};
+
+    s0.qs = qtest_pc_boot("%s", QEMU_PBR_TWO_VCS " "
+                          QEMU_PBR_VCS1_MBOX(FM_S_PID));
+    s1.qs = s0.qs;
+    cxl_mbox_init_at(&s0.mb, s0.qs->pcibus, SWCCI0_DEVFN, SWCCI_BAR);
+    cxl_mbox_init_at(&s1.mb, s1.qs->pcibus, SWCCI1_DEVFN, SWCCI_BAR);
+
+    claim_primary(&s0);
+    g_assert_cmphex(claim(&s0, CLAIM_REGISTER_SECONDARY, FM_S_PID,
+                          fm_s_uuid, 0), ==, CXL_MBOX_RC_SUCCESS);
+    /* Until promoted, the secondary FM may not manage the switch */
+    g_assert_cmphex(switch_cmd(&s1, CXL_OP_IDENTIFY_SWITCH_DEVICE, NULL, 0,
+                               NULL, NULL), ==, CXL_MBOX_RC_UNSUPPORTED);
+
+    g_assert_cmphex(claim(&s1, CLAIM_PROMOTE_SECONDARY, 0, NULL, 0),
+                    ==, CXL_MBOX_RC_SUCCESS);
+    check_pbr(&s1, SW_PID, FM_S_PID, fm_s_uuid, CXL_PBR_PID_NONE, zero_uuid);
+    identify_switch_device(&s1, out);
+    g_assert_cmphex(out[0x24], ==, 0x3);
+    g_assert_cmphex(switch_cmd(&s0, CXL_OP_IDENTIFY_SWITCH_DEVICE, NULL, 0,
+                               NULL, NULL), ==, CXL_MBOX_RC_UNSUPPORTED);
+
+    cxl_mbox_uninit(&s1.mb);
+    switch_shutdown(&s0);
+}
+
+/* rp1, the root port of us1, on the pxb-cxl root bus */
+#define RP1_DEVFN           QPCI_DEVFN(1, 0)
+
+/* Power off the slot of the root port at @devfn on the pxb-cxl root bus */
+static void slot_power_off(QTestState *qts, int devfn)
+{
+    uint16_t sltctl;
+    int cap;
+
+    cap = cfg_readb(qts, RP0_BUS, devfn, PCI_CAPABILITY_LIST);
+    while (cap && cfg_readb(qts, RP0_BUS, devfn, cap) != PCI_CAP_ID_EXP) {
+        cap = cfg_readb(qts, RP0_BUS, devfn, cap + PCI_CAP_LIST_NEXT);
+    }
+    g_assert(cap);
+    sltctl = cfg_readw(qts, RP0_BUS, devfn, cap + PCI_EXP_SLTCTL);
+    sltctl &= ~(PCI_EXP_SLTCTL_PIC | PCI_EXP_SLTCTL_PCC);
+    cfg_writew(qts, RP0_BUS, devfn, cap + PCI_EXP_SLTCTL,
+               sltctl | PCI_EXP_SLTCTL_PWR_IND_OFF | PCI_EXP_SLTCTL_PWR_OFF);
+}
+
+/*
+ * The guest unplugging the upstream port of a VCS removes that VCS and
+ * its ports, and no other: the other VCS keeps its ID and the PIDs of
+ * its targets.
+ */
+static void test_pbr_vcs_unplug(void)
+{
+    const PIDAssignment pids[] = {
+        { PID_A, TARGET_VCS0_USP, 0 },
+        { PID_B, TARGET_VCS1_DSP, 0 },
+    };
+    uint8_t out[0x49];
+    PIDTarget t[8];
+    uint16_t total, n;
+    SwitchState s;
+
+    switch_boot(&s, QEMU_PBR_TWO_VCS);
+    claim_primary(&s);
+    g_assert_cmphex(configure_pids(&s, PID_ASSIGN, pids, ARRAY_SIZE(pids)),
+                    ==, CXL_MBOX_RC_SUCCESS);
+
+    slot_power_off(s.qs->qts, RP1_DEVFN);
+    /* t3b, dsp3 and us1 */
+    qtest_qmp_eventwait(s.qs->qts, "DEVICE_DELETED");
+    qtest_qmp_eventwait(s.qs->qts, "DEVICE_DELETED");
+    qtest_qmp_eventwait(s.qs->qts, "DEVICE_DELETED");
+
+    identify_switch_device(&s, out);
+    g_assert_cmpuint(out[0x2], ==, 3);
+    g_assert_cmpuint(out[0x3], ==, PBR_MAX_VCS);
+    g_assert_cmphex(out[0x4], ==, 0x07);
+    g_assert_cmphex(out[0x24], ==, 0x1);
+    g_assert_cmpuint(lduw_le_p(out + 0x44), ==, 3);
+
+    g_assert_cmphex(get_pid_targets(&s, 0, ARRAY_SIZE(t), &total, t, &n),
+                    ==, CXL_MBOX_RC_SUCCESS);
+    g_assert_cmpuint(total, ==, 3);
+    check_pid_target(&t[TARGET_VCS0_USP], TARGET_VCS0_USP,
+                     PID_TARGET_HOST_EDGE_PORT, 0, 2, PID_A);
+
+    switch_shutdown(&s);
+}
+
+/*
+ * The upstream ports of a PBR switch are part of the topology, which is
+ * fixed at startup: one cannot be hotplugged, even in a switch that has
+ * none.
+ */
+static void test_pbr_vcs_no_hotplug(void)
+{
+    QTestState *qts;
+    QDict *rsp;
+
+    qts = qtest_init(QEMU_PBR_SWITCH " " QEMU_PBR_SWITCH1_DEV " "
+                     "-device cxl-rp,id=rp1,bus=cxl.1,port=1,chassis=0,"
+                     "slot=3");
+
+    rsp = qtest_qmp(qts, "{ 'execute': 'device_add', 'arguments': "
+                    "{ 'driver': 'cxl-upstream', 'id': 'us1', "
+                    "'bus': 'rp1', 'pbr-switch': 'pbr1' } }");
+    g_assert(qdict_haskey(rsp, "error"));
+    g_assert(g_str_has_suffix(qdict_get_str(qdict_get_qdict(rsp, "error"),
+                                            "desc"),
+                              "cannot be hotplugged"));
+    qobject_unref(rsp);
+
+    qtest_quit(qts);
+}
+
 static const struct {
     const char *name;
     void (*fn)(const void *data);
@@ -5132,11 +5457,13 @@ static const struct {
     { "port-state", test_hbr_port_state },
 };
 
-static const SwitchConfig hbr_switch = { QEMU_HBR_SWITCH, false };
+static const SwitchConfig hbr_switch = { QEMU_HBR_SWITCH, false, 1 };
 static const SwitchConfig hbr_switch_unlinked_pbr = {
-    QEMU_HBR_SWITCH_UNLINKED_PBR, false
+    QEMU_HBR_SWITCH_UNLINKED_PBR, false, 1
 };
-static const SwitchConfig pbr_switch_claimed = { QEMU_PBR_SWITCH, true };
+static const SwitchConfig pbr_switch_claimed = {
+    QEMU_PBR_SWITCH, true, PBR_MAX_VCS
+};
 
 int main(int argc, char **argv)
 {
@@ -5279,6 +5606,14 @@ int main(int argc, char **argv)
     qtest_add_func("/cxl/pbr/pbr/mailbox-no-hotplug",
                    test_pbr_mailbox_no_hotplug);
     qtest_add_func("/cxl/pbr/pbr/mailbox-unplug", test_pbr_mailbox_unplug);
+    qtest_add_func("/cxl/pbr/vcs/identify-switch-device",
+                   test_pbr_vcs_identify_switch_device);
+    qtest_add_func("/cxl/pbr/vcs/pid-targets", test_pbr_vcs_pid_targets);
+    qtest_add_func("/cxl/pbr/vcs/ports", test_pbr_vcs_ports);
+    qtest_add_func("/cxl/pbr/vcs/vcs-id", test_pbr_vcs_id);
+    qtest_add_func("/cxl/pbr/vcs/promote", test_pbr_vcs_promote);
+    qtest_add_func("/cxl/pbr/vcs/unplug", test_pbr_vcs_unplug);
+    qtest_add_func("/cxl/pbr/vcs/no-hotplug", test_pbr_vcs_no_hotplug);
 
     return g_test_run();
 }

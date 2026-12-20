@@ -717,7 +717,7 @@ static void cxl_pbr_identify_switch_ports(const CXLPBRSwitch *s,
                                           CXLIdentifySwitchDeviceOut *out)
 {
     uint16_t vppbs = 0;
-    int port;
+    int port, i;
 
     for (port = 0; port < CXL_PBR_MAX_PORTS; port++) {
         switch (s->port_role[port]) {
@@ -736,12 +736,14 @@ static void cxl_pbr_identify_switch_ports(const CXLPBRSwitch *s,
     }
 
     /*
-     * Number of VCSs is the most the switch supports (Table 7-18): one,
-     * VCS 0, that of the upstream port, active if the switch has one
+     * Number of VCSs is the most the switch supports (Table 7-18), whatever
+     * VCSs it has: those are in the Active VCS Bitmask
      */
-    out->num_vcss = 1;
-    if (s->usp) {
-        out->active_vcs_bitmask[0] = 0x1;
+    out->num_vcss = CXL_PBR_MAX_VCS;
+    for (i = 0; i < CXL_PBR_MAX_VCS; i++) {
+        if (s->vcs[i].usp) {
+            out->active_vcs_bitmask[i / 8] |= 1 << (i % 8);
+        }
     }
     stw_le_p(&out->total_vppbs, vppbs);
     stw_le_p(&out->bound_vppbs, vppbs);
@@ -974,9 +976,9 @@ static void cxl_port_state_fabric(CXLPortStateInfo *port)
 
 /*
  * The state of physical port @pn of the PBR switch @s, from the role of
- * the port: the switch may have ports that are no PCI device, and no
- * upstream port at all. Invalid Input for a port the switch does not
- * have.
+ * the port: the switch may have ports that are no PCI device, and any
+ * number of upstream ports, none included, one per VCS. Invalid Input
+ * for a port the switch does not have.
  */
 static CXLRetCode cxl_pbr_port_state(CXLPBRSwitch *s, uint8_t pn,
                                      CXLPortStateInfo *port)
@@ -985,17 +987,13 @@ static CXLRetCode cxl_pbr_port_state(CXLPBRSwitch *s, uint8_t pn,
     CXLPhyPortPerst *perst;
     CXLRetCode ret;
 
+    port_dev = cxl_pbr_switch_edge_port(s, pn);
     switch (s->port_role[pn]) {
     case CXL_PBR_PORT_HOST_EDGE:
-        port_dev = s->usp;
         cxl_port_state_usp(port_dev, true, port);
         perst = &CXL_USP(port_dev)->perst;
         break;
     case CXL_PBR_PORT_DS_EDGE:
-        port_dev = pcie_find_port_by_pn(&PCI_BRIDGE(s->usp)->sec_bus, pn);
-        if (!object_dynamic_cast(OBJECT(port_dev), TYPE_CXL_DSP)) {
-            return CXL_MBOX_INTERNAL_ERROR;
-        }
         ret = cxl_port_state_dsp(port_dev, true, port);
         if (ret != CXL_MBOX_SUCCESS) {
             return ret;
@@ -1173,11 +1171,19 @@ static CXLRetCode cmd_physical_port_control(const struct cxl_cmd *cmd,
     }
 
     /*
-     * Only the PPBs of the VCS are modeled: not the PPB of a Fabric Port
-     * of a PBR switch, an ISL PPB (PBR design, section 3), Invalid Input
-     * as a port the switch does not have.
+     * The PPBs of a PBR switch are those of all its VCSs, whichever the
+     * CCI is a function of. Only the PPBs of the VCSs are modeled: not the
+     * PPB of a Fabric Port of a PBR switch, an ISL PPB (PBR design,
+     * section 3), Invalid Input as a port the switch does not have.
      */
-    if (PCIE_PORT(pp)->port == in->ppb_id) {
+    if (pp->pbr) {
+        dev = cxl_pbr_switch_edge_port(pp->pbr, in->ppb_id);
+        if (!dev) {
+            return CXL_MBOX_INVALID_INPUT;
+        }
+        perst = object_dynamic_cast(OBJECT(dev), TYPE_CXL_USP) ?
+            &CXL_USP(dev)->perst : cxl_dsp_get_perst(CXL_DSP(dev));
+    } else if (PCIE_PORT(pp)->port == in->ppb_id) {
         dev = PCI_DEVICE(pp);
         perst = &pp->perst;
     } else {
@@ -2897,6 +2903,8 @@ static CXLRetCode cxl_pbr_read_cdat(CDATObject *cdat,
  * upstream port is built when first read, as over DOE. A PBR switch
  * hosting the CCI itself has that of the upstream port of its VCS, if it
  * has one: a switch no host sees has none (PBR design, section 17, S6).
+ * Nor does one with several VCSs: no upstream port is that of the CCI,
+ * and the spec does not say which to choose (S6 again).
  */
 static CDATObject *cxl_cci_get_cdat(CXLCCI *cci, Error **errp)
 {
@@ -2904,7 +2912,16 @@ static CDATObject *cxl_cci_get_cdat(CXLCCI *cci, Error **errp)
     Object *obj = OBJECT(cci->d);
 
     if (object_dynamic_cast(obj, TYPE_CXL_PBR_SWITCH)) {
-        obj = OBJECT(CXL_PBR_SWITCH(obj)->usp);
+        CXLPBRSwitch *s = CXL_PBR_SWITCH(obj);
+        int i;
+
+        if (cxl_pbr_switch_num_vcs(s) != 1) {
+            return NULL;
+        }
+        for (i = 0; !s->vcs[i].usp; i++) {
+            continue;
+        }
+        obj = OBJECT(s->vcs[i].usp);
     }
     if (object_dynamic_cast(obj, TYPE_CXL_TYPE3)) {
         return &CXL_TYPE3(obj)->cxl_cstate.cdat;
@@ -2952,8 +2969,9 @@ static CXLRetCode cmd_pbr_read_cdat(const struct cxl_cmd *cmd,
     }
     if (!cdat) {
         /*
-         * A PBR switch with no upstream port has no CDAT to return, and,
-         * with no GAE modeled, no other: as for any other Target PID
+         * A PBR switch with no upstream port, or several, has no CDAT to
+         * return, and, with no GAE modeled, no other: as for any other
+         * Target PID
          */
         return pbr ? CXL_MBOX_INVALID_INPUT : CXL_MBOX_UNSUPPORTED;
     }

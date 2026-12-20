@@ -45,19 +45,42 @@ CXLPBRSwitch *cxl_pbr_switch_from_cci(CXLCCI *cci)
 }
 
 /*
- * Check that @usp may be an upstream port of the PBR switch @s: a PBR USP
- * may be connected only to a host root port (CXL r4.0 Section 7.7.5).
- * Only one VCS is modeled, so the switch has a single upstream port.
+ * The VCS ID that an upstream port with vcs-id @vcs_id takes in the PBR
+ * switch @s, the lowest free one for CXL_PBR_VCS_ID_AUTO, -1 if none is
+ * free
  */
-bool cxl_pbr_switch_check_usp(CXLPBRSwitch *s, PCIDevice *usp, Error **errp)
+static int cxl_pbr_switch_vcs_id(const CXLPBRSwitch *s, uint8_t vcs_id)
+{
+    int i;
+
+    if (vcs_id != CXL_PBR_VCS_ID_AUTO) {
+        return vcs_id < CXL_PBR_MAX_VCS && !s->vcs[vcs_id].usp ? vcs_id : -1;
+    }
+    for (i = 0; i < CXL_PBR_MAX_VCS; i++) {
+        if (!s->vcs[i].usp) {
+            return i;
+        }
+    }
+
+    return -1;
+}
+
+/*
+ * Check that @usp, with vcs-id @vcs_id, may be an upstream port of the
+ * PBR switch @s, that of a VCS of its own: a PBR USP may be connected
+ * only to a host root port (CXL r4.0 Section 7.7.5). The ports of the
+ * switch are found when the machine is built, so an upstream port cannot
+ * be hotplugged.
+ */
+bool cxl_pbr_switch_check_usp(CXLPBRSwitch *s, PCIDevice *usp,
+                              uint8_t vcs_id, Error **errp)
 {
     PCIDevice *parent = pci_bridge_get_device(pci_get_bus(usp));
 
-    if (s->usp && s->usp != usp) {
-        error_setg(errp, "PBR switch '%s' already has upstream port '%s', "
-                   "and more than one VCS is not supported",
-                   object_get_canonical_path_component(OBJECT(s)),
-                   object_get_canonical_path_component(OBJECT(s->usp)));
+    if (DEVICE(usp)->hotplugged) {
+        error_setg(errp, "An upstream port of PBR switch '%s' cannot be "
+                   "hotplugged",
+                   object_get_canonical_path_component(OBJECT(s)));
         return false;
     }
     if (!parent || !object_dynamic_cast(OBJECT(parent), TYPE_CXL_ROOT_PORT)) {
@@ -68,8 +91,68 @@ bool cxl_pbr_switch_check_usp(CXLPBRSwitch *s, PCIDevice *usp, Error **errp)
                    TYPE_CXL_ROOT_PORT);
         return false;
     }
+    if (vcs_id != CXL_PBR_VCS_ID_AUTO && vcs_id >= CXL_PBR_MAX_VCS) {
+        error_setg(errp, "vcs-id must be below %d", CXL_PBR_MAX_VCS);
+        return false;
+    }
+    if (cxl_pbr_switch_vcs_id(s, vcs_id) < 0) {
+        if (vcs_id == CXL_PBR_VCS_ID_AUTO) {
+            error_setg(errp, "PBR switch '%s' has %d VCSs already, the most "
+                       "supported",
+                       object_get_canonical_path_component(OBJECT(s)),
+                       CXL_PBR_MAX_VCS);
+        } else {
+            error_setg(errp, "VCS %u of PBR switch '%s' already has upstream "
+                       "port '%s'", vcs_id,
+                       object_get_canonical_path_component(OBJECT(s)),
+                       object_get_canonical_path_component(
+                           OBJECT(s->vcs[vcs_id].usp)));
+        }
+        return false;
+    }
 
     return true;
+}
+
+/*
+ * Add @usp, a realized upstream port checked with
+ * cxl_pbr_switch_check_usp(), to the PBR switch @s, as that of a VCS of
+ * ID @vcs_id, or the lowest free one. Its ports are found with the others
+ * when the machine is built.
+ */
+void cxl_pbr_switch_add_usp(CXLPBRSwitch *s, PCIDevice *usp, uint8_t vcs_id)
+{
+    int id = cxl_pbr_switch_vcs_id(s, vcs_id);
+
+    assert(id >= 0);
+    s->vcs[id].usp = usp;
+}
+
+/* The number of VCSs of the PBR switch @s */
+int cxl_pbr_switch_num_vcs(const CXLPBRSwitch *s)
+{
+    int i, n = 0;
+
+    for (i = 0; i < CXL_PBR_MAX_VCS; i++) {
+        n += !!s->vcs[i].usp;
+    }
+
+    return n;
+}
+
+/*
+ * The upstream or downstream port that is physical port @port of the PBR
+ * switch @s, NULL if that is no edge port
+ */
+PCIDevice *cxl_pbr_switch_edge_port(const CXLPBRSwitch *s, uint8_t port)
+{
+    switch (s->port_role[port]) {
+    case CXL_PBR_PORT_HOST_EDGE:
+    case CXL_PBR_PORT_DS_EDGE:
+        return s->port_dev[port];
+    default:
+        return NULL;
+    }
 }
 
 /* No PID is assigned to any target */
@@ -88,6 +171,8 @@ static void cxl_pbr_switch_reset_targets(CXLPBRSwitch *s)
 static void cxl_pbr_switch_clear_ports(CXLPBRSwitch *s)
 {
     memset(s->port_role, 0, sizeof(s->port_role));
+    memset(s->port_dev, 0, sizeof(s->port_dev));
+    memset(s->port_vcs, 0, sizeof(s->port_vcs));
     memset(s->port_link, 0, sizeof(s->port_link));
     memset(s->targets, 0, sizeof(s->targets));
     s->ntargets = 0;
@@ -96,10 +181,11 @@ static void cxl_pbr_switch_clear_ports(CXLPBRSwitch *s)
 static void cxl_pbr_switch_build_ports(CXLPBRSwitch *s);
 
 /*
- * The upstream port @usp of the switch is being unplugged, and the
- * downstream ports below it with it: the switch is left with its Fabric
- * Ports, which keep their PIDs. Its targets are then those of a switch
- * built without the upstream port, as on the destination of a migration.
+ * The upstream port @usp of a VCS of the switch is being unplugged, and
+ * the downstream ports below it with it: the VCS is removed. The other
+ * VCSs keep their IDs, and the ports left their PIDs. The targets are
+ * then those of a switch built without the upstream port, as on the
+ * destination of a migration.
  */
 void cxl_pbr_switch_del_usp(CXLPBRSwitch *s, PCIDevice *usp)
 {
@@ -107,12 +193,15 @@ void cxl_pbr_switch_del_usp(CXLPBRSwitch *s, PCIDevice *usp)
     uint16_t nold = s->ntargets;
     int i, j;
 
-    if (s->usp != usp) {
+    for (i = 0; i < CXL_PBR_MAX_VCS && s->vcs[i].usp != usp; i++) {
+        continue;
+    }
+    if (i == CXL_PBR_MAX_VCS) {
         return;
     }
 
     old = g_memdup2(s->targets, sizeof(s->targets));
-    s->usp = NULL;
+    s->vcs[i].usp = NULL;
     cxl_pbr_switch_build_ports(s);
     for (i = 0; i < s->ntargets; i++) {
         for (j = 0; j < nold; j++) {
@@ -256,6 +345,9 @@ static void cxl_pbr_switch_add_port(CXLPBRPortScan *scan, DeviceState *d,
         exit(1);
     }
     s->port_role[port] = role;
+    if (object_dynamic_cast(OBJECT(d), TYPE_PCI_DEVICE)) {
+        s->port_dev[port] = PCI_DEVICE(d);
+    }
     scan->dev[port] = d;
 }
 
@@ -270,9 +362,10 @@ static void cxl_pbr_switch_add_dsp(PCIBus *bus, PCIDevice *d, void *opaque)
 /*
  * Find the roles of the physical ports of the switch, and the targets to
  * which PIDs may be assigned (CXL r4.0 Section 7.7.13.4), once the
- * machine is built: its upstream port, if any, the Host Edge Port of its
- * one VCS, VCS 0, the downstream ports below that, its Downstream Edge
- * Ports, and the ends of its PBR links, its Fabric Ports.
+ * machine is built: the upstream port of each VCS, its Host Edge Port,
+ * the downstream ports below these, its Downstream Edge Ports, and the
+ * ends of its PBR links, its Fabric Ports. The physical ports of all VCSs
+ * have one number each.
  */
 static void cxl_pbr_switch_build_ports(CXLPBRSwitch *s)
 {
@@ -282,10 +375,17 @@ static void cxl_pbr_switch_build_ports(CXLPBRSwitch *s)
     cxl_pbr_switch_clear_ports(s);
 
     scan->s = s;
-    if (s->usp) {
-        cxl_pbr_switch_add_port(scan, DEVICE(s->usp), PCIE_PORT(s->usp)->port,
+    for (i = 0; i < CXL_PBR_MAX_VCS; i++) {
+        PCIDevice *usp = s->vcs[i].usp;
+
+        if (!usp) {
+            continue;
+        }
+        port = PCIE_PORT(usp)->port;
+        cxl_pbr_switch_add_port(scan, DEVICE(usp), port,
                                 CXL_PBR_PORT_HOST_EDGE);
-        pci_for_each_device_under_bus(&PCI_BRIDGE(s->usp)->sec_bus,
+        s->port_vcs[port] = i;
+        pci_for_each_device_under_bus(&PCI_BRIDGE(usp)->sec_bus,
                                       cxl_pbr_switch_add_dsp, scan);
     }
     for (i = 0; i < s->num_links; i++) {
@@ -312,7 +412,7 @@ static void cxl_pbr_switch_build_ports(CXLPBRSwitch *s)
         switch (s->port_role[port]) {
         case CXL_PBR_PORT_HOST_EDGE:
             t->type = CXL_PBR_TARGET_HOST_EDGE_PORT;
-            t->vcs_id = 0;
+            t->vcs_id = s->port_vcs[port];
             t->ninst = s->host_pids;
             break;
         case CXL_PBR_PORT_DS_EDGE:
