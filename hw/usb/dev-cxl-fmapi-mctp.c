@@ -78,7 +78,7 @@ enum cxl_dev_type {
 
 typedef struct USBCXLMCTPState {
     USBDevice dev;
-    PCIDevice *target;
+    DeviceState *target;
     CXLCCI *cci;
     enum cxl_dev_type type;
     USBPacket *cached_tohost;
@@ -583,13 +583,26 @@ static void usb_cxl_mctp_realize(USBDevice *dev, Error **errp)
     usb_desc_init(dev);
 
     /* Check this is a type we support */
+    if (object_dynamic_cast(OBJECT(s->target), TYPE_CXL_PBR_SWITCH)) {
+        /*
+         * The MCTP-based CCI of the PBR switch itself, an ingress of the
+         * switch since it was realized (PBR design, sections 7.2 and 10.5)
+         */
+        s->type = cxl_switch;
+        s->cci = cxl_pbr_get_fm_cci(OBJECT(s->target));
+        if (!s->cci) {
+            error_setg(errp, "PBR switch has no MCTP-based CCI");
+        }
+        return;
+    }
+
     if (object_dynamic_cast(OBJECT(s->target), TYPE_CXL_USP)) {
         CXLUpstreamPort *usp = CXL_USP(s->target);
 
         s->type = cxl_switch;
         s->cci = &usp->mctpcci;
 
-        cxl_initialize_usp_mctpcci(s->cci, DEVICE(s->target), DEVICE(dev),
+        cxl_initialize_usp_mctpcci(s->cci, s->target, DEVICE(dev),
                                    MCTP_CXL_MAILBOX_BYTES);
         if (usp->pbr &&
             !cxl_pbr_ingress_add(cxl_pbr_get_state(OBJECT(usp->pbr)), s->cci,
@@ -606,7 +619,7 @@ static void usb_cxl_mctp_realize(USBDevice *dev, Error **errp)
         s->type = cxl_type3;
         s->cci = &ct3d->oob_mctp_cci;
 
-        cxl_initialize_t3_fm_owned_ld_mctpcci(s->cci, DEVICE(s->target),
+        cxl_initialize_t3_fm_owned_ld_mctpcci(s->cci, s->target,
                                               DEVICE(dev),
                                               MCTP_CXL_MAILBOX_BYTES);
         return;
@@ -616,8 +629,8 @@ static void usb_cxl_mctp_realize(USBDevice *dev, Error **errp)
 }
 
 static const Property usb_cxl_mctp_properties[] = {
-    DEFINE_PROP_LINK("target", USBCXLMCTPState, target, TYPE_PCI_DEVICE,
-                     PCIDevice *),
+    DEFINE_PROP_LINK("target", USBCXLMCTPState, target, TYPE_DEVICE,
+                     DeviceState *),
 };
 
 static void usb_cxl_mctp_class_initfn(ObjectClass *klass, const void *data)
