@@ -380,6 +380,9 @@ void cxl_pbr_switch_count_vppbs(const CXLPBRSwitch *s, uint16_t *total,
                                 uint16_t *bound);
 CXLPBRVdsp *cxl_pbr_switch_vdsp(CXLPBRSwitch *s, uint8_t vcs_id,
                                 uint8_t vppb);
+PCIDevice *cxl_pbr_switch_vppb_dsp(CXLPBRSwitch *s, uint8_t vcs_id,
+                                   unsigned int vppb);
+int cxl_pbr_switch_ds_es_fport(CXLPBRSwitch *s, uint8_t vcs_id);
 CXLPBRVdsp *cxl_pbr_switch_vusp_vdsp(CXLPBRSwitch *s, uint8_t vcs_id,
                                      CXLPBRSwitch **host_es);
 bool cxl_pbr_switch_fport_has_pid(const CXLPBRSwitch *s, uint16_t pid);

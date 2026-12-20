@@ -123,6 +123,7 @@
 #define CXL_OP_IDENTIFY_SWITCH_DEVICE   0x5100
 #define CXL_OP_GET_PHYSICAL_PORT_STATE  0x5101
 #define CXL_OP_PHYSICAL_PORT_CONTROL    0x5102
+#define CXL_OP_GET_VCS_INFO             0x5200
 #define CXL_OP_TUNNEL                   0x5300
 #define CXL_OP_IDENTIFY_PBR_SWITCH      0x5700
 #define CXL_OP_FABRIC_CRAWL_OUT         0x5701
@@ -1816,6 +1817,27 @@ static int cel_effect(const uint8_t *cel, uint32_t size, uint16_t op)
     }
 
     return -1;
+}
+
+/*
+ * Get Virtual CXL Switch Info (CXL r4.0 Section 7.6.7.2.1) is prohibited
+ * on a Switch Host Mailbox (Table 8-397), of an HBR or a PBR switch
+ */
+static void test_hbr_no_vcs_info(const void *data)
+{
+    g_autofree uint8_t *cel = NULL;
+    uint8_t in[4] = { 0, 1, 1, 0 };
+    uint32_t size;
+    SwitchState s;
+
+    switch_boot_config(&s, data);
+
+    g_assert_cmphex(cxl_mbox_cmd(&s.mb, CXL_OP_GET_VCS_INFO, in, sizeof(in),
+                                 NULL, NULL), ==, CXL_MBOX_RC_UNSUPPORTED);
+    cel = read_cel(&s, &size);
+    g_assert_cmpint(cel_effect(cel, size, CXL_OP_GET_VCS_INFO), ==, -1);
+
+    switch_shutdown(&s);
 }
 
 /*
@@ -6048,6 +6070,512 @@ static void test_pbr_bind_migrate(void)
     switch_shutdown(&dst);
 }
 
+/* CXL r4.0 Table 7-34: VCS State */
+#define VCS_DISABLED                    0x00
+#define VCS_ENABLED                     0x01
+#define VCS_INVALID                     0xff
+
+/* CXL r4.0 Table 7-34: vPPB Binding Status */
+#define VPPB_UNBOUND                    0x00
+#define VPPB_BOUND_PORT                 0x02
+#define VPPB_BOUND_PID                  0x04
+
+/* A PID with bits in both bytes of the Bound PID field */
+#define PID_HI                          0x321
+
+/* The MCTP-based CCI of pbr0, which a Fabric Crawl Out to its PID reaches */
+static const QCXLTunnel to_pbr0[] = { CRAWL(CRAWL_PID, SW_PID) };
+
+/*
+ * CXL r4.0 Section 7.6.7.2.1: Get Virtual CXL Switch Info (Opcode 5200h),
+ * Table 7-32, of the @n VCSs @ids, in @out, of *@outlen bytes. Returns
+ * the return code.
+ */
+static uint16_t get_vcs_info(SwitchState *s, uint8_t start, uint8_t limit,
+                             const uint8_t *ids, uint8_t n, uint8_t *out,
+                             size_t *outlen)
+{
+    uint8_t in[3 + 255];
+
+    in[0x0] = start;
+    in[0x1] = limit;
+    in[0x2] = n;
+    memcpy(in + 0x3, ids, n);
+
+    return switch_cmd(s, CXL_OP_GET_VCS_INFO, in, 3 + n, out, outlen);
+}
+
+/*
+ * Check the VCS Information Block (CXL r4.0 Table 7-34) at @b: its VCS
+ * ID, VCS State, USP ID and Number of vPPBs. Returns its vPPB entries.
+ */
+static const uint8_t *check_vcs_block(const uint8_t *b, uint8_t id,
+                                      uint8_t state, uint8_t usp,
+                                      uint8_t num_vppbs)
+{
+    g_assert_cmphex(b[0x0], ==, id);
+    g_assert_cmphex(b[0x1], ==, state);
+    g_assert_cmphex(b[0x2], ==, usp);
+    g_assert_cmpuint(b[0x3], ==, num_vppbs);
+
+    return b + 4;
+}
+
+/*
+ * Check the vPPB entry @e (CXL r4.0 Table 7-34): Binding Status @status,
+ * and for 02h, Bound Port ID @port and Bound LD ID FFh, for 04h, Bound
+ * PID @port, and otherwise FFFFh, no port and no LD
+ */
+static void check_vppb(const uint8_t *e, uint8_t status, uint16_t port)
+{
+    g_assert_cmphex(e[0x0], ==, status);
+    switch (status) {
+    case VPPB_BOUND_PORT:
+        g_assert_cmphex(e[0x1], ==, port);
+        g_assert_cmphex(e[0x2], ==, 0xff);
+        break;
+    case VPPB_BOUND_PID:
+        /* Bits[11:0] of the 2-byte field, Bits[15:12] reserved */
+        g_assert_cmphex(lduw_le_p(e + 0x1), ==, port);
+        break;
+    default:
+        g_assert_cmphex(lduw_le_p(e + 0x1), ==, 0xffff);
+        break;
+    }
+    g_assert_cmphex(e[0x3], ==, 0);
+}
+
+/*
+ * The vPPB entries that are not Unbound, over the @n blocks of @out, which
+ * have @limit entries at most
+ */
+static uint16_t count_bound_vppbs(const uint8_t *out, uint8_t limit)
+{
+    const uint8_t *b = out + 4;
+    uint16_t bound = 0;
+    int i, j;
+
+    for (i = 0; i < out[0]; i++) {
+        int entries = MIN(b[0x3], limit);
+
+        for (j = 0; j < entries; j++) {
+            bound += b[4 + 4 * j] != VPPB_UNBOUND;
+        }
+        b += 4 + 4 * entries;
+    }
+
+    return bound;
+}
+
+/*
+ * Get Virtual CXL Switch Info, on the MCTP-based CCI of a PBR switch,
+ * reports the vPPBs of a Host ES VCS: its upstream port, vPPB 0, bound to
+ * its physical port, and its downstream ports in device and function
+ * order, a Downstream Edge Port bound to its physical port and a vDSP
+ * unbound until Configure PID Binding binds it to a PID (CXL r4.0 Table
+ * 7-34). The vPPBs it reports bound are those Identify Switch Device
+ * counts.
+ */
+static void test_pbr_vcs_info_host_es(void)
+{
+    const PIDAssignment fport1[] = {
+        { PID_HI, DS_ES_PBR2_TARGET_FPORT1, 0 },
+    };
+    const PIDBinding host = { PID_HI };
+    const uint8_t vcs0[] = { 0 };
+    uint8_t out[4 + 4 + 3 * 4];
+    uint8_t id[0x49];
+    size_t outlen = sizeof(out);
+    const uint8_t *e;
+    SwitchState s, r, f;
+
+    ds_es_setup(&s, &r);
+    f = SWITCH_VIA(&s, to_pbr0);
+
+    g_assert_cmphex(get_vcs_info(&f, 0, 255, vcs0, 1, out, &outlen),
+                    ==, CXL_MBOX_RC_SUCCESS);
+    g_assert_cmpuint(outlen, ==, sizeof(out));
+    g_assert_cmpuint(out[0x0], ==, 1);
+    g_assert_cmphex(out[0x1] | out[0x2] | out[0x3], ==, 0);
+    e = check_vcs_block(out + 4, 0, VCS_ENABLED, 2, 3);
+    check_vppb(e + 0x0, VPPB_BOUND_PORT, 2);
+    check_vppb(e + 0x4, VPPB_BOUND_PORT, 0);
+    check_vppb(e + 0x8, VPPB_UNBOUND, 0);
+    identify_switch_device(&s, id);
+    g_assert_cmpuint(count_bound_vppbs(out, 255), ==,
+                     lduw_le_p(id + 0x46));
+
+    g_assert_cmphex(configure_pids(&r, PID_CLEAR, fport1,
+                                   ARRAY_SIZE(fport1)),
+                    ==, CXL_MBOX_RC_SUCCESS);
+    g_assert_cmphex(configure_pids(&r, PID_ASSIGN, fport1,
+                                   ARRAY_SIZE(fport1)),
+                    ==, CXL_MBOX_RC_SUCCESS);
+    g_assert_cmphex(bind_pid(&s, PID_BIND, 0, PBR0_VDSP_VPPB, &host),
+                    ==, CXL_MBOX_RC_SUCCESS);
+
+    outlen = sizeof(out);
+    g_assert_cmphex(get_vcs_info(&f, 0, 255, vcs0, 1, out, &outlen),
+                    ==, CXL_MBOX_RC_SUCCESS);
+    g_assert_cmpuint(outlen, ==, sizeof(out));
+    e = check_vcs_block(out + 4, 0, VCS_ENABLED, 2, 3);
+    check_vppb(e + 0x0, VPPB_BOUND_PORT, 2);
+    check_vppb(e + 0x4, VPPB_BOUND_PORT, 0);
+    check_vppb(e + 0x8, VPPB_BOUND_PID, PID_HI);
+    identify_switch_device(&s, id);
+    g_assert_cmpuint(count_bound_vppbs(out, 255), ==,
+                     lduw_le_p(id + 0x46));
+
+    switch_shutdown(&s);
+}
+
+/*
+ * A Downstream ES VCS has its vUSP, vPPB 0, unbound until Configure PID
+ * Binding binds it to the PID of the Host Edge Port, and its downstream
+ * ports. Its USP ID is the Fabric Port of the switch that the PID the vDSP
+ * above is bound to is assigned to, and the lowest Fabric Port while the
+ * vDSP is not bound (CXL r4.0 Section 7.7.12.3).
+ */
+static void test_pbr_vcs_info_ds_es(void)
+{
+    const PIDAssignment fport1[] = {
+        { PID_HI, DS_ES_PBR2_TARGET_FPORT1, 0 },
+    };
+    const PIDBinding host_b = { PID_B };
+    const PIDBinding host_hi = { PID_HI };
+    const PIDBinding ds = { PID_A, 1000, 50, 1024, 8 };
+    const uint8_t vcs0[] = { 0 };
+    uint8_t out[4 + 4 + 2 * 4];
+    uint8_t id[0x49];
+    size_t outlen = sizeof(out);
+    const uint8_t *e;
+    SwitchState s, r;
+
+    ds_es_setup(&s, &r);
+
+    g_assert_cmphex(get_vcs_info(&r, 0, 2, vcs0, 1, out, &outlen),
+                    ==, CXL_MBOX_RC_SUCCESS);
+    g_assert_cmpuint(outlen, ==, sizeof(out));
+    g_assert_cmpuint(out[0x0], ==, 1);
+    e = check_vcs_block(out + 4, 0, VCS_ENABLED, PBR2_FPORT0, 2);
+    check_vppb(e + 0x0, VPPB_UNBOUND, 0);
+    check_vppb(e + 0x4, VPPB_BOUND_PORT, PBR2_DSP_PORT);
+    identify_switch_device(&r, id);
+    g_assert_cmpuint(count_bound_vppbs(out, 2), ==, lduw_le_p(id + 0x46));
+
+    /* The vDSP bound to the PID of Fabric Port 0, then of Fabric Port 1 */
+    g_assert_cmphex(bind_pid(&s, PID_BIND, 0, PBR0_VDSP_VPPB, &host_b),
+                    ==, CXL_MBOX_RC_SUCCESS);
+    outlen = sizeof(out);
+    g_assert_cmphex(get_vcs_info(&r, 0, 2, vcs0, 1, out, &outlen),
+                    ==, CXL_MBOX_RC_SUCCESS);
+    check_vcs_block(out + 4, 0, VCS_ENABLED, PBR2_FPORT0, 2);
+    g_assert_cmphex(configure_pids(&r, PID_CLEAR, fport1,
+                                   ARRAY_SIZE(fport1)),
+                    ==, CXL_MBOX_RC_SUCCESS);
+    g_assert_cmphex(configure_pids(&r, PID_ASSIGN, fport1,
+                                   ARRAY_SIZE(fport1)),
+                    ==, CXL_MBOX_RC_SUCCESS);
+    g_assert_cmphex(bind_pid(&s, PID_BIND, 0, PBR0_VDSP_VPPB, &host_hi),
+                    ==, CXL_MBOX_RC_SUCCESS);
+    outlen = sizeof(out);
+    g_assert_cmphex(get_vcs_info(&r, 0, 2, vcs0, 1, out, &outlen),
+                    ==, CXL_MBOX_RC_SUCCESS);
+    e = check_vcs_block(out + 4, 0, VCS_ENABLED, PBR2_FPORT1, 2);
+    check_vppb(e + 0x0, VPPB_UNBOUND, 0);
+
+    /* The vUSP bound to the PID of the Host Edge Port */
+    g_assert_cmphex(bind_pid(&r, PID_BIND, 0, 0, &ds),
+                    ==, CXL_MBOX_RC_SUCCESS);
+    outlen = sizeof(out);
+    g_assert_cmphex(get_vcs_info(&r, 0, 2, vcs0, 1, out, &outlen),
+                    ==, CXL_MBOX_RC_SUCCESS);
+    g_assert_cmpuint(outlen, ==, sizeof(out));
+    e = check_vcs_block(out + 4, 0, VCS_ENABLED, PBR2_FPORT1, 2);
+    check_vppb(e + 0x0, VPPB_BOUND_PID, PID_A);
+    check_vppb(e + 0x4, VPPB_BOUND_PORT, PBR2_DSP_PORT);
+    identify_switch_device(&r, id);
+    g_assert_cmpuint(count_bound_vppbs(out, 2), ==, lduw_le_p(id + 0x46));
+
+    switch_shutdown(&s);
+}
+
+/*
+ * The response has a block per VCS ID asked, in the order asked, each
+ * with min(vPPB List Limit, Number of vPPBs) vPPB entries from Start vPPB
+ * on (CXL r4.0 Table 7-34), so the blocks differ in size. A VCS ID below
+ * the Number of VCSs that Identify Switch Device reports, with no VCS, is
+ * of a Disabled VCS, with no vPPB, and any other is Invalid, FFh. Entries
+ * past the last vPPB of a VCS are Unbound.
+ */
+static void test_pbr_vcs_info_several(void)
+{
+    const uint8_t ids[] = { 1, 0, 2, PBR_MAX_VCS, 0xff };
+    uint8_t out[4 + (4 + 2 * 4) * 2 + 4 * 3];
+    size_t outlen = sizeof(out);
+    const uint8_t *b, *e;
+    SwitchState s, f;
+
+    switch_boot(&s, QEMU_PBR_TWO_VCS);
+    claim_primary(&s);
+    f = SWITCH_VIA(&s, to_pbr0);
+
+    g_assert_cmphex(get_vcs_info(&f, 0, 2, ids, ARRAY_SIZE(ids), out,
+                                 &outlen), ==, CXL_MBOX_RC_SUCCESS);
+    g_assert_cmpuint(outlen, ==, sizeof(out));
+    g_assert_cmpuint(out[0x0], ==, ARRAY_SIZE(ids));
+    /* VCS 1: us1, port 3, and dsp3, port 4 */
+    e = check_vcs_block(out + 4, 1, VCS_ENABLED, 3, 2);
+    check_vppb(e + 0x0, VPPB_BOUND_PORT, 3);
+    check_vppb(e + 0x4, VPPB_BOUND_PORT, 4);
+    /* VCS 0: us0, port 2, dsp0, port 0, and dsp1, port 1, past the limit */
+    b = e + 2 * 4;
+    e = check_vcs_block(b, 0, VCS_ENABLED, 2, 3);
+    check_vppb(e + 0x0, VPPB_BOUND_PORT, 2);
+    check_vppb(e + 0x4, VPPB_BOUND_PORT, 0);
+    b = e + 2 * 4;
+    check_vcs_block(b, 2, VCS_DISABLED, 0, 0);
+    check_vcs_block(b + 4, PBR_MAX_VCS, VCS_INVALID, 0, 0);
+    check_vcs_block(b + 8, 0xff, VCS_INVALID, 0, 0);
+
+    /* From vPPB 1: VCS 1 has no vPPB 2 */
+    outlen = sizeof(out);
+    g_assert_cmphex(get_vcs_info(&f, 1, 2, ids, 2, out, &outlen),
+                    ==, CXL_MBOX_RC_SUCCESS);
+    g_assert_cmpuint(outlen, ==, 4 + (4 + 2 * 4) * 2);
+    g_assert_cmpuint(out[0x0], ==, 2);
+    e = check_vcs_block(out + 4, 1, VCS_ENABLED, 3, 2);
+    check_vppb(e + 0x0, VPPB_BOUND_PORT, 4);
+    check_vppb(e + 0x4, VPPB_UNBOUND, 0);
+    e = check_vcs_block(e + 2 * 4, 0, VCS_ENABLED, 2, 3);
+    check_vppb(e + 0x0, VPPB_BOUND_PORT, 0);
+    check_vppb(e + 0x4, VPPB_BOUND_PORT, 1);
+
+    /* Past the last vPPB of both, with a limit of 1 */
+    outlen = sizeof(out);
+    g_assert_cmphex(get_vcs_info(&f, 200, 1, ids, 2, out, &outlen),
+                    ==, CXL_MBOX_RC_SUCCESS);
+    g_assert_cmpuint(outlen, ==, 4 + (4 + 4) * 2);
+    e = check_vcs_block(out + 4, 1, VCS_ENABLED, 3, 2);
+    check_vppb(e, VPPB_UNBOUND, 0);
+    e = check_vcs_block(e + 4, 0, VCS_ENABLED, 2, 3);
+    check_vppb(e, VPPB_UNBOUND, 0);
+
+    switch_shutdown(&s);
+}
+
+/*
+ * vPPB List Limit and Number of VCSs "shall have a minimum value of 1"
+ * (CXL r4.0 Table 7-32): 0 is Invalid Input, and so is a request whose
+ * response does not fit in the maximum the CCI returns, which Set
+ * Response Message Limit sets. A payload that is not 3 bytes and the VCS
+ * IDs is Invalid Payload Length.
+ */
+static void test_pbr_vcs_info_invalid(void)
+{
+    uint8_t ids[16] = { 0 };
+    uint8_t in[4] = { 0, 3, 1, 0 };
+    uint8_t out[4 + 16 * (4 + 3 * 4)];
+    uint8_t limit = 8;
+    size_t outlen;
+    SwitchState s, r;
+
+    ds_es_setup(&s, &r);
+
+    outlen = sizeof(out);
+    g_assert_cmphex(get_vcs_info(&r, 0, 0, ids, 1, out, &outlen),
+                    ==, CXL_MBOX_RC_INVALID_INPUT);
+    outlen = sizeof(out);
+    g_assert_cmphex(get_vcs_info(&r, 0, 1, ids, 0, out, &outlen),
+                    ==, CXL_MBOX_RC_INVALID_INPUT);
+
+    g_assert_cmphex(switch_cmd(&r, CXL_OP_GET_VCS_INFO, in, 2, NULL, NULL),
+                    ==, CXL_MBOX_RC_INVALID_PAYLOAD_LEN);
+    g_assert_cmphex(switch_cmd(&r, CXL_OP_GET_VCS_INFO, in, 3, NULL, NULL),
+                    ==, CXL_MBOX_RC_INVALID_PAYLOAD_LEN);
+    in[0x2] = 0;
+    g_assert_cmphex(switch_cmd(&r, CXL_OP_GET_VCS_INFO, in, 4, NULL, NULL),
+                    ==, CXL_MBOX_RC_INVALID_PAYLOAD_LEN);
+    in[0x2] = 2;
+    g_assert_cmphex(switch_cmd(&r, CXL_OP_GET_VCS_INFO, in, 4, NULL, NULL),
+                    ==, CXL_MBOX_RC_INVALID_PAYLOAD_LEN);
+
+    /*
+     * 16 blocks of 4 + 2 * 4 bytes, for VCS 0 of pbr2, fit in 2^8 bytes,
+     * 16 blocks of 4 + 3 * 4 bytes, for VCS 0 of pbr0, do not: pbr0
+     * returns the first 15, those that fit whole
+     */
+    g_assert_cmphex(switch_cmd(&r, CXL_OP_SET_RESPONSE_MSG_LIMIT, &limit, 1,
+                               NULL, NULL), ==, CXL_MBOX_RC_SUCCESS);
+    outlen = sizeof(out);
+    g_assert_cmphex(get_vcs_info(&r, 0, 3, ids, 16, out, &outlen),
+                    ==, CXL_MBOX_RC_SUCCESS);
+    g_assert_cmpuint(outlen, ==, 4 + 16 * (4 + 2 * 4));
+    r = SWITCH_VIA(&s, to_pbr0);
+    g_assert_cmphex(switch_cmd(&r, CXL_OP_SET_RESPONSE_MSG_LIMIT, &limit, 1,
+                               NULL, NULL), ==, CXL_MBOX_RC_SUCCESS);
+    outlen = sizeof(out);
+    g_assert_cmphex(get_vcs_info(&r, 0, 3, ids, 15, out, &outlen),
+                    ==, CXL_MBOX_RC_SUCCESS);
+    g_assert_cmpuint(outlen, ==, 4 + 15 * (4 + 3 * 4));
+    outlen = sizeof(out);
+    g_assert_cmphex(get_vcs_info(&r, 0, 3, ids, 16, out, &outlen),
+                    ==, CXL_MBOX_RC_SUCCESS);
+    g_assert_cmpuint(out[0x0], ==, 15);
+    g_assert_cmpuint(outlen, ==, 4 + 15 * (4 + 3 * 4));
+
+    switch_shutdown(&s);
+}
+
+/*
+ * A PBR switch whose VCS has its upstream port, physical port 63, and 63
+ * downstream ports, physical ports 0 to 62: 64 vPPBs, so that a block of
+ * all of them, 4 + 64 * 4 bytes, does not fit in a response of 2^8 bytes.
+ * Its Switch Mailbox CCI has the PBR Switch Command Set, to reach its
+ * MCTP-based CCI by Fabric Crawl Out.
+ */
+#define BIG_VCS_DSPS    63
+
+static char *big_vcs_cmdline(void)
+{
+    GString *c = g_string_new(QEMU_PBR_SWITCH_DEV ",x-mailbox-fmapi=on "
+                              "-machine q35,cxl=on "
+                              "-device pxb-cxl,id=cxl.1,bus=pcie.0,bus_nr=12 "
+                              "-device cxl-rp,id=rp0,bus=cxl.1,port=0,"
+                              "chassis=0,slot=2 "
+                              "-device cxl-upstream,id=us0,bus=rp0,"
+                              "port=" stringify(BIG_VCS_DSPS) ","
+                              "sn=" stringify(USP_SN) ",pbr-switch=pbr0 "
+                              "-device cxl-switch-mailbox-cci,id=swcci0,"
+                              "bus=pcie.0,addr=0x5,target=us0 "
+                              "-M cxl-fmw.0.targets.0=cxl.1,"
+                              "cxl-fmw.0.size=4G");
+    int i;
+
+    for (i = 0; i < BIG_VCS_DSPS; i++) {
+        g_string_append_printf(c, " -device cxl-downstream,id=dsp%d,bus=us0,"
+                               "port=%d,chassis=0,slot=%d,addr=%d.%d%s",
+                               i, i, 4 + i, i / 8, i % 8,
+                               i % 8 ? "" : ",multifunction=on");
+    }
+
+    return g_string_free(c, false);
+}
+
+/*
+ * A response holds the VCS Information Blocks that fit whole in it, in
+ * the order of the request (CXL r4.0 Section 8.2.10.1.3, Table 7-33), and
+ * is Invalid Input when not even the first one does: the spec does not
+ * say what then.
+ */
+static void test_pbr_vcs_info_clamp(void)
+{
+    g_autofree char *cmdline = big_vcs_cmdline();
+    const uint8_t ids[2] = { 0, 0 };
+    uint8_t out[4 + 2 * (4 + 64 * 4)];
+    uint8_t limit = 8;
+    size_t outlen;
+    SwitchState s, r;
+
+    switch_boot(&s, cmdline);
+    claim_primary(&s);
+    r = SWITCH_VIA(&s, to_pbr0);
+
+    outlen = sizeof(out);
+    g_assert_cmphex(get_vcs_info(&r, 0, 255, ids, 2, out, &outlen),
+                    ==, CXL_MBOX_RC_SUCCESS);
+    g_assert_cmpuint(out[0x0], ==, 2);
+    g_assert_cmpuint(outlen, ==, sizeof(out));
+    check_vcs_block(out + 4, 0, VCS_ENABLED, BIG_VCS_DSPS, 1 + BIG_VCS_DSPS);
+
+    g_assert_cmphex(switch_cmd(&r, CXL_OP_SET_RESPONSE_MSG_LIMIT, &limit, 1,
+                               NULL, NULL), ==, CXL_MBOX_RC_SUCCESS);
+    /* 4 + 4 + 62 * 4 bytes fit in 2^8, with 63 entries they do not */
+    outlen = sizeof(out);
+    g_assert_cmphex(get_vcs_info(&r, 0, 62, ids, 2, out, &outlen),
+                    ==, CXL_MBOX_RC_SUCCESS);
+    g_assert_cmpuint(out[0x0], ==, 1);
+    g_assert_cmpuint(outlen, ==, 4 + 4 + 62 * 4);
+    outlen = sizeof(out);
+    g_assert_cmphex(get_vcs_info(&r, 0, 63, ids, 2, out, &outlen),
+                    ==, CXL_MBOX_RC_INVALID_INPUT);
+    outlen = sizeof(out);
+    g_assert_cmphex(get_vcs_info(&r, 0, 255, ids, 1, out, &outlen),
+                    ==, CXL_MBOX_RC_INVALID_INPUT);
+
+    switch_shutdown(&s);
+}
+
+/*
+ * Get Virtual CXL Switch Info is not one of the commands an FM that is
+ * not the primary FM may send (CXL r4.0 Section 7.7.12.2), nor in the CEL
+ * such an FM reads. The primary FM sees it there, with no Command Effect.
+ */
+static void test_pbr_vcs_info_gate(void)
+{
+    const uint8_t vcs0[] = { 0 };
+    g_autofree uint8_t *cel = NULL;
+    g_autofree uint8_t *full = NULL;
+    uint32_t size, full_size;
+    uint8_t out[4 + 4 + 2 * 4];
+    size_t outlen = sizeof(out);
+    SwitchState s, r;
+
+    switch_boot_at(&s, QEMU_PBR_DS_ES, QPCI_DEVFN(0x5, 0));
+    claim_primary(&s);
+    r = SWITCH_VIA(&s, to_pbr2);
+
+    g_assert_cmphex(get_vcs_info(&r, 0, 2, vcs0, 1, out, &outlen),
+                    ==, CXL_MBOX_RC_UNSUPPORTED);
+    cel = read_cel(&r, &size);
+    g_assert_cmpint(cel_effect(cel, size, CXL_OP_GET_VCS_INFO), ==, -1);
+
+    claim_remote(&r, SW_PID2);
+    outlen = sizeof(out);
+    g_assert_cmphex(get_vcs_info(&r, 0, 2, vcs0, 1, out, &outlen),
+                    ==, CXL_MBOX_RC_SUCCESS);
+    full = read_cel(&r, &full_size);
+    g_assert_cmpint(cel_effect(full, full_size, CXL_OP_GET_VCS_INFO), ==, 0);
+
+    switch_shutdown(&s);
+}
+
+/*
+ * Get Virtual CXL Switch Info is prohibited on a Switch Host Mailbox (CXL
+ * r4.0 Table 8-397): that of a PBR switch with x-mailbox-fmapi, which
+ * adds only the PBR Switch Command Set, that of a vUSP, and that of a PBR
+ * switch without x-mailbox-fmapi.
+ */
+static void test_pbr_vcs_info_mailbox(void)
+{
+    g_autofree uint8_t *cel = NULL;
+    uint8_t in[4] = { 0, 1, 1, 0 };
+    uint32_t size;
+    SwitchState s, r, v;
+
+    ds_es_setup(&s, &r);
+
+    g_assert_cmphex(cxl_mbox_cmd(&s.mb, CXL_OP_GET_VCS_INFO, in, sizeof(in),
+                                 NULL, NULL), ==, CXL_MBOX_RC_UNSUPPORTED);
+    cel = read_cel(&s, &size);
+    g_assert_cmpint(cel_effect(cel, size, CXL_OP_GET_VCS_INFO), ==, -1);
+
+    v.qs = s.qs;
+    v.via = NULL;
+    v.nvia = 0;
+    cxl_mbox_init_at(&v.mb, v.qs->pcibus, SWCCI2_DEVFN, SWCCI_BAR);
+    g_assert_cmphex(cxl_mbox_cmd(&v.mb, CXL_OP_GET_VCS_INFO, in, sizeof(in),
+                                 NULL, NULL), ==, CXL_MBOX_RC_UNSUPPORTED);
+    cxl_mbox_uninit(&v.mb);
+    switch_shutdown(&s);
+
+    switch_boot(&s, QEMU_PBR_SWITCH);
+    claim_primary(&s);
+    g_assert_cmphex(cxl_mbox_cmd(&s.mb, CXL_OP_GET_VCS_INFO, in, sizeof(in),
+                                 NULL, NULL), ==, CXL_MBOX_RC_UNSUPPORTED);
+    switch_shutdown(&s);
+}
+
 typedef struct WarnConfig {
     const char *name;
     const char *cmdline;
@@ -6116,6 +6644,7 @@ static const struct {
     { "cel", test_hbr_cel },
     { "cel-get-log", test_hbr_cel_get_log },
     { "port-state", test_hbr_port_state },
+    { "no-vcs-info", test_hbr_no_vcs_info },
 };
 
 static const SwitchConfig hbr_switch = { QEMU_HBR_SWITCH, false, 1 };
@@ -6284,6 +6813,13 @@ int main(int argc, char **argv)
     qtest_add_func("/cxl/pbr/ds-es/host", test_pbr_ds_es_host);
     qtest_add_func("/cxl/pbr/ds-es/remote", test_pbr_ds_es_remote);
     qtest_add_func("/cxl/pbr/ds-es/unplug", test_pbr_ds_es_unplug);
+    qtest_add_func("/cxl/pbr/vcs-info/host-es", test_pbr_vcs_info_host_es);
+    qtest_add_func("/cxl/pbr/vcs-info/ds-es", test_pbr_vcs_info_ds_es);
+    qtest_add_func("/cxl/pbr/vcs-info/several", test_pbr_vcs_info_several);
+    qtest_add_func("/cxl/pbr/vcs-info/invalid", test_pbr_vcs_info_invalid);
+    qtest_add_func("/cxl/pbr/vcs-info/clamp", test_pbr_vcs_info_clamp);
+    qtest_add_func("/cxl/pbr/vcs-info/gate", test_pbr_vcs_info_gate);
+    qtest_add_func("/cxl/pbr/vcs-info/mailbox", test_pbr_vcs_info_mailbox);
     qtest_add_func("/cxl/pbr/bind/bind", test_pbr_bind);
     qtest_add_func("/cxl/pbr/bind/invalid", test_pbr_bind_invalid);
     qtest_add_func("/cxl/pbr/bind/reset", test_pbr_bind_reset);

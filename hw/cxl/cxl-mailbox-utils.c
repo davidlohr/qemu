@@ -128,6 +128,8 @@ enum {
         #define IDENTIFY_SWITCH_DEVICE      0x0
         #define GET_PHYSICAL_PORT_STATE     0x1
         #define PHYSICAL_PORT_CONTROL       0x2
+    VIRTUAL_SWITCH = 0x52,
+        #define GET_VIRTUAL_CXL_SWITCH_INFO 0x0
     TUNNEL = 0x53,
         #define MANAGEMENT_COMMAND     0x0
     FMAPI_DCD_MGMT = 0x56,
@@ -1213,6 +1215,253 @@ static CXLRetCode cmd_physical_port_control(const struct cxl_cmd *cmd,
     default:
         return CXL_MBOX_INVALID_INPUT;
     }
+}
+
+/* CXL r4.0 Section 7.6.7.2.1, Table 7-32 */
+typedef struct CXLGetVCSInfoIn {
+    uint8_t start_vppb;
+    uint8_t vppb_list_limit;
+    uint8_t num_vcs;
+    uint8_t vcs_id[];
+} QEMU_PACKED CXLGetVCSInfoIn;
+QEMU_BUILD_BUG_ON(sizeof(CXLGetVCSInfoIn) != 0x3);
+
+/* CXL r4.0 Section 7.6.7.2.1, Table 7-34: a vPPB information entry */
+typedef struct CXLVPPBInfo {
+    uint8_t status;
+    /*
+     * Bound Port ID in Bits[7:0] and Bound LD ID in Bits[15:8], or for a
+     * PBR switch and Binding Status 04h, Bound PID in Bits[11:0]
+     */
+    uint16_t bound;
+    uint8_t rsvd;
+} QEMU_PACKED CXLVPPBInfo;
+QEMU_BUILD_BUG_ON(sizeof(CXLVPPBInfo) != 0x4);
+
+/* CXL r4.0 Section 7.6.7.2.1, Table 7-34: a VCS information block */
+typedef struct CXLVCSInfoBlock {
+    uint8_t vcs_id;
+    uint8_t state;
+    uint8_t usp_id;
+    uint8_t num_vppbs;
+    CXLVPPBInfo vppb[];
+} QEMU_PACKED CXLVCSInfoBlock;
+QEMU_BUILD_BUG_ON(sizeof(CXLVCSInfoBlock) != 0x4);
+
+/* CXL r4.0 Section 7.6.7.2.1, Table 7-33 */
+typedef struct CXLGetVCSInfoOut {
+    uint8_t num_vcs;
+    uint8_t rsvd[3];
+    uint8_t blocks[];
+} QEMU_PACKED CXLGetVCSInfoOut;
+QEMU_BUILD_BUG_ON(sizeof(CXLGetVCSInfoOut) != 0x4);
+
+/* VCS State, CXL r4.0 Table 7-34 */
+#define CXL_VCS_STATE_DISABLED      0x00
+#define CXL_VCS_STATE_ENABLED       0x01
+#define CXL_VCS_STATE_INVALID       0xff
+
+/* vPPB Binding Status, CXL r4.0 Table 7-34 */
+#define CXL_VPPB_UNBOUND            0x00
+#define CXL_VPPB_BOUND_PORT         0x02
+#define CXL_VPPB_BOUND_PID          0x04
+
+/*
+ * Number of vPPBs of VCS @vcs_id of the PBR switch @s, as Get Virtual CXL
+ * Switch Info reports it: 0 if it has no such VCS. The field is 8-bit
+ * (Table 7-34), and a VCS has at most 256 vPPBs, vPPB 0 to 255: one with
+ * 256 is reported with 255.
+ */
+static uint8_t cxl_pbr_vcs_info_num_vppbs(const CXLPBRSwitch *s,
+                                          uint8_t vcs_id)
+{
+    if (vcs_id >= CXL_PBR_MAX_VCS || !s->vcs[vcs_id].usp) {
+        return 0;
+    }
+
+    return MIN(s->vcs[vcs_id].num_vppbs, UINT8_MAX);
+}
+
+/*
+ * The vPPB information entry of vPPB @vppb of VCS @vcs_id of the PBR
+ * switch @s, in @e (CXL r4.0 Table 7-34). The vPPBs of a VCS are numbered
+ * as in Figure 7-6: its upstream port is vPPB 0, and its downstream ports
+ * follow in device and function order, vDSPs included.
+ *
+ * The upstream port of a Host ES VCS and the Downstream Edge Ports are
+ * bound to their physical ports, 02h, with Bound LD ID FFh, as "the value
+ * is FFh" but for 03h: QEMU binds no LD. A vDSP of a Host ES VCS and the
+ * vUSP of a Downstream ES VCS, no physical ports, are bound to the PID
+ * that Configure PID Binding gives them, 04h, with the PID in Bits[11:0]
+ * and Bits[15:12] reserved, and Unbound, 00h, until then. Identify Switch
+ * Device counts the same vPPBs bound.
+ *
+ * The vPPB List Entry Count is min(vPPB List Limit, Number of vPPBs),
+ * whatever Start vPPB is (Table 7-34), so there may be entries past the
+ * last vPPB of the VCS, which the spec does not define: they are Unbound,
+ * the Number of vPPBs telling them from vPPBs. For 00h, which neither
+ * reading of bytes 5h-6h covers for a PBR switch, they are FFFFh, no port
+ * and, as the spec says of the LD ID but for 03h, FFh.
+ */
+static void cxl_pbr_vcs_info_vppb(CXLPBRSwitch *s, uint8_t vcs_id,
+                                  unsigned int vppb, CXLVPPBInfo *e)
+{
+    const CXLPBRVCS *vcs = &s->vcs[vcs_id];
+    uint16_t pid = CXL_PBR_PID_NONE;
+    CXLPBRVdsp *vdsp;
+    PCIDevice *dsp;
+    int port = -1;
+
+    if (vppb >= cxl_pbr_vcs_info_num_vppbs(s, vcs_id)) {
+        /* Past the last vPPB */
+    } else if (vppb == 0) {
+        if (vcs->downstream_es) {
+            pid = vcs->bind_pid;
+        } else {
+            port = PCIE_PORT(vcs->usp)->port;
+        }
+    } else {
+        vdsp = cxl_pbr_switch_vdsp(s, vcs_id, vppb);
+        if (vdsp) {
+            pid = vdsp->bind_pid;
+        } else {
+            dsp = cxl_pbr_switch_vppb_dsp(s, vcs_id, vppb);
+            if (dsp) {
+                port = PCIE_PORT(dsp)->port;
+            }
+        }
+    }
+
+    e->rsvd = 0;
+    if (port >= 0) {
+        e->status = CXL_VPPB_BOUND_PORT;
+        stw_le_p(&e->bound, 0xff00 | port);
+    } else if (pid != CXL_PBR_PID_NONE) {
+        e->status = CXL_VPPB_BOUND_PID;
+        stw_le_p(&e->bound, pid & CXL_PBR_PID_MASK);
+    } else {
+        e->status = CXL_VPPB_UNBOUND;
+        stw_le_p(&e->bound, 0xffff);
+    }
+}
+
+/*
+ * The VCS information block of VCS @vcs_id of the PBR switch @s, in @b,
+ * with @count vPPB entries from vPPB @start on (CXL r4.0 Table 7-34).
+ *
+ * The switch supports as many VCSs as Identify Switch Device reports in
+ * its Number of VCSs, CXL_PBR_MAX_VCS (Table 7-18): a VCS ID below with no
+ * upstream port is that of a Disabled VCS, 00h, with no vPPB, and any
+ * other an Invalid VCS ID, FFh, "all subsequent field values are
+ * invalid", 0, but for Number of vPPBs, 0, as the size of the block
+ * follows from it. The USP ID of a Disabled VCS is not valid, and 0.
+ *
+ * The USP ID of a Downstream ES VCS, "the current VCS's fabric physical
+ * Port ID", is that of cxl_pbr_switch_ds_es_fport(), and FFh if the
+ * switch has no Fabric Port: no FM then reaches it but through the Switch
+ * Mailbox CCI of the vUSP, which has no Virtual Switch Command Set.
+ */
+static void cxl_pbr_vcs_info_block(CXLPBRSwitch *s, uint8_t vcs_id,
+                                   uint8_t start, uint8_t count,
+                                   CXLVCSInfoBlock *b)
+{
+    const CXLPBRVCS *vcs;
+    int port, i;
+
+    memset(b, 0, sizeof(*b));
+    b->vcs_id = vcs_id;
+    if (vcs_id >= CXL_PBR_MAX_VCS) {
+        b->state = CXL_VCS_STATE_INVALID;
+        return;
+    }
+    vcs = &s->vcs[vcs_id];
+    if (!vcs->usp) {
+        b->state = CXL_VCS_STATE_DISABLED;
+        return;
+    }
+
+    b->state = CXL_VCS_STATE_ENABLED;
+    if (vcs->downstream_es) {
+        port = cxl_pbr_switch_ds_es_fport(s, vcs_id);
+        b->usp_id = port < 0 ? 0xff : port;
+    } else {
+        b->usp_id = PCIE_PORT(vcs->usp)->port;
+    }
+    b->num_vppbs = cxl_pbr_vcs_info_num_vppbs(s, vcs_id);
+    for (i = 0; i < count; i++) {
+        cxl_pbr_vcs_info_vppb(s, vcs_id, start + i, &b->vppb[i]);
+    }
+}
+
+/*
+ * CXL r4.0 Section 7.6.7.2.1: Get Virtual CXL Switch Info (Opcode 5200h)
+ *
+ * The blocks of the response follow the VCS IDs of the request, in its
+ * order, with min(vPPB List Limit, Number of vPPBs) vPPB entries from
+ * Start vPPB on (Table 7-34). vPPB List Limit and Number of VCSs "shall have a
+ * minimum value of 1" (Table 7-32): 0 is Invalid Input.
+ *
+ * The response does not exceed the Response Message Limit of the CCI
+ * (Section 8.2.10.1.3), and its Number of VCSs is that of the "VCS
+ * information blocks returned" (Table 7-33), so it holds the blocks that
+ * fit whole, from the first VCS ID of the request on: a block is never
+ * cut short, as its size follows from its Number of vPPBs. When not even
+ * the first block fits, which the spec does not cover, the request is
+ * Invalid Input, as a response of no block would report on no VCS.
+ */
+static CXLRetCode cmd_virtual_switch_get_info(const struct cxl_cmd *cmd,
+                                              uint8_t *payload_in,
+                                              size_t len_in,
+                                              uint8_t *payload_out,
+                                              size_t *len_out,
+                                              CXLCCI *cci)
+{
+    CXLGetVCSInfoIn *in = (void *)payload_in;
+    CXLGetVCSInfoOut *out = (void *)payload_out;
+    CXLPBRSwitch *s = cxl_pbr_switch_from_cci(cci);
+    uint8_t ids[UINT8_MAX];
+    uint8_t start, limit, num_vcs, count;
+    size_t len = sizeof(*out);
+    uint8_t *p;
+    int i;
+
+    if (!s) {
+        return CXL_MBOX_UNSUPPORTED;
+    }
+    if (len_in < sizeof(*in) || len_in != sizeof(*in) + in->num_vcs) {
+        return CXL_MBOX_INVALID_PAYLOAD_LENGTH;
+    }
+    if (!in->vppb_list_limit || !in->num_vcs) {
+        return CXL_MBOX_INVALID_INPUT;
+    }
+
+    /* The input and output payloads may be the same buffer */
+    start = in->start_vppb;
+    limit = in->vppb_list_limit;
+    num_vcs = in->num_vcs;
+    memcpy(ids, in->vcs_id, num_vcs);
+
+    memset(out, 0, sizeof(*out));
+    p = out->blocks;
+    for (i = 0; i < num_vcs; i++) {
+        size_t size;
+
+        count = MIN(limit, cxl_pbr_vcs_info_num_vppbs(s, ids[i]));
+        size = sizeof(CXLVCSInfoBlock) + count * sizeof(CXLVPPBInfo);
+        if (len + size > cci->payload_max) {
+            break;
+        }
+        cxl_pbr_vcs_info_block(s, ids[i], start, count, (void *)p);
+        p += size;
+        len += size;
+    }
+    if (!i) {
+        return CXL_MBOX_INVALID_INPUT;
+    }
+
+    out->num_vcs = i;
+    *len_out = len;
+    return CXL_MBOX_SUCCESS;
 }
 
 /* CXL r3.1 Section 8.2.9.1.2: Background Operation Status (Opcode 0002h) */
@@ -6739,6 +6988,19 @@ static const struct cxl_cmd cxl_cmd_set_pbr_switch_fm[256][256] = {
         cmd_get_physical_port_state, ~0, 0 },
 };
 
+/*
+ * The Virtual Switch Command Set of the MCTP-based CCI of a PBR switch:
+ * Get Virtual CXL Switch Info, required of a switch with more than one VCS
+ * (CXL r4.0 Section 7.6.7.2), optional on a Switch MCTP CCI and
+ * prohibited on a Switch Host Mailbox (Table 8-397), so not on the Switch
+ * Mailbox CCI, x-mailbox-fmapi or not.
+ */
+static const struct cxl_cmd cxl_cmd_set_pbr_switch_vcs[256][256] = {
+    [VIRTUAL_SWITCH][GET_VIRTUAL_CXL_SWITCH_INFO] = {
+        "VIRTUAL_SWITCH_GET_VIRTUAL_CXL_SWITCH_INFO",
+        cmd_virtual_switch_get_info, ~0, 0 },
+};
+
 static const struct cxl_cmd cxl_cmd_set_fm_dcd[256][256] = {
     [FMAPI_DCD_MGMT][GET_DCD_INFO] = { "GET_DCD_INFO",
         cmd_fm_get_dcd_info, 0, 0 },
@@ -7038,7 +7300,8 @@ void cxl_initialize_mailbox_swcci(CXLCCI *cci, DeviceState *intf,
  * The MCTP-based CCI of the PBR switch @d, hosted by the switch: the
  * Generic Component, Physical Switch, PBR Component and PBR Switch
  * Command Sets, as CXL r4.0 Tables 8-215 and 8-397 require on the Switch
- * MCTP CCI of a PBR switch.
+ * MCTP CCI of a PBR switch, and the Virtual Switch Command Set, which
+ * Section 7.6.7.2 requires of a switch with more than one VCS.
  */
 void cxl_initialize_pbr_switch_fm_cci(CXLCCI *cci, DeviceState *d,
                                       size_t payload_max)
@@ -7048,6 +7311,7 @@ void cxl_initialize_pbr_switch_fm_cci(CXLCCI *cci, DeviceState *d,
     cxl_copy_cci_commands(cci, cxl_cmd_set_pbr_switch_fm);
     cxl_copy_cci_commands(cci, cxl_cmd_set_pbr_component);
     cxl_copy_cci_commands(cci, cxl_cmd_set_pbr_switch);
+    cxl_copy_cci_commands(cci, cxl_cmd_set_pbr_switch_vcs);
     if (pbr->num_rgts) {
         cxl_copy_cci_commands(cci, cxl_cmd_set_pbr_switch_rgt);
     }

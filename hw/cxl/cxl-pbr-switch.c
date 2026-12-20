@@ -291,6 +291,72 @@ bool cxl_pbr_switch_usp_has_pid(const CXLPBRSwitch *s, uint8_t vcs_id,
     return false;
 }
 
+typedef struct CXLPBRVppbFind {
+    unsigned int vppb;
+    unsigned int seen;
+    PCIDevice *dsp;
+} CXLPBRVppbFind;
+
+static void cxl_pbr_switch_find_vppb(PCIBus *bus, PCIDevice *d, void *opaque)
+{
+    CXLPBRVppbFind *find = opaque;
+
+    if (object_dynamic_cast(OBJECT(d), TYPE_CXL_DSP) &&
+        ++find->seen == find->vppb) {
+        find->dsp = d;
+    }
+}
+
+/*
+ * The downstream port that is vPPB @vppb of VCS @vcs_id of @s, a vDSP or
+ * not, numbered as cxl_pbr_switch_add_dsp() numbers them, NULL if none
+ */
+PCIDevice *cxl_pbr_switch_vppb_dsp(CXLPBRSwitch *s, uint8_t vcs_id,
+                                   unsigned int vppb)
+{
+    CXLPBRVppbFind find = { .vppb = vppb };
+
+    if (vcs_id >= CXL_PBR_MAX_VCS || !s->vcs[vcs_id].usp || !vppb ||
+        vppb >= s->vcs[vcs_id].num_vppbs) {
+        return NULL;
+    }
+    pci_for_each_device_under_bus(&PCI_BRIDGE(s->vcs[vcs_id].usp)->sec_bus,
+                                  cxl_pbr_switch_find_vppb, &find);
+
+    return find.dsp;
+}
+
+/*
+ * The Fabric Port of the Downstream ES VCS @vcs_id of @s, -1 if the switch
+ * has none: the lowest that has the PID to which the FM bound the vDSP
+ * above the vUSP, "the PID of the desired Downstream ES FPort" (CXL r4.0
+ * Section 7.7.12.3), which the host reaches the VCS through, and
+ * otherwise the lowest Fabric Port. The spec does not say which Fabric
+ * Port is that of a Downstream ES VCS (Table 7-34).
+ */
+int cxl_pbr_switch_ds_es_fport(CXLPBRSwitch *s, uint8_t vcs_id)
+{
+    CXLPBRSwitch *host_es;
+    CXLPBRVdsp *vdsp = cxl_pbr_switch_vusp_vdsp(s, vcs_id, &host_es);
+    uint16_t pid = vdsp ? vdsp->bind_pid : CXL_PBR_PID_NONE;
+    int port, lowest = -1;
+
+    for (port = 0; port < CXL_PBR_MAX_PORTS; port++) {
+        if (s->port_role[port] != CXL_PBR_PORT_FABRIC) {
+            continue;
+        }
+        if (pid != CXL_PBR_PID_NONE &&
+            cxl_pbr_switch_port_pid(s, port) == pid) {
+            return port;
+        }
+        if (lowest < 0) {
+            lowest = port;
+        }
+    }
+
+    return lowest;
+}
+
 /* The number of VCSs of the PBR switch @s */
 int cxl_pbr_switch_num_vcs(const CXLPBRSwitch *s)
 {
