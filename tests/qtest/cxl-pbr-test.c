@@ -237,11 +237,17 @@ static void check_port_state_length(SwitchState *s)
 /* Table 7-21 */
 #define PORT_STATE_DSP                  0x3
 #define PORT_STATE_USP                  0x4
+#define PORT_DEV_NONE                   0x00
+#define PORT_DEV_TYPE_3_SLD             0x04
+#define PORT_DEV_TYPE_3_MLD             0x05
 #define PORT_GAE_SUPPORT                0x10
 #define PORT_SUPPORTS_256B              0x04
 #define PORT_SUPPORTS_PBR               0x10
 
-/* The ports of an HBR switch are not PBR capable */
+/*
+ * The ports of an HBR switch are not PBR capable. The Type 3 device below
+ * DSP port 0 is taken to be an MLD, and each DSP to support 3 LDs more.
+ */
 static void test_hbr_port_state(const void *data)
 {
     uint8_t info[0x10];
@@ -257,6 +263,12 @@ static void test_hbr_port_state(const void *data)
         g_assert_cmphex(info[0x1] & PORT_GAE_SUPPORT, ==, 0);
         g_assert_cmphex(info[0x5] & PORT_SUPPORTS_PBR, ==, 0);
     }
+    get_port_state(&s, 0, info);
+    g_assert_cmphex(info[0x4], ==, PORT_DEV_TYPE_3_MLD);
+    g_assert_cmpuint(info[0xf], ==, 3);
+    get_port_state(&s, 1, info);
+    g_assert_cmphex(info[0x4], ==, PORT_DEV_NONE);
+    g_assert_cmpuint(info[0xf], ==, 3);
     check_port_state_length(&s);
 
     switch_shutdown(&s);
@@ -287,7 +299,6 @@ static void test_hbr_timestamp(const void *data)
     uint8_t in[8], out[8];
     size_t outlen = sizeof(out);
     SwitchState s;
-    uint16_t rc;
 
     switch_boot_config(&s, data);
 
@@ -309,8 +320,23 @@ static void test_hbr_timestamp(const void *data)
     g_assert_cmpuint(outlen, ==, 8);
     g_assert_cmpuint(ldq_le_p(out), >=, ts + 1000);
 
-    /* The Type 3 device below has a timestamp of its own, never set */
-    outlen = sizeof(out);
+    switch_shutdown(&s);
+}
+
+/* The Type 3 device below has a timestamp of its own, never set */
+static void test_hbr_tunnel_t3_timestamp(const void *data)
+{
+    const uint64_t ts = 0x1000000000ULL;
+    uint8_t in[8], out[8];
+    size_t outlen = sizeof(out);
+    SwitchState s;
+    uint16_t rc;
+
+    switch_boot_config(&s, data);
+
+    stq_le_p(in, ts);
+    g_assert_cmphex(cxl_mbox_cmd(&s.mb, CXL_OP_SET_TIMESTAMP, in, sizeof(in),
+                                 NULL, NULL), ==, CXL_MBOX_RC_SUCCESS);
     g_assert_cmphex(cxl_mbox_tunnel(&s.mb, 0, CXL_OP_GET_TIMESTAMP, NULL, 0,
                                     out, &outlen, &rc),
                     ==, CXL_MBOX_RC_SUCCESS);
@@ -902,7 +928,9 @@ static void test_hbr_cel_get_log(const void *data)
 /*
  * The HBR switch tests that do not involve the PBR Component Command Set
  * pass on the same switch as a PBR switch: the switch is seen the same
- * through its CCI, but for the commands added. Most of these commands are
+ * through its CCI, but for the commands added, and for the Type 3 device
+ * below it, an SLD there, which the Tunnel Management Command does not
+ * reach (see test_pbr_tunnel()). Most of these commands are
  * accepted only from the primary FM, so the switch is claimed first.
  */
 static const struct {
@@ -913,9 +941,6 @@ static const struct {
     { "identify-switch-device", test_hbr_identify_switch_device },
     { "payload-length", test_hbr_payload_length },
     { "timestamp", test_hbr_timestamp },
-    { "tunnel", test_hbr_tunnel },
-    { "tunnel-t3-identify-pbr", test_hbr_tunnel_t3_identify_pbr },
-    { "tunnel-t3-read-cdat", test_hbr_tunnel_t3_read_cdat },
 };
 
 /* CXL r4.0 Section 8.2.10.8.1: Identify PBR Component, Table 8-303 */
@@ -1001,12 +1026,19 @@ static void test_pbr_read_cdat(void)
     uint64_t total, t3_total, got;
     SwitchState s;
 
+    /*
+     * The CDAT of the Type 3 device, which the Tunnel Management Command
+     * reaches below the same switch as an HBR switch only
+     */
+    switch_boot(&s, QEMU_HBR_SWITCH);
+    t3_cdat = read_check_cdat(&s, 0, CXL_PBR_PID_NONE, &t3_total);
+    switch_shutdown(&s);
+
     switch_boot(&s, QEMU_PBR_SWITCH);
     claim_primary(&s);
 
     cdat = read_check_cdat(&s, CDAT_DIRECT, CXL_PBR_PID_NONE, &total);
     /* Not the Type 3 device's */
-    t3_cdat = read_check_cdat(&s, 0, CXL_PBR_PID_NONE, &t3_total);
     g_assert_false(total == t3_total && !memcmp(cdat, t3_cdat, total));
 
     /* Bits[15:12] of Target PID are reserved (Table 8-306) */
@@ -1105,14 +1137,13 @@ static void claim_primary(SwitchState *s)
 /*
  * Operation 0 registers the primary FM and assigns the PID, which then
  * apply to all the CCIs of the switch: Identify PBR Component reports
- * them, while the Type 3 device below the switch, not a PBR component,
- * still has none.
+ * them. The Type 3 device below the switch, not a PBR component, is an
+ * SLD, which the Tunnel Management Command does not reach to identify or
+ * claim it.
  */
 static void test_pbr_claim_primary(void)
 {
     uint8_t in[0x15] = { 0 };
-    uint8_t out[0x26];
-    size_t outlen = sizeof(out);
     SwitchState s;
     uint16_t rc;
 
@@ -1120,20 +1151,15 @@ static void test_pbr_claim_primary(void)
     claim_primary(&s);
 
     g_assert_cmphex(cxl_mbox_tunnel(&s.mb, 0, CXL_OP_IDENTIFY_PBR_COMPONENT,
-                                    NULL, 0, out, &outlen, &rc),
-                    ==, CXL_MBOX_RC_SUCCESS);
-    g_assert_cmphex(rc, ==, CXL_MBOX_RC_SUCCESS);
-    g_assert_cmphex(lduw_le_p(out + 0x0), ==, CXL_PBR_PID_NONE);
-    g_assert_cmphex(lduw_le_p(out + 0x2), ==, CXL_PBR_PID_NONE);
+                                    NULL, 0, NULL, NULL, &rc),
+                    ==, CXL_MBOX_RC_INVALID_INPUT);
 
-    /* Nor can it be claimed */
     in[0x0] = CLAIM_REGISTER_PRIMARY;
     stw_le_p(in + 0x1, FM_P_PID);
     stw_le_p(in + 0x13, SW_PID);
     g_assert_cmphex(cxl_mbox_tunnel(&s.mb, 0, CXL_OP_CLAIM_OWNERSHIP,
                                     in, sizeof(in), NULL, NULL, &rc),
-                    ==, CXL_MBOX_RC_SUCCESS);
-    g_assert_cmphex(rc, ==, CXL_MBOX_RC_UNSUPPORTED);
+                    ==, CXL_MBOX_RC_INVALID_INPUT);
 
     switch_shutdown(&s);
 }
@@ -1436,10 +1462,10 @@ static void check_not_gated(SwitchState *s)
     g_assert_cmphex(cxl_mbox_cmd(&s->mb, CXL_OP_READ_CDAT, NULL, 0,
                                  NULL, NULL),
                     ==, CXL_MBOX_RC_INVALID_PAYLOAD_LEN);
+    /* An SLD, not a valid target */
     g_assert_cmphex(cxl_mbox_tunnel(&s->mb, 0, CXL_OP_IDENTIFY, NULL, 0,
                                     NULL, NULL, &rc),
-                    ==, CXL_MBOX_RC_SUCCESS);
-    g_assert_cmphex(rc, ==, CXL_MBOX_RC_SUCCESS);
+                    ==, CXL_MBOX_RC_INVALID_INPUT);
     g_assert_cmphex(cxl_mbox_cmd(&s->mb, CXL_OP_TUNNEL, in, 1, NULL, NULL),
                     ==, CXL_MBOX_RC_INVALID_PAYLOAD_LEN);
 }
@@ -3172,7 +3198,9 @@ static void test_pbr_rgt_migrate(void)
  * The ports of a PBR switch are PBR capable, the downstream ports, which
  * are 256B Flit capable, always, and the upstream port if it is 256B Flit
  * capable: PBR Flit mode relies on PCIe Flit mode (CXL r4.0 Section
- * 7.7.11.1, Table 6-13). The upstream port has no GAE (Table 7-21).
+ * 7.7.11.1, Table 6-13). The upstream port has no GAE (Table 7-21). No
+ * MLD port is modeled in a PBR switch: the Type 3 device below DSP port 0
+ * is an SLD, and no DSP supports more than one LD.
  */
 static void check_pbr_port_state(const char *cmdline, bool usp_flit)
 {
@@ -3186,9 +3214,13 @@ static void check_pbr_port_state(const char *cmdline, bool usp_flit)
     for (port = 0; port <= 1; port++) {
         get_port_state(&s, port, info);
         g_assert_cmphex(info[0x1] & 0xf, ==, PORT_STATE_DSP);
+        g_assert_cmphex(info[0x4], ==,
+                        port == 0 ? PORT_DEV_TYPE_3_SLD : PORT_DEV_NONE);
         g_assert_cmphex(info[0x5] & PORT_SUPPORTS_256B, ==,
                         PORT_SUPPORTS_256B);
         g_assert_cmphex(info[0x5] & PORT_SUPPORTS_PBR, ==, PORT_SUPPORTS_PBR);
+        /* No LD more than the one every port supports */
+        g_assert_cmpuint(info[0xf], ==, 0);
     }
 
     get_port_state(&s, 2, info);
@@ -3209,6 +3241,40 @@ static void test_pbr_port_state(void)
     check_pbr_port_state(QEMU_PBR_SWITCH_DEV " "
                          QEMU_SWITCH(",pbr-switch=pbr0,x-256b-flit=on"),
                          true);
+}
+
+/*
+ * CXL r4.0 Section 7.6.7.3.1: Tunnel Management Command (Opcode 5300h).
+ * The valid targets of a switch are its MLD Ports. A PBR switch has none:
+ * the Type 3 device below DSP port 0 is an SLD, so the command is Invalid
+ * Input, as for an empty port, the upstream port or no port.
+ */
+static void test_pbr_tunnel(void)
+{
+    uint8_t info[0x10];
+    SwitchState s;
+    uint16_t rc;
+    int port;
+
+    switch_boot(&s, QEMU_PBR_SWITCH);
+    claim_primary(&s);
+
+    get_port_state(&s, 0, info);
+    g_assert_cmphex(info[0x4], ==, PORT_DEV_TYPE_3_SLD);
+    for (port = 0; port <= 9; port++) {
+        g_assert_cmphex(cxl_mbox_tunnel(&s.mb, port, CXL_OP_IDENTIFY, NULL,
+                                        0, NULL, NULL, &rc),
+                        ==, CXL_MBOX_RC_INVALID_INPUT);
+    }
+    /* So is any other command carried there */
+    g_assert_cmphex(cxl_mbox_tunnel(&s.mb, 0, CXL_OP_GET_TIMESTAMP, NULL, 0,
+                                    NULL, NULL, &rc),
+                    ==, CXL_MBOX_RC_INVALID_INPUT);
+    g_assert_cmphex(cxl_mbox_tunnel(&s.mb, 0, CXL_OP_READ_CDAT, NULL, 0,
+                                    NULL, NULL, &rc),
+                    ==, CXL_MBOX_RC_INVALID_INPUT);
+
+    switch_shutdown(&s);
 }
 
 /* Command lines QEMU must refuse to start with */
@@ -3537,6 +3603,7 @@ static const struct {
     { "no-pbr-commands", test_hbr_no_pbr_commands },
     { "no-pbr-switch-commands", test_hbr_no_pbr_switch_commands },
     { "tunnel", test_hbr_tunnel },
+    { "tunnel-t3-timestamp", test_hbr_tunnel_t3_timestamp },
     { "tunnel-t3-identify-pbr", test_hbr_tunnel_t3_identify_pbr },
     { "tunnel-t3-read-cdat", test_hbr_tunnel_t3_read_cdat },
     { "cel", test_hbr_cel },
@@ -3652,6 +3719,7 @@ int main(int argc, char **argv)
     qtest_add_func("/cxl/pbr/pbr/fmapi/rgt-reset", test_pbr_rgt_reset);
     qtest_add_func("/cxl/pbr/pbr/fmapi/rgt-migrate", test_pbr_rgt_migrate);
     qtest_add_func("/cxl/pbr/pbr/port-state", test_pbr_port_state);
+    qtest_add_func("/cxl/pbr/pbr/tunnel", test_pbr_tunnel);
     qtest_add_func("/cxl/pbr/pbr/mailbox-no-hotplug",
                    test_pbr_mailbox_no_hotplug);
     qtest_add_func("/cxl/pbr/pbr/mailbox-unplug", test_pbr_mailbox_unplug);

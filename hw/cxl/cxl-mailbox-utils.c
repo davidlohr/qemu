@@ -231,6 +231,15 @@ static CXLRetCode cmd_tunnel_management_cmd(const struct cxl_cmd *cmd,
     } else if (object_dynamic_cast(OBJECT(cci->d), TYPE_CXL_USP)) {
         CXLUpstreamPort *usp = CXL_USP(cci->d);
 
+        /*
+         * The valid targets are "switch MLD Ports, valid LDs within an
+         * MLD, and the LD Pool CCI in a Multi-Headed device" (CXL r4.0
+         * Section 7.6.7.3.1). A PBR switch models no MLD port, so none
+         * of its ports is one: a Type 3 device below it is an SLD.
+         */
+        if (usp->pbr) {
+            return CXL_MBOX_INVALID_INPUT;
+        }
         tunnel_target = pcie_find_port_by_pn(&PCI_BRIDGE(usp)->sec_bus,
                                              in->port_or_ld_id);
         if (!tunnel_target) {
@@ -680,8 +689,15 @@ static CXLRetCode cxl_port_state_dsp(PCIDevice *port_dev, bool pbr,
                           port_dev->exp.exp_cap + PCI_EXP_LNKSTA2,
                           sizeof(lnksta2));
 
-            /* Assume MLD for now */
-            port->connected_device_type = CXL_PORT_CONNECTED_DEV_TYPE_3_MLD;
+            /*
+             * A PBR switch models no MLD port: no LD-ID CAM and no vPPB
+             * per LD (CXL r4.0 Section 7.7.6.6, Table 7-94). A Type 3
+             * device below it negotiates no MLD link, which makes it an
+             * SLD (Table 7-113). Below an HBR switch, assume MLD for now.
+             */
+            port->connected_device_type = pbr ?
+                CXL_PORT_CONNECTED_DEV_TYPE_3_SLD :
+                CXL_PORT_CONNECTED_DEV_TYPE_3_MLD;
             if (lnksta2 & PCI_EXP_LNKSTA2_FLIT) {
                 port->connected_device_mode =
                     CXL_PORT_CONNECTED_DEV_MODE_256B;
@@ -706,7 +722,11 @@ static CXLRetCode cxl_port_state_dsp(PCIDevice *port_dev, bool pbr,
     if (pbr) {
         port->supported_cxl_mode_bitmask |= CXL_PORT_SUPPORTS_PBR;
     }
-    port->supported_ld_count = 3;
+    /*
+     * Number of additional LDs the port supports (Table 7-21): with no
+     * MLD port, none on a PBR switch
+     */
+    port->supported_ld_count = pbr ? 0 : 3;
 
     return CXL_MBOX_SUCCESS;
 }
