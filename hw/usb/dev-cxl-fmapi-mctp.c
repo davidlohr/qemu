@@ -8,13 +8,12 @@
  * CXL MCTP device
  *
  * TODO:
- * - Respect MTU on packets being sent to host. For now it work in Linux but
- *   who knows longer term.
  * - More complete sanity checking of command flags etc.
  */
 
 #include "qemu/osdep.h"
 #include "qapi/error.h"
+#include "qemu/log.h"
 
 #include "hw/pci/pci_device.h"
 #include "hw/core/qdev-properties.h"
@@ -71,6 +70,33 @@ typedef struct MCTPUSBPacket {
 
 #define MCTP_CXL_MAILBOX_BYTES 128
 
+#define MCTP_USB_DMTF_ID 0x1AB4
+/*
+ * The Length of the DSP0283 1.0 transport header is 8 bits and counts the
+ * transport header too, so a packet is at most 255 bytes. A bulk transfer
+ * carries one or more whole packets.
+ */
+#define MCTP_USB_PKT_MAX 255
+/*
+ * DSP0236 baseline transmission unit, the packet payload every MCTP
+ * endpoint accepts: responses are sent in packets of at most this payload,
+ * as the device does not know the MTU of the host.
+ */
+#define MCTP_USB_BTU 64
+/* A response packet, framed for USB, in the queue of packets to send */
+#define MCTP_USB_TX_SLOT (sizeof(MCTPUSBPacket) + MCTP_USB_BTU)
+/*
+ * CXL r4.0 Table 8-216 (Identify, Maximum Supported Message Size): a
+ * component supports a Message Payload of at most 1024 bytes, discards any
+ * received message larger than the size it advertises "in a manner that
+ * prevents any internal receiver hardware errors", and returns Invalid
+ * Payload Length for it. A request is reassembled up to its message type,
+ * the CCI message header (Table 7-16) and 1024 bytes of Message Payload;
+ * MCTP control requests are much smaller.
+ */
+#define MCTP_CXL_MAX_PAYLOAD 1024
+#define MCTP_USB_RX_MAX (sizeof(CXLMCTPMessage) + MCTP_CXL_MAX_PAYLOAD)
+
 enum cxl_dev_type {
     cxl_type3,
     cxl_switch,
@@ -81,14 +107,22 @@ typedef struct USBCXLMCTPState {
     DeviceState *target;
     CXLCCI *cci;
     enum cxl_dev_type type;
-    USBPacket *cached_tohost;
-    USBPacket *cached_fromhost;
     uint8_t my_eid;
+    /* The request message being reassembled, from SOM to EOM */
     bool building_input;
-/* TODO, match size to what we report as acceptable */
-#define MCTPUSBCXL_MAX_SIZE 1024 * 1024
-    MCTPUSBPacket *pack0; /* Current incoming packet */
-    MCTPUSBPacket *pack; /* Aggregate packet - what we'd get with large MTU */
+    bool rx_too_big;
+    uint8_t rx_seq; /* Pkt Seq # of the last packet */
+    size_t rx_len; /* Bytes of message in pack->mctp.payload */
+/* Space for building a response message */
+#define MCTPUSBCXL_MAX_SIZE (1024 * 1024)
+    MCTPUSBPacket *pack; /* Header of the SOM packet, then the message */
+    /*
+     * Response packets waiting for IN transfers, one per transfer, each in
+     * a slot of MCTP_USB_TX_SLOT bytes; those before tx_off are sent.
+     */
+#define MCTP_USB_TX_MAX (2 * MCTPUSBCXL_MAX_SIZE)
+    GByteArray *tx;
+    size_t tx_off;
 } USBCLXMCTState;
 
 #include "hw/cxl/cxl_pbr.h"
@@ -179,13 +213,20 @@ static const USBDesc desc = {
     .msos = &desc_msos,
 };
 
+static void usb_cxl_mctp_rx_reset(USBCXLMCTPState *s)
+{
+    s->building_input = false;
+    s->rx_too_big = false;
+    s->rx_len = 0;
+}
+
 static void usb_cxl_mctp_handle_reset(USBDevice *dev)
 {
     USBCXLMCTPState *s = USB_CXL_MCTP(dev);
 
-    s->cached_tohost = NULL;
-    s->cached_fromhost = NULL;
-    s->building_input = 0;
+    usb_cxl_mctp_rx_reset(s);
+    g_byte_array_set_size(s->tx, 0);
+    s->tx_off = 0;
     s->my_eid = 0;
 }
 
@@ -204,7 +245,7 @@ static void usb_mctp_fill_common(MCTPUSBPacket *o_usb_pkt,
     MCTPPacket *o_mctp_pkt = &o_usb_pkt->mctp;
     uint8_t tag, flags;
 
-    o_usb_pkt->dmtf_id = cpu_to_be16(0x1AB4);
+    o_usb_pkt->dmtf_id = cpu_to_be16(MCTP_USB_DMTF_ID);
     o_usb_pkt->length = usb_pkt_len;
 
     o_mctp_pkt->hdr.version = 1;
@@ -221,8 +262,7 @@ static void usb_mctp_fill_common(MCTPUSBPacket *o_usb_pkt,
 }
 
 static MCTPUSBPacket *usb_mctp_handle_control(USBCXLMCTPState *s,
-                                              MCTPControlMessage *ctrlmsg,
-                                              USBPacket *p)
+                                              MCTPControlMessage *ctrlmsg)
 {
     switch (ctrlmsg->command_code) {
     case MCTP_CONTROL_SET_EID: {
@@ -350,108 +390,80 @@ static MCTPUSBPacket *usb_mctp_handle_control(USBCXLMCTPState *s,
     }
 }
 
-static void usb_cxl_mctp_handle_data(USBDevice *dev, USBPacket *p)
+/*
+ * Queue the response message @msg of @len bytes, starting with its message
+ * type, to the requester of the message in s->pack: packets of at most the
+ * baseline transmission unit, each sent in an IN transfer of its own, Pkt
+ * Seq # counting from 0 and the tag of the request with Tag Owner clear.
+ */
+static void usb_cxl_mctp_queue_response(USBCXLMCTPState *s,
+                                        const uint8_t *msg, size_t len)
 {
-    USBCXLMCTPState *s = USB_CXL_MCTP(dev);
-    USBPacket *tohost, *fromhost;
+    MCTPPacketHeader *req = &s->pack->mctp.hdr;
+    size_t pkts = DIV_ROUND_UP(len, MCTP_USB_BTU);
+    size_t off = 0;
+    uint8_t seq = 0;
+
+    /*
+     * The host does not read the responses: drop this one rather than
+     * queue without bound. One response is always queued.
+     */
+    if (s->tx_off < s->tx->len &&
+        s->tx->len - s->tx_off + pkts * MCTP_USB_TX_SLOT > MCTP_USB_TX_MAX) {
+        qemu_log_mask(LOG_GUEST_ERROR,
+                      "usb-cxl-mctp: responses not read, dropping one\n");
+        return;
+    }
+    /* Drop the packets already sent */
+    g_byte_array_remove_range(s->tx, 0, s->tx_off);
+    s->tx_off = 0;
+
+    while (off < len) {
+        size_t chunk = MIN(len - off, MCTP_USB_BTU);
+        size_t at = s->tx->len;
+        MCTPUSBPacket *pkt;
+        uint8_t flags;
+
+        g_byte_array_set_size(s->tx, at + MCTP_USB_TX_SLOT);
+        pkt = (MCTPUSBPacket *)(s->tx->data + at);
+        pkt->dmtf_id = cpu_to_be16(MCTP_USB_DMTF_ID);
+        pkt->resv = 0;
+        pkt->length = sizeof(*pkt) + chunk;
+        pkt->mctp.hdr.version = 1;
+        pkt->mctp.hdr.eid.dest = req->eid.source;
+        pkt->mctp.hdr.eid.source = req->eid.dest;
+        flags = FIELD_DP8(0, MCTP_H_FLAGS, TAG,
+                          FIELD_EX8(req->flags, MCTP_H_FLAGS, TAG));
+        flags = FIELD_DP8(flags, MCTP_H_FLAGS, PKTSEQ, seq);
+        flags = FIELD_DP8(flags, MCTP_H_FLAGS, SOM, off == 0);
+        flags = FIELD_DP8(flags, MCTP_H_FLAGS, EOM, off + chunk == len);
+        pkt->mctp.hdr.flags = flags;
+        memcpy(pkt->mctp.payload, msg + off, chunk);
+
+        seq = (seq + 1) & 0x3;
+        off += chunk;
+    }
+}
+
+/* A whole request message is in s->pack: handle it */
+static void usb_cxl_mctp_handle_message(USBCXLMCTPState *s)
+{
     uint8_t message_type;
-    bool som, eom;
-
-    /*
-     * In and out on EP 0x1: anything else is bug.
-     * Not sure what right answer is.
-     */
-    if (p->ep->nr != 1) {
-        p->status = USB_RET_STALL;
-        return;
-    }
-
-    /*
-     * Conservative approach - don't proceed until we have at least one packet
-     * in each direction. For fragmented messages cases we only need this to be
-     * true for the EOM packet (potential optimization).
-     */
-    if (p->pid == USB_TOKEN_IN) { /* Direction from point of view of host */
-        tohost = p;
-        if (s->cached_fromhost == NULL) {
-            s->cached_tohost = tohost;
-            tohost->status = USB_RET_ASYNC;
-            return;
-        }
-        fromhost = s->cached_fromhost;
-    } else {
-        fromhost = p;
-        if (s->cached_tohost == NULL) {
-            s->cached_fromhost = fromhost;
-            fromhost->status = USB_RET_ASYNC;
-            return;
-        }
-        tohost = s->cached_tohost;
-    }
-
-    /* DSP0236 1.3.3 section 8.7 Dropped packets, physical layer errors */
-    if (fromhost->iov.size < sizeof(s->pack->mctp)) {
-        goto err_drop;
-    }
-
-    usb_packet_copy(fromhost, s->pack0, fromhost->iov.size);
-    /* DSP0236 1.3.3 section 8.7 Dropped packets, physical layer errors */
-    if ((be16_to_cpu(s->pack0->dmtf_id) != 0x1AB4) ||
-        (fromhost->iov.size != s->pack0->length)) {
-        goto err_drop;
-    }
-
-    eom = FIELD_EX8(s->pack0->mctp.hdr.flags, MCTP_H_FLAGS, EOM);
-    som = FIELD_EX8(s->pack0->mctp.hdr.flags, MCTP_H_FLAGS, SOM);
-
-    /* DSP0236 1.3.3 section 8.7 Dropped packets, unexpected middle or end */
-    if (!som && !s->building_input) {
-        goto err_drop;
-    }
-
-    if (som) {
-        /* Note repeated SOM without EOM is not an error */
-        s->building_input = true;
-        /* Put first part of full message in place */
-        memcpy(s->pack, s->pack0, s->pack0->length);
-    } else {
-        size_t additional_len;
-
-        additional_len = s->pack0->length - 8;
-        memcpy((void *)(s->pack) + s->pack->length, s->pack0->mctp.payload,
-               additional_len);
-        s->pack->length += additional_len;
-    }
-
-    if (eom) {
-        s->building_input = false;
-    } else { /* More to come so complete message from host to let it flow */
-        if (p->pid == USB_TOKEN_IN) {
-            /* Hold the tohost packet */
-            p->status = USB_RET_ASYNC;
-            s->cached_tohost = p;
-            /* Release the fromhost packet */
-            fromhost->status = USB_RET_SUCCESS;
-            s->cached_fromhost = NULL;
-            usb_packet_complete(dev, fromhost);
-        } else {
-            /* From host - handled synchronously */
-            p->status = USB_RET_SUCCESS;
-        }
-        return;
-    }
 
     /* DSP0236 1.3.3 section 8.7 Dropped packets, bad header version */
     if (s->pack->mctp.hdr.version != 1) {
-        goto err_drop;
+        return;
     }
 
     /* DSP0236 1.3.3 section 8.7 Dropped packets, unknown eid */
     if ((s->pack->mctp.hdr.eid.dest != s->my_eid) &&
         (s->pack->mctp.hdr.eid.dest != 0)) {
-        goto err_drop;
+        return;
     }
 
+    if (!s->rx_len) {
+        return;
+    }
     message_type = s->pack->mctp.payload[0];
     switch (message_type) {
     case MCTP_MESSAGE_TYPE_CONTROL: {
@@ -460,28 +472,30 @@ static void usb_cxl_mctp_handle_data(USBDevice *dev, USBPacket *p)
             (MCTPControlMessage *)(s->pack->mctp.payload);
 
         /* DSP0236 1.3.3 section 8.7 Dropped packets, physical layer errors */
-        if (fromhost->iov.size < sizeof(s->pack->mctp) + sizeof(*ctrlmsg)) {
-            goto err_drop;
+        if (s->rx_too_big || s->rx_len < sizeof(*ctrlmsg)) {
+            return;
         }
 
-        o_usb_pkt = usb_mctp_handle_control(s, ctrlmsg, tohost);
-
-        usb_packet_copy(tohost, o_usb_pkt, o_usb_pkt->length);
+        o_usb_pkt = usb_mctp_handle_control(s, ctrlmsg);
+        usb_cxl_mctp_queue_response(s, o_usb_pkt->mctp.payload,
+                                    o_usb_pkt->length - sizeof(*o_usb_pkt));
         g_free(o_usb_pkt);
-
         break;
     }
     case MCTP_MT_CXL_TYPE3:
     case MCTP_MT_CXL_FMAPI: {
-        size_t usb_pkt_len = MCTPUSBCXL_MAX_SIZE;
-        g_autofree MCTPUSBPacket *o_usb_pkt = g_malloc0(usb_pkt_len);
-        MCTPPacket *o_mctp_pkt = &o_usb_pkt->mctp;
-        CXLMCTPMessage *rsp = (CXLMCTPMessage *)(o_mctp_pkt->payload);
+        g_autofree uint8_t *o_msg = g_malloc0(MCTPUSBCXL_MAX_SIZE);
+        CXLMCTPMessage *rsp = (CXLMCTPMessage *)o_msg;
         CXLMCTPMessage *req = (CXLMCTPMessage *)(s->pack->mctp.payload);
         bool bg_started;
         size_t len_out = 0;
         size_t len_in;
         int rc;
+
+        /* Too short for the CCI message header (Table 7-16): no tag to use */
+        if (s->rx_len < sizeof(*req)) {
+            return;
+        }
 
         *rsp = (CXLMCTPMessage) {
             .message_type = req->message_type,
@@ -490,6 +504,16 @@ static void usb_cxl_mctp_handle_data(USBDevice *dev, USBPacket *p)
             .command = req->command,
             .command_set = req->command_set,
         };
+
+        /*
+         * CXL r4.0 Table 7-16: Message Payload Length is bits [20:0], the
+         * bits [4:0] of byte 7 above bits [15:0]. Return Code 0016h
+         * (Table 8-208), Invalid Payload Length, if it is not the length
+         * of the payload received, or the message was too big to keep
+         * (Table 8-216).
+         */
+        len_in = (req->pl_length[2] & 0x1f) << 16 | req->pl_length[1] << 8 |
+            req->pl_length[0];
 
         /*
          * As it was not immediately obvious from the various specifications,
@@ -514,32 +538,20 @@ static void usb_cxl_mctp_handle_data(USBDevice *dev, USBPacket *p)
             !(req->message_type == MCTP_MT_CXL_FMAPI &&
               req->command_set >= PHYSICAL_SWITCH &&
               req->command_set < GLOBAL_MEM_ACCESS_EP_MGMT)) {
-            len_out = 0;
-            usb_pkt_len = sizeof(MCTPUSBPacket) + sizeof(CXLMCTPMessage) +
-                len_out;
-            rsp->rc = CXL_MBOX_UNSUPPORTED;
-            st24_le_p(rsp->pl_length, len_out);
-
-            usb_mctp_fill_common(o_usb_pkt, s->pack, usb_pkt_len);
-            usb_packet_copy(tohost, o_usb_pkt, usb_pkt_len);
-            break;
+            rc = CXL_MBOX_UNSUPPORTED;
+        } else if (s->rx_too_big || len_in != s->rx_len - sizeof(*req)) {
+            rc = CXL_MBOX_INVALID_PAYLOAD_LENGTH;
+        } else {
+            rc = cxl_process_cci_message(s->cci, req->command_set,
+                                         req->command,
+                                         len_in, req->payload,
+                                         &len_out,
+                                         (uint8_t *)(rsp + 1),
+                                         &bg_started);
         }
-        /* TODO: add ld24_le_p */
-        len_in = req->pl_length[2] << 16 | req->pl_length[1] << 8 |
-            req->pl_length[0];
-        rc = cxl_process_cci_message(s->cci, req->command_set,
-                                     req->command,
-                                     len_in, req->payload,
-                                     &len_out,
-                                     (uint8_t *)(rsp + 1),
-                                     &bg_started);
-        rsp->rc = rc;
+        stw_le_p(&rsp->rc, rc);
         st24_le_p(rsp->pl_length, len_out);
-        usb_pkt_len = sizeof(MCTPUSBPacket) + sizeof(CXLMCTPMessage) +
-            len_out;
-
-        usb_mctp_fill_common(o_usb_pkt, s->pack, usb_pkt_len);
-        usb_packet_copy(tohost, o_usb_pkt, usb_pkt_len);
+        usb_cxl_mctp_queue_response(s, o_msg, sizeof(*rsp) + len_out);
         break;
     }
     default:
@@ -547,29 +559,138 @@ static void usb_cxl_mctp_handle_data(USBDevice *dev, USBPacket *p)
          * 8.9 Dropped messages - message type unsuported.
          * Dropping after assembly
          */
-        goto err_drop;
+        return;
     }
-    /* Something to send */
-    tohost->status = USB_RET_SUCCESS;
-    fromhost->status = USB_RET_SUCCESS;
-    if (p->pid == USB_TOKEN_IN) {
-        s->cached_fromhost = NULL;
-        usb_packet_complete(dev, fromhost);
-    } else {
-        s->cached_tohost = NULL;
-        usb_packet_complete(dev, tohost);
-    }
-    return;
+}
 
-err_drop:
-    /* Reply with 'nothing' as dropping packet */
-    fromhost->status = USB_RET_SUCCESS;
-    if (p->pid == USB_TOKEN_IN) {
-        /* Hold the tohost packet */
-        tohost->status = USB_RET_ASYNC;
-        s->cached_tohost = p;
-        s->cached_fromhost = NULL;
-        usb_packet_complete(dev, fromhost);
+/* One packet of a request message: reassemble the message */
+static void usb_cxl_mctp_rx_packet(USBCXLMCTPState *s, MCTPUSBPacket *pkt)
+{
+    MCTPPacketHeader *hdr = &pkt->mctp.hdr;
+    size_t len = pkt->length - sizeof(*pkt);
+    uint8_t seq = FIELD_EX8(hdr->flags, MCTP_H_FLAGS, PKTSEQ);
+    bool som = FIELD_EX8(hdr->flags, MCTP_H_FLAGS, SOM);
+    bool eom = FIELD_EX8(hdr->flags, MCTP_H_FLAGS, EOM);
+    const uint8_t tag_mask = R_MCTP_H_FLAGS_TAG_MASK | R_MCTP_H_FLAGS_TO_MASK;
+
+    if (som) {
+        /* Note repeated SOM without EOM is not an error */
+        usb_cxl_mctp_rx_reset(s);
+        s->building_input = true;
+        s->pack->mctp.hdr = *hdr;
+    } else if (!s->building_input) {
+        /*
+         * DSP0236 1.3.3 section 8.7 Dropped packets, unexpected middle or
+         * end
+         */
+        return;
+    } else if (hdr->eid.source != s->pack->mctp.hdr.eid.source ||
+               (hdr->flags & tag_mask) !=
+               (s->pack->mctp.hdr.flags & tag_mask) ||
+               seq != ((s->rx_seq + 1) & 0x3)) {
+        /*
+         * DSP0236 1.3.3 section 8.7 Dropped packets: not the next packet of
+         * the message being assembled, which is dropped too.
+         */
+        usb_cxl_mctp_rx_reset(s);
+        return;
+    }
+    s->rx_seq = seq;
+
+    if (s->rx_too_big || len > MCTP_USB_RX_MAX - s->rx_len) {
+        /* Keep the start, with the CCI message header, but no more */
+        s->rx_too_big = true;
+    } else {
+        memcpy(s->pack->mctp.payload + s->rx_len, pkt->mctp.payload, len);
+        s->rx_len += len;
+    }
+
+    if (eom) {
+        s->building_input = false;
+        usb_cxl_mctp_handle_message(s);
+    }
+}
+
+/*
+ * From the host: the packets of the transfer, whole. A request is handled
+ * when its last packet arrives, and the transfer completes at once.
+ */
+static void usb_cxl_mctp_handle_out(USBCXLMCTPState *s, USBPacket *p)
+{
+    uint8_t buf[MCTP_USB_PKT_MAX] QEMU_ALIGNED(8);
+    MCTPUSBPacket *pkt = (MCTPUSBPacket *)buf;
+    size_t size = usb_packet_size(p);
+
+    while (p->actual_length < size) {
+        size_t left = size - p->actual_length;
+
+        /* DSP0236 1.3.3 section 8.7 Dropped packets, physical layer errors */
+        if (left < sizeof(*pkt)) {
+            break;
+        }
+        usb_packet_copy(p, pkt, sizeof(*pkt));
+        if (be16_to_cpu(pkt->dmtf_id) != MCTP_USB_DMTF_ID ||
+            pkt->length < sizeof(*pkt) || pkt->length > left) {
+            /* The rest cannot be split into packets */
+            break;
+        }
+        usb_packet_copy(p, pkt->mctp.payload, pkt->length - sizeof(*pkt));
+        usb_cxl_mctp_rx_packet(s, pkt);
+    }
+    usb_packet_skip(p, size - p->actual_length);
+    p->status = USB_RET_SUCCESS;
+
+    if (s->tx_off < s->tx->len) {
+        usb_wakeup(usb_ep_get(&s->dev, USB_TOKEN_IN, 1), 0);
+    }
+}
+
+/*
+ * To the host: the next response packet, if any. With none, NAK: the host
+ * controller tries again, at the latest when a response is queued and
+ * usb_wakeup() is called. No packet is ever held by the device.
+ */
+static void usb_cxl_mctp_handle_in(USBCXLMCTPState *s, USBPacket *p)
+{
+    MCTPUSBPacket *pkt;
+
+    if (s->tx_off == s->tx->len) {
+        p->status = USB_RET_NAK;
+        return;
+    }
+
+    pkt = (MCTPUSBPacket *)(s->tx->data + s->tx_off);
+    if (usb_packet_size(p) < pkt->length) {
+        /* No room for the packet: what a device sending it would cause */
+        p->status = USB_RET_BABBLE;
+    } else {
+        usb_packet_copy(p, pkt, pkt->length);
+        p->status = USB_RET_SUCCESS;
+    }
+    s->tx_off += MCTP_USB_TX_SLOT;
+    if (s->tx_off == s->tx->len) {
+        g_byte_array_set_size(s->tx, 0);
+        s->tx_off = 0;
+    }
+}
+
+static void usb_cxl_mctp_handle_data(USBDevice *dev, USBPacket *p)
+{
+    USBCXLMCTPState *s = USB_CXL_MCTP(dev);
+
+    /*
+     * In and out on EP 0x1: anything else is bug.
+     * Not sure what right answer is.
+     */
+    if (p->ep->nr != 1) {
+        p->status = USB_RET_STALL;
+        return;
+    }
+
+    if (p->pid == USB_TOKEN_IN) { /* Direction from point of view of host */
+        usb_cxl_mctp_handle_in(s, p);
+    } else {
+        usb_cxl_mctp_handle_out(s, p);
     }
 }
 
@@ -577,8 +698,8 @@ static void usb_cxl_mctp_realize(USBDevice *dev, Error **errp)
 {
     USBCXLMCTPState *s = USB_CXL_MCTP(dev);
 
-    s->pack = g_malloc0(MCTPUSBCXL_MAX_SIZE);
-    s->pack0 = g_malloc0(MCTPUSBCXL_MAX_SIZE);
+    s->pack = g_malloc0(sizeof(*s->pack) + MCTP_USB_RX_MAX);
+    s->tx = g_byte_array_new();
     usb_desc_create_serial(dev);
     usb_desc_init(dev);
 
@@ -628,6 +749,14 @@ static void usb_cxl_mctp_realize(USBDevice *dev, Error **errp)
     error_setg(errp, "Unhandled target type for CXL MCTP EP");
 }
 
+static void usb_cxl_mctp_unrealize(USBDevice *dev)
+{
+    USBCXLMCTPState *s = USB_CXL_MCTP(dev);
+
+    g_byte_array_unref(s->tx);
+    g_free(s->pack);
+}
+
 static const Property usb_cxl_mctp_properties[] = {
     DEFINE_PROP_LINK("target", USBCXLMCTPState, target, TYPE_DEVICE,
                      DeviceState *),
@@ -639,6 +768,7 @@ static void usb_cxl_mctp_class_initfn(ObjectClass *klass, const void *data)
     USBDeviceClass *uc = USB_DEVICE_CLASS(klass);
 
     uc->realize = usb_cxl_mctp_realize;
+    uc->unrealize = usb_cxl_mctp_unrealize;
     uc->product_desc = "QEMU USB CXL MCTP";
     uc->usb_desc = &desc;
     uc->handle_attach = usb_desc_attach;
