@@ -125,6 +125,9 @@ enum {
         #define GET_DYN_CAP_EXT_LIST   0x1
         #define ADD_DYN_CAP_RSP        0x2
         #define RELEASE_DYN_CAP        0x3
+    GFD_COMPONENT_MGMT = 0x49,
+        #define IDENTIFY_GFD                0x0
+        #define GET_GFD_STATUS              0x1
     PHYSICAL_SWITCH = 0x51,
         #define IDENTIFY_SWITCH_DEVICE      0x0
         #define GET_PHYSICAL_PORT_STATE     0x1
@@ -6955,6 +6958,120 @@ static CXLRetCode cmd_fm_initiate_dc_release(const struct cxl_cmd *cmd,
     }
 }
 
+/*
+ * GFD Component Management Command Set (CXL r4.0 Section 8.2.10.9.10), on
+ * the FM Interface of a GFD
+ */
+
+/* CXL r4.0 Section 8.2.10.9.10.1: Identify GFD (Opcode 4900h) */
+static CXLRetCode cmd_gfd_identify(const struct cxl_cmd *cmd,
+                                   uint8_t *payload_in, size_t len_in,
+                                   uint8_t *payload_out, size_t *len_out,
+                                   CXLCCI *cci)
+{
+    struct {
+        uint8_t num_dmps;
+        uint8_t num_regions;
+        uint16_t num_grpids;
+        uint16_t add_policies;
+        uint8_t qos_caps;
+        uint8_t rsvd1;
+        uint16_t release_policies;
+        uint8_t sanitize_cfg_mask;
+        uint8_t rsvd2;
+        uint64_t total_dc;
+        uint64_t region_blk_mask[CXL_GFD_MAX_REGIONS];
+        uint64_t dmp_blk_mask[CXL_GFD_MAX_DMPS];
+        uint64_t volatile_only;
+        /* CXL r4.0 Table 8-353 has no field at 7Ch to 8Bh */
+        uint8_t rsvd3[0x10];
+        uint64_t persistent_only;
+    } QEMU_PACKED *out = (void *)payload_out;
+    QEMU_BUILD_BUG_ON(sizeof(*out) != 0x94);
+    CXLGFD *gfd = CXL_GFD(cci->d);
+    uint64_t vmem = 0, pmem = 0;
+    int i;
+
+    memset(out, 0, sizeof(*out));
+    out->num_dmps = gfd->num_dmps;
+    out->num_regions = gfd->num_regions;
+    stw_le_p(&out->num_grpids, gfd->num_grpids);
+    /*
+     * Free, Contiguous and Prescriptive. Enable Shared Access has no bit:
+     * bit 3 "Must be 0" (Table 8-353).
+     */
+    stw_le_p(&out->add_policies, BIT(0) | BIT(1) | BIT(2));
+    /* Tag-based and Prescriptive */
+    stw_le_p(&out->release_policies, BIT(0) | BIT(1));
+    /* Sanitize on Release may be configured on every region */
+    out->sanitize_cfg_mask = MAKE_64BIT_MASK(0, gfd->num_regions);
+
+    /*
+     * The capacities are "in multiples of 256 MB": a count of 256 MB, as
+     * the capacities of Identify Memory Device (Table 8-309) are
+     */
+    for (i = 0; i < gfd->num_dmps; i++) {
+        if (cxl_gfd_dmp_flags(gfd, i) & BIT(CXL_DSMAS_FLAGS_NONVOLATILE)) {
+            pmem += gfd->dmp_size;
+        } else {
+            vmem += gfd->dmp_size;
+        }
+        stq_le_p(&out->dmp_blk_mask[i], gfd->dmp_blk_mask);
+    }
+    /* A region has the block size of the DMP it lies in */
+    for (i = 0; i < gfd->num_regions; i++) {
+        stq_le_p(&out->region_blk_mask[i], gfd->dmp_blk_mask);
+    }
+    stq_le_p(&out->total_dc, (vmem + pmem) / CXL_GFD_CAPACITY_UNIT);
+    stq_le_p(&out->volatile_only, vmem / CXL_GFD_CAPACITY_UNIT);
+    stq_le_p(&out->persistent_only, pmem / CXL_GFD_CAPACITY_UNIT);
+
+    *len_out = sizeof(*out);
+    return CXL_MBOX_SUCCESS;
+}
+
+/*
+ * CXL r4.0 Section 8.2.10.9.10.2: Get GFD Status (Opcode 4901h). The media
+ * of a GFD is always ready. Its link, a GFD link, has no PCIe registers:
+ * it is reported as the DSP above the GFD reports it (see
+ * cxl_port_state_gfd_dsp()), up, in PBR mode, x16 at 64 GT/s, in L0.
+ */
+static CXLRetCode cmd_gfd_get_status(const struct cxl_cmd *cmd,
+                                     uint8_t *payload_in, size_t len_in,
+                                     uint8_t *payload_out, size_t *len_out,
+                                     CXLCCI *cci)
+{
+    struct {
+        uint8_t status;
+        uint8_t link_mode;
+        uint8_t max_link_width;
+        uint8_t negotiated_link_width;
+        uint8_t supported_link_speeds_vector;
+        uint8_t max_link_speed;
+        uint8_t current_link_speed;
+        uint8_t ltssm_state;
+        uint8_t first_lane_num;
+        uint16_t link_state;
+    } QEMU_PACKED *out = (void *)payload_out;
+    QEMU_BUILD_BUG_ON(sizeof(*out) != 0xb);
+    /* Table 8-354 */
+    const uint8_t media_ready = 0x1 << 2;
+    const uint8_t link_mode_pbr = 0x5;
+
+    memset(out, 0, sizeof(*out));
+    out->status = media_ready;
+    out->link_mode = link_mode_pbr;
+    out->max_link_width = QEMU_PCI_EXP_LNK_X16;
+    out->negotiated_link_width = QEMU_PCI_EXP_LNK_X16;
+    out->supported_link_speeds_vector = (1 << QEMU_PCI_EXP_LNK_64GT) - 1;
+    out->max_link_speed = QEMU_PCI_EXP_LNK_64GT;
+    out->current_link_speed = QEMU_PCI_EXP_LNK_64GT;
+    out->ltssm_state = CXL_PORT_LTSSM_L0;
+
+    *len_out = sizeof(*out);
+    return CXL_MBOX_SUCCESS;
+}
+
 static const struct cxl_cmd cxl_cmd_set[256][256] = {
     [INFOSTAT][BACKGROUND_OPERATION_ABORT] = { "BACKGROUND_OPERATION_ABORT",
         cmd_infostat_bg_op_abort, 0, 0 },
@@ -7178,8 +7295,8 @@ static const struct cxl_cmd cxl_cmd_set_pbr_switch_vcs[256][256] = {
  * The FM Interface of a GFD, the CCI that FMs reach over its PBR link with
  * Fabric Crawl Out: the Generic Component commands that CXL r4.0 Table
  * 8-215 makes mandatory there (MGFD), but for those of the Events Command
- * Set, which the GFD has no use for yet. Timestamp is optional there, and
- * not provided.
+ * Set, which the GFD has no use for yet, and the GFD Component Management
+ * commands of Table 8-308. Timestamp is optional there, and not provided.
  */
 static const struct cxl_cmd cxl_cmd_set_gfd_fm[256][256] = {
     [INFOSTAT][IS_IDENTIFY] = { "IDENTIFY", cmd_infostat_identify, 0, 0 },
@@ -7199,6 +7316,10 @@ static const struct cxl_cmd cxl_cmd_set_gfd_fm[256][256] = {
                                          cmd_pbr_claim_ownership, 0x15, 0 },
     [PBR_COMPONENT][READ_CDAT] = { "PBR_COMPONENT_READ_CDAT",
                                    cmd_pbr_read_cdat, 0x14, 0 },
+    [GFD_COMPONENT_MGMT][IDENTIFY_GFD] = { "GFD_IDENTIFY_GFD",
+                                           cmd_gfd_identify, 0, 0 },
+    [GFD_COMPONENT_MGMT][GET_GFD_STATUS] = { "GFD_GET_GFD_STATUS",
+                                             cmd_gfd_get_status, 0, 0 },
 };
 
 static const struct cxl_cmd cxl_cmd_set_fm_dcd[256][256] = {

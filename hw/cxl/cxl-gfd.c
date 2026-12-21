@@ -41,23 +41,132 @@ static const struct {
 };
 
 /*
+ * The media attributes of DMP @dmp of @gfd (CXL r4.0 Table 8-363), which
+ * its media fixes: the DMPs alternate DRAM and persistent memory, DMP 0
+ * being DRAM that is Sharable, so that capacity may be shared between
+ * hosts (Section 8.2.10.9.10.8)
+ */
+uint8_t cxl_gfd_dmp_flags(const CXLGFD *gfd, int dmp)
+{
+    if (!dmp) {
+        return BIT(CXL_DSMAS_FLAGS_SHARABLE);
+    }
+
+    return dmp % 2 ? BIT(CXL_DSMAS_FLAGS_NONVOLATILE) : 0;
+}
+
+/*
+ * The DMP that region @region of @gfd lies in, by its DPA range (CXL r4.0
+ * Section 8.2.10.9.10.6), or -1 if it is unavailable, or lies in none
+ */
+int cxl_gfd_region_dmp(const CXLGFD *gfd, int region)
+{
+    const CXLGFDRegion *r = &gfd->region[region];
+    int i;
+
+    if (!r->decode_len) {
+        return -1;
+    }
+    for (i = 0; i < gfd->num_dmps; i++) {
+        const CXLGFDDMP *d = &gfd->dmp[i];
+
+        if (r->base >= d->base &&
+            r->base + r->decode_len <= d->base + d->decode_len) {
+            return i;
+        }
+    }
+
+    return -1;
+}
+
+/*
+ * The memory attributes of region @region of @gfd (CXL r4.0 Table 8-357),
+ * which Set GFD DC Region Configuration does not set: "On a GFD, DC Region
+ * block size and memory attributes shall align with those of the DMP that
+ * sources the media capacity" (Section 8.2.10.9.10.6), so they are those
+ * of the DMP the region lies in, and none if it is unavailable.
+ */
+uint8_t cxl_gfd_region_flags(const CXLGFD *gfd, int region)
+{
+    int dmp = cxl_gfd_region_dmp(gfd, region);
+
+    return dmp >= 0 ? cxl_gfd_dmp_flags(gfd, dmp) : 0;
+}
+
+/*
+ * The Dynamic Capacity of @gfd as it is until an FM configures it, and
+ * after a reset: no extent is assigned, and
+ * - DMP i lies at DPA i * dmp-size, of dmp-size bytes, with blocks of
+ *   256 MB;
+ * - regions 0 and 1 are the two halves of DMP 0, or region 0 all of it if
+ *   the GFD has one region only, and region i, from 2 on, all of DMP
+ *   i - 1, while there is one. Other regions are unavailable.
+ * With the default two DMPs and three regions, regions 0 and 1 are
+ * Sharable DRAM, and region 2 persistent memory.
+ */
+static void cxl_gfd_reset_dc(CXLGFD *gfd)
+{
+    int i;
+
+    memset(gfd->dmp, 0, sizeof(gfd->dmp));
+    for (i = 0; i < gfd->num_dmps; i++) {
+        gfd->dmp[i] = (CXLGFDDMP) {
+            .base = i * gfd->dmp_size,
+            .decode_len = gfd->dmp_size,
+            .len = gfd->dmp_size,
+            .blk_size = CXL_GFD_CAPACITY_UNIT,
+        };
+    }
+
+    memset(gfd->region, 0, sizeof(gfd->region));
+    for (i = 0; i < gfd->num_regions; i++) {
+        CXLGFDRegion *r = &gfd->region[i];
+        uint64_t size = gfd->dmp_size;
+        int dmp = 0;
+
+        if (i <= 1 && gfd->num_regions > 1) {
+            size /= 2;
+        } else if (i >= 2) {
+            dmp = i - 1;
+            if (dmp >= gfd->num_dmps) {
+                continue;
+            }
+        }
+        r->base = gfd->dmp[dmp].base + (i == 1 ? size : 0);
+        r->decode_len = size;
+        r->len = size;
+        r->blk_size = gfd->dmp[dmp].blk_size;
+    }
+
+    gfd->nr_extents = 0;
+    memset(gfd->ext, 0, gfd->max_extents * sizeof(*gfd->ext));
+    memset(gfd->alloc, 0, gfd->max_extents * sizeof(*gfd->alloc));
+    memset(gfd->grp_gen, 0, sizeof(gfd->grp_gen));
+    gfd->tags_gen = 0;
+}
+
+/*
  * Build the CDAT structures of the GFD: "GFDs are responsible for
  * providing CDAT information covering their own characteristics" (CXL r4.0
  * Section 7.7.12.4.2). For each DMP, a DSMAS, with the DMP index as its
  * DSMAD Handle and the DPA range of the DMP, Dynamic Capacity, as all of
- * the memory of a GFD is, NV if it is persistent memory, and the four
- * DSLBIS that QEMU gives the memory of a Type 3 device. A GFD
- * has no EFI memory type for a host to use: G-FAM is mapped by the GAE of
- * each host (Section 7.7.2.4), so there is no DSEMTS.
+ * the memory of a GFD is, NV if it is persistent memory, Shareable if it
+ * is Sharable, and the four DSLBIS that QEMU gives the memory of a Type 3
+ * device. A GFD has no EFI memory type for a host to use: G-FAM is mapped
+ * by the GAE of each host (Section 7.7.2.4), so there is no DSEMTS.
  */
 static int cxl_gfd_build_cdat_table(CDATSubHeader ***cdat_table, void *priv)
 {
+    CXLGFD *gfd = priv;
     CDATSubHeader **table;
     int dmp, i, n = 0;
 
-    table = g_new0(CDATSubHeader *, CXL_GFD_NUM_DMPS * CXL_GFD_CDAT_PER_DMP);
-    for (dmp = 0; dmp < CXL_GFD_NUM_DMPS; dmp++) {
+    table = g_new0(CDATSubHeader *, gfd->num_dmps * CXL_GFD_CDAT_PER_DMP);
+    for (dmp = 0; dmp < gfd->num_dmps; dmp++) {
         CDATDsmas *dsmas = g_new0(CDATDsmas, 1);
+        /* Table 8-363 has the DSMAS flags */
+        uint8_t flags = cxl_gfd_dmp_flags(gfd, dmp) &
+                        (CDAT_DSMAS_FLAG_NV | CDAT_DSMAS_FLAG_SHAREABLE);
 
         *dsmas = (CDATDsmas) {
             .header = {
@@ -65,11 +174,9 @@ static int cxl_gfd_build_cdat_table(CDATSubHeader ***cdat_table, void *priv)
                 .length = sizeof(*dsmas),
             },
             .DSMADhandle = dmp,
-            /* DMP0 is DRAM, DMP1 persistent memory */
-            .flags = CDAT_DSMAS_FLAG_DYNAMIC_CAP |
-                     (dmp ? CDAT_DSMAS_FLAG_NV : 0),
-            .DPA_base = dmp * CXL_GFD_DMP_SIZE,
-            .DPA_length = CXL_GFD_DMP_SIZE,
+            .flags = CDAT_DSMAS_FLAG_DYNAMIC_CAP | flags,
+            .DPA_base = gfd->dmp[dmp].base,
+            .DPA_length = gfd->dmp[dmp].len,
         };
         table[n++] = (CDATSubHeader *)dsmas;
 
@@ -95,6 +202,16 @@ static int cxl_gfd_build_cdat_table(CDATSubHeader ***cdat_table, void *priv)
     return n;
 }
 
+/*
+ * Build the CDAT of @gfd again, from the configuration of its DMPs, once it
+ * has changed. Its CDAT Sequence is incremented.
+ */
+void cxl_gfd_update_cdat(CXLGFD *gfd)
+{
+    gfd->cdat.to_update = true;
+    cxl_cdat_update(&gfd->cdat, &error_abort);
+}
+
 static void cxl_gfd_free_cdat_table(CDATSubHeader **cdat_table, int num,
                                     void *priv)
 {
@@ -104,6 +221,54 @@ static void cxl_gfd_free_cdat_table(CDATSubHeader **cdat_table, int num,
         g_free(cdat_table[i]);
     }
     g_free(cdat_table);
+}
+
+/*
+ * Check the properties that size the Dynamic Capacity of @gfd, named
+ * @name, against CXL r4.0 Table 8-353 and Section 7.7.2.3, and against the
+ * default layout of its regions (see cxl_gfd_reset_dc())
+ */
+static bool cxl_gfd_check_props(CXLGFD *gfd, const char *name, Error **errp)
+{
+    /* Bits 5:0 and 63:52 of a Supported Block Size Mask shall be 0 */
+    const uint64_t blk_mask_valid = MAKE_64BIT_MASK(6, 52 - 6);
+
+    if (gfd->num_dmps < 1 || gfd->num_dmps > CXL_GFD_MAX_DMPS) {
+        error_setg(errp, "GFD '%s': num-dmps must be 1 to %d", name,
+                   CXL_GFD_MAX_DMPS);
+        return false;
+    }
+    if (gfd->num_regions < 1 || gfd->num_regions > CXL_GFD_MAX_REGIONS) {
+        error_setg(errp, "GFD '%s': num-regions must be 1 to %d", name,
+                   CXL_GFD_MAX_REGIONS);
+        return false;
+    }
+    if (gfd->num_grpids < 1 || gfd->num_grpids > CXL_GFD_MAX_GRPIDS) {
+        error_setg(errp, "GFD '%s': num-grpids must be 1 to %d", name,
+                   CXL_GFD_MAX_GRPIDS);
+        return false;
+    }
+    if (gfd->dmp_blk_mask & ~blk_mask_valid ||
+        !(gfd->dmp_blk_mask & CXL_GFD_CAPACITY_UNIT)) {
+        error_setg(errp, "GFD '%s': dmp-block-size-mask must have bits 5:0 "
+                   "and 63:52 clear, and bit 28 set: 256 MiB blocks", name);
+        return false;
+    }
+    /* So that each half of a DMP is a multiple of 256 MB */
+    if (!gfd->dmp_size || gfd->dmp_size > 1 * PiB ||
+        !QEMU_IS_ALIGNED(gfd->dmp_size, 2 * CXL_GFD_CAPACITY_UNIT)) {
+        error_setg(errp, "GFD '%s': dmp-size must be a multiple of 512 MiB, "
+                   "up to 1 PiB", name);
+        return false;
+    }
+    if (gfd->max_extents < 1 || gfd->max_extents > CXL_GFD_MAX_EXTENTS ||
+        gfd->max_tags < 1 || gfd->max_tags > CXL_GFD_MAX_EXTENTS) {
+        error_setg(errp, "GFD '%s': max-extents and max-tags must be 1 to "
+                   "%d", name, CXL_GFD_MAX_EXTENTS);
+        return false;
+    }
+
+    return true;
 }
 
 static void cxl_gfd_realize(DeviceState *dev, Error **errp)
@@ -123,6 +288,10 @@ static void cxl_gfd_realize(DeviceState *dev, Error **errp)
         return;
     }
 
+    if (!cxl_gfd_check_props(gfd, name, errp)) {
+        return;
+    }
+
     /*
      * The ports of the switch are found when the machine is built, and a
      * port number used twice on a switch is an error then
@@ -131,11 +300,17 @@ static void cxl_gfd_realize(DeviceState *dev, Error **errp)
         return;
     }
 
+    gfd->ext = g_new0(CXLGFDExtent, gfd->max_extents);
+    gfd->alloc = g_new0(CXLGFDAlloc, gfd->max_extents);
+    cxl_gfd_reset_dc(gfd);
+
     gfd->cdat.build_cdat_table = cxl_gfd_build_cdat_table;
     gfd->cdat.free_cdat_table = cxl_gfd_free_cdat_table;
     gfd->cdat.private = gfd;
     if (!cxl_cdat_init(&gfd->cdat, errp)) {
         cxl_pbr_switch_del_gfd(gfd->pbr, gfd);
+        g_free(gfd->ext);
+        g_free(gfd->alloc);
         return;
     }
 
@@ -164,13 +339,22 @@ static void cxl_gfd_unrealize(DeviceState *dev)
     cxl_pbr_ingress_del(&gfd->comp, &gfd->fm_cci);
     cxl_destroy_cci(&gfd->fm_cci);
     cxl_cdat_release(&gfd->cdat);
+    g_free(gfd->ext);
+    g_free(gfd->alloc);
 }
 
 static void cxl_gfd_reset_hold(Object *obj, ResetType type)
 {
     CXLGFD *gfd = CXL_GFD(obj);
+    CXLGFDDMP dmp[CXL_GFD_MAX_DMPS];
 
     cxl_pbr_component_reset(&gfd->comp);
+    /* The CDAT changes only if the DMPs do */
+    memcpy(dmp, gfd->dmp, sizeof(dmp));
+    cxl_gfd_reset_dc(gfd);
+    if (memcmp(dmp, gfd->dmp, sizeof(dmp))) {
+        cxl_gfd_update_cdat(gfd);
+    }
     /* Set Response Message Limit lasts until reset */
     gfd->fm_cci.payload_max = CXL_PBR_FM_CCI_PAYLOAD_MAX;
 }
@@ -232,6 +416,188 @@ static const VMStateDescription vmstate_cxl_gfd_fm_cci = {
     },
 };
 
+static const VMStateDescription vmstate_cxl_gfd_dmp = {
+    .name = TYPE_CXL_GFD "/dmp",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .fields = (const VMStateField[]) {
+        VMSTATE_UINT64(base, CXLGFDDMP),
+        VMSTATE_UINT64(decode_len, CXLGFDDMP),
+        VMSTATE_UINT64(len, CXLGFDDMP),
+        VMSTATE_UINT64(blk_size, CXLGFDDMP),
+        VMSTATE_END_OF_LIST()
+    },
+};
+
+static const VMStateDescription vmstate_cxl_gfd_region = {
+    .name = TYPE_CXL_GFD "/region",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .fields = (const VMStateField[]) {
+        VMSTATE_UINT64(base, CXLGFDRegion),
+        VMSTATE_UINT64(decode_len, CXLGFDRegion),
+        VMSTATE_UINT64(len, CXLGFDRegion),
+        VMSTATE_UINT64(blk_size, CXLGFDRegion),
+        VMSTATE_BOOL(sanitize_on_release, CXLGFDRegion),
+        VMSTATE_END_OF_LIST()
+    },
+};
+
+static const VMStateDescription vmstate_cxl_gfd_extent = {
+    .name = TYPE_CXL_GFD "/extent",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .fields = (const VMStateField[]) {
+        VMSTATE_UINT64(dpa, CXLGFDExtent),
+        VMSTATE_UINT64(len, CXLGFDExtent),
+        VMSTATE_UINT32(alloc, CXLGFDExtent),
+        VMSTATE_END_OF_LIST()
+    },
+};
+
+static const VMStateDescription vmstate_cxl_gfd_alloc = {
+    .name = TYPE_CXL_GFD "/alloc",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .fields = (const VMStateField[]) {
+        VMSTATE_BOOL(valid, CXLGFDAlloc),
+        VMSTATE_UINT8_ARRAY(tag, CXLGFDAlloc, 0x10),
+        VMSTATE_UINT8(region, CXLGFDAlloc),
+        VMSTATE_BOOL(fm_ref, CXLGFDAlloc),
+        VMSTATE_UINT32(groups, CXLGFDAlloc),
+        VMSTATE_END_OF_LIST()
+    },
+};
+
+/*
+ * Whether region @region of @gfd is as Set GFD DC Region Configuration
+ * leaves a region: unavailable, with all its fields 0, or in one DMP, with
+ * the block size of that DMP, its base and length blocks of it, and no
+ * longer than its decode length (CXL r4.0 Section 7.7.2.3, Table 8-347)
+ */
+static bool cxl_gfd_region_valid(const CXLGFD *gfd, int region)
+{
+    const CXLGFDRegion *r = &gfd->region[region];
+    int dmp;
+
+    if (!r->decode_len) {
+        return !r->base && !r->len && !r->blk_size;
+    }
+    if (region >= gfd->num_regions || !r->len || r->len > r->decode_len ||
+        r->base + r->decode_len < r->base ||
+        !QEMU_IS_ALIGNED(r->base, CXL_GFD_CAPACITY_UNIT) ||
+        !QEMU_IS_ALIGNED(r->decode_len, CXL_GFD_CAPACITY_UNIT) ||
+        !is_power_of_2(r->blk_size) ||
+        !QEMU_IS_ALIGNED(r->base, r->blk_size) ||
+        !QEMU_IS_ALIGNED(r->len, r->blk_size)) {
+        return false;
+    }
+    dmp = cxl_gfd_region_dmp(gfd, region);
+
+    return dmp >= 0 && r->blk_size == gfd->dmp[dmp].blk_size;
+}
+
+/*
+ * Whether extent @i of @gfd is blocks of the region of its allocation,
+ * after the extent before it, as extents are kept in DPA order
+ */
+static bool cxl_gfd_extent_valid(const CXLGFD *gfd, uint32_t i)
+{
+    const CXLGFDExtent *x = &gfd->ext[i];
+    const CXLGFDRegion *r;
+
+    if (x->alloc >= gfd->max_extents || !gfd->alloc[x->alloc].valid ||
+        gfd->alloc[x->alloc].region >= gfd->num_regions) {
+        return false;
+    }
+    r = &gfd->region[gfd->alloc[x->alloc].region];
+    if (!x->len || !r->len || x->dpa < r->base || x->len > r->len ||
+        x->dpa - r->base > r->len - x->len ||
+        !QEMU_IS_ALIGNED(x->dpa, r->blk_size) ||
+        !QEMU_IS_ALIGNED(x->len, r->blk_size)) {
+        return false;
+    }
+
+    return !i || x->dpa >= gfd->ext[i - 1].dpa + gfd->ext[i - 1].len;
+}
+
+/*
+ * The Dynamic Capacity state that came from the source must be that of a
+ * GFD with the same properties, and as the commands that change it leave
+ * it: DMPs and regions as Set GFD DMP and DC Region Configuration do,
+ * every extent blocks of the region of its allocation, every allocation
+ * with extents. The CDAT is built from the DMPs it brought.
+ */
+static int cxl_gfd_dc_post_load(void *opaque, int version_id)
+{
+    CXLGFD *gfd = opaque;
+    uint32_t i, j;
+
+    for (i = 0; i < gfd->num_dmps; i++) {
+        const CXLGFDDMP *d = &gfd->dmp[i];
+
+        if (!is_power_of_2(d->blk_size) ||
+            d->base + d->decode_len < d->base) {
+            return -EINVAL;
+        }
+    }
+    for (i = 0; i < CXL_GFD_MAX_REGIONS; i++) {
+        if (!cxl_gfd_region_valid(gfd, i)) {
+            return -EINVAL;
+        }
+    }
+    if (gfd->nr_extents > gfd->max_extents) {
+        return -EINVAL;
+    }
+    for (i = 0; i < gfd->nr_extents; i++) {
+        if (!cxl_gfd_extent_valid(gfd, i)) {
+            return -EINVAL;
+        }
+    }
+    for (i = 0; i < gfd->max_extents; i++) {
+        if (!gfd->alloc[i].valid) {
+            continue;
+        }
+        if (gfd->alloc[i].groups & ~MAKE_64BIT_MASK(0, gfd->num_grpids)) {
+            return -EINVAL;
+        }
+        for (j = 0; j < gfd->nr_extents; j++) {
+            if (gfd->ext[j].alloc == i) {
+                break;
+            }
+        }
+        if (j == gfd->nr_extents) {
+            return -EINVAL;
+        }
+    }
+
+    cxl_gfd_update_cdat(gfd);
+    return 0;
+}
+
+static const VMStateDescription vmstate_cxl_gfd_dc = {
+    .name = TYPE_CXL_GFD "/dc",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .post_load = cxl_gfd_dc_post_load,
+    .fields = (const VMStateField[]) {
+        VMSTATE_STRUCT_ARRAY(dmp, CXLGFD, CXL_GFD_MAX_DMPS, 1,
+                             vmstate_cxl_gfd_dmp, CXLGFDDMP),
+        VMSTATE_STRUCT_ARRAY(region, CXLGFD, CXL_GFD_MAX_REGIONS, 1,
+                             vmstate_cxl_gfd_region, CXLGFDRegion),
+        VMSTATE_UINT32(nr_extents, CXLGFD),
+        VMSTATE_STRUCT_VARRAY_POINTER_UINT32(ext, CXLGFD, max_extents,
+                                             vmstate_cxl_gfd_extent,
+                                             CXLGFDExtent),
+        VMSTATE_STRUCT_VARRAY_POINTER_UINT32(alloc, CXLGFD, max_extents,
+                                             vmstate_cxl_gfd_alloc,
+                                             CXLGFDAlloc),
+        VMSTATE_UINT32_ARRAY(grp_gen, CXLGFD, CXL_GFD_MAX_GRPIDS),
+        VMSTATE_UINT32(tags_gen, CXLGFD),
+        VMSTATE_END_OF_LIST()
+    },
+};
+
 static const VMStateDescription vmstate_cxl_gfd = {
     .name = TYPE_CXL_GFD,
     .version_id = 1,
@@ -243,6 +609,7 @@ static const VMStateDescription vmstate_cxl_gfd = {
     },
     .subsections = (const VMStateDescription * const []) {
         &vmstate_cxl_gfd_fm_cci,
+        &vmstate_cxl_gfd_dc,
         NULL
     },
 };
@@ -259,6 +626,20 @@ static const Property cxl_gfd_props[] = {
      */
     DEFINE_PROP_UINT16("vid", CXLGFD, vid, 0x19e5),
     DEFINE_PROP_UINT16("did", CXLGFD, did, 0xa129),
+    /*
+     * The media and Dynamic Capacity resources of the GFD (CXL r4.0 Table
+     * 8-353): two DMPs of 4 GiB, with blocks of 64 MiB to 1 GiB ("DC Block
+     * Size of 64 MB and up", Table 7-82), three regions, 31 Memory Groups,
+     * 64 extents and 16 tags
+     */
+    DEFINE_PROP_UINT8("num-dmps", CXLGFD, num_dmps, 2),
+    DEFINE_PROP_SIZE("dmp-size", CXLGFD, dmp_size, 4 * GiB),
+    DEFINE_PROP_UINT64("dmp-block-size-mask", CXLGFD, dmp_blk_mask,
+                       0x7c000000),
+    DEFINE_PROP_UINT8("num-regions", CXLGFD, num_regions, 3),
+    DEFINE_PROP_UINT16("num-grpids", CXLGFD, num_grpids, CXL_GFD_MAX_GRPIDS),
+    DEFINE_PROP_UINT32("max-extents", CXLGFD, max_extents, 64),
+    DEFINE_PROP_UINT32("max-tags", CXLGFD, max_tags, 16),
 };
 
 static void cxl_gfd_class_init(ObjectClass *oc, const void *data)

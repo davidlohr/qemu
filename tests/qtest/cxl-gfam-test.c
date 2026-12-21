@@ -95,6 +95,7 @@
 #define CXL_OP_CLAIM_OWNERSHIP          0x0701
 #define CXL_OP_READ_CDAT                0x0702
 #define CXL_OP_IDENTIFY_GFD             0x4900
+#define CXL_OP_GET_GDT_CONFIG           0x4913
 #define CXL_OP_IDENTIFY_SWITCH_DEVICE   0x5100
 #define CXL_OP_GET_PHYSICAL_PORT_STATE  0x5101
 #define CXL_OP_PHYSICAL_PORT_CONTROL    0x5102
@@ -696,8 +697,8 @@ static void test_gfd_crawl_port_unclaimed(void)
  * Claim Ownership crawled out to a GFD by port registers the FM that sent
  * the Fabric Crawl Out as its primary FM, and assigns the GFD its PID
  * (CXL r4.0 Section 7.7.12.3). The GFD then accepts every command from
- * that FM, and its CEL lists them all. A GFD has none of the GFD
- * Component Management Command Set yet.
+ * that FM, and its CEL lists them all. Get GDT Configuration is for hosts
+ * only, prohibited on the FM Interface (Table 8-308).
  */
 static void test_gfd_claim(void)
 {
@@ -730,7 +731,9 @@ static void test_gfd_claim(void)
 
     g_assert_cmphex(via_cmd(&s, to_gfd0_port, 1, CXL_OP_BG_OP_STATUS, NULL,
                             0, NULL, NULL), ==, CXL_MBOX_RC_SUCCESS);
-    g_assert_cmphex(via_cmd(&s, to_gfd0_port, 1, CXL_OP_IDENTIFY_GFD, NULL,
+    g_assert_true(cel_has(ops, CXL_OP_IDENTIFY_GFD));
+    g_assert_false(cel_has(ops, CXL_OP_GET_GDT_CONFIG));
+    g_assert_cmphex(via_cmd(&s, to_gfd0_port, 1, CXL_OP_GET_GDT_CONFIG, NULL,
                             0, NULL, NULL), ==, CXL_MBOX_RC_UNSUPPORTED);
     g_assert_cmphex(via_cmd(&s, to_gfd0_port, 1,
                             CXL_OP_IDENTIFY_SWITCH_DEVICE, NULL, 0, NULL,
@@ -831,6 +834,7 @@ static uint8_t *read_check_cdat(GFamState *s, const QCXLTunnel *via, int n,
 #define CDAT_DSMAS_LEN                  24
 #define CDAT_DSLBIS_LEN                 24
 #define CDAT_DSMAS_FLAG_NV              BIT(2)
+#define CDAT_DSMAS_FLAG_SHAREABLE       BIT(3)
 #define CDAT_DSMAS_FLAG_DYNAMIC_CAP     BIT(5)
 
 /* The DMPs of a GFD by default: two of 4 GiB, DRAM then PM */
@@ -866,8 +870,10 @@ static void test_gfd_read_cdat(void)
             g_assert_cmpuint(len, ==, CDAT_DSMAS_LEN);
             /* DSMAD Handle, then the flags */
             g_assert_cmpuint(cdat[off + 4], ==, dsmas);
+            /* DMP 0 Sharable DRAM, DMP 1 persistent memory */
             g_assert_cmphex(cdat[off + 5], ==, CDAT_DSMAS_FLAG_DYNAMIC_CAP |
-                            (dsmas ? CDAT_DSMAS_FLAG_NV : 0));
+                            (dsmas ? CDAT_DSMAS_FLAG_NV :
+                             CDAT_DSMAS_FLAG_SHAREABLE));
             g_assert_cmphex(ldq_le_p(cdat + off + 8), ==,
                             dsmas * GFD_DMP_SIZE);
             g_assert_cmphex(ldq_le_p(cdat + off + 16), ==, GFD_DMP_SIZE);

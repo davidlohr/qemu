@@ -12,12 +12,82 @@
 #include "hw/cxl/cxl_pbr.h"
 
 /*
- * The Device Media Partitions (DMPs) of a GFD (CXL r4.0 Section 7.7.2.3),
- * as they are until an FM configures them: two of 4 GiB, DRAM, then
- * persistent memory, one after the other, all Dynamic Capacity
+ * The Device Media Partitions (DMPs) of a GFD, 1 to 4 (CXL r4.0 Section
+ * 7.7.2.3, Table 8-353), and its DC Regions, 1 to 8 "per host"
  */
-#define CXL_GFD_NUM_DMPS        2
-#define CXL_GFD_DMP_SIZE        (4 * GiB)
+#define CXL_GFD_MAX_DMPS        4
+#define CXL_GFD_MAX_REGIONS     8
+
+/*
+ * The Memory Groups (GrpIDs) of a GFD. A SAT entry, GrpAccVec, has 32 bits,
+ * and Set GFD SAT Entry uses bit 31 for Notify RPID (CXL r4.0 Tables 8-376
+ * and 8-378), so no more than 31 groups can be given access.
+ */
+#define CXL_GFD_MAX_GRPIDS      31
+
+/*
+ * DMPs, DC Regions and the DPAs of their blocks are multiples of 256 MB
+ * (CXL r4.0 Section 7.7.2.3), which Identify GFD reports capacities in,
+ * and Decode Lengths are given in (Tables 8-347 and 8-353)
+ */
+#define CXL_GFD_CAPACITY_UNIT   (256 * MiB)
+
+/* The most extents and tags a GFD may be given with its properties */
+#define CXL_GFD_MAX_EXTENTS     1024
+
+/*
+ * A DMP (CXL r4.0 Table 8-363), as the FM configures it: in bytes, its
+ * DPA base, decode length and length, and the Dynamic Capacity block size
+ * of the regions in it. Its media attributes are those of its media,
+ * fixed (see cxl_gfd_dmp_flags()).
+ */
+typedef struct CXLGFDDMP {
+    uint64_t base;
+    uint64_t decode_len;
+    uint64_t len;
+    uint64_t blk_size;
+} CXLGFDDMP;
+
+/*
+ * A DC Region (CXL r4.0 Table 8-357), as the FM configures it, in bytes.
+ * A region lies in one DMP, whose block size it has (Section 7.7.2.3).
+ * One whose decode length is 0 is unavailable for Dynamic Capacity. Its
+ * attributes are those of its DMP (see cxl_gfd_region_flags()).
+ */
+typedef struct CXLGFDRegion {
+    uint64_t base;
+    uint64_t decode_len;
+    uint64_t len;
+    uint64_t blk_size;
+    bool sanitize_on_release;
+} CXLGFDRegion;
+
+/*
+ * An extent of capacity assigned by GFD Dynamic Capacity Add (CXL r4.0
+ * Table 8-230): its DPA range, in a region, and the allocation it is part
+ * of. The extents of a GFD are kept in DPA order.
+ */
+typedef struct CXLGFDExtent {
+    uint64_t dpa;
+    uint64_t len;
+    uint32_t alloc;
+} CXLGFDExtent;
+
+/*
+ * The capacity added by one GFD Dynamic Capacity Add (CXL r4.0 Section
+ * 8.2.10.9.10.8), in one region: its tag, all 0 if it has none, the
+ * Memory Groups that access it, a bit for each GrpID, and whether the FM
+ * holds a reference on it (Section 8.2.10.9.10.10). Tagged capacity in a
+ * Sharable region may be accessed by more than one group. It is freed once
+ * no group accesses it and the FM holds no reference.
+ */
+typedef struct CXLGFDAlloc {
+    bool valid;
+    uint8_t tag[0x10];
+    uint8_t region;
+    bool fm_ref;
+    uint32_t groups;
+} CXLGFDAlloc;
 
 /*
  * A G-FAM device, a cxl-pbr-component (CXL r4.0 Section 7.7.2). It is
@@ -43,6 +113,18 @@ struct CXLGFD {
      */
     uint16_t vid;
     uint16_t did;
+    /*
+     * The media of the GFD: num_dmps DMPs of dmp_size bytes each, the
+     * Dynamic Capacity block sizes they support, and how many DC Regions,
+     * Memory Groups, extents and tags it supports
+     */
+    uint8_t num_dmps;
+    uint64_t dmp_size;
+    uint64_t dmp_blk_mask;
+    uint8_t num_regions;
+    uint16_t num_grpids;
+    uint32_t max_extents;
+    uint32_t max_tags;
 
     CXLPBRComponentState comp;
     /*
@@ -59,6 +141,27 @@ struct CXLGFD {
      * Section 7.7.12.4.2), read with Read CDAT on its FM Interface
      */
     CDATObject cdat;
+
+    /*
+     * The Dynamic Capacity of the GFD (CXL r4.0 Section 7.7.2.3): the
+     * configuration of its DMPs and regions, the extents of capacity
+     * assigned to Memory Groups, nr_extents of the max_extents in ext,
+     * the allocations they are part of, as many as max_extents, the
+     * Extent List Generation Number of each group (Table 8-360), and the
+     * Generation Number of the list of tags (Table 8-372)
+     */
+    CXLGFDDMP dmp[CXL_GFD_MAX_DMPS];
+    CXLGFDRegion region[CXL_GFD_MAX_REGIONS];
+    CXLGFDExtent *ext;
+    uint32_t nr_extents;
+    CXLGFDAlloc *alloc;
+    uint32_t grp_gen[CXL_GFD_MAX_GRPIDS];
+    uint32_t tags_gen;
 };
+
+uint8_t cxl_gfd_dmp_flags(const CXLGFD *gfd, int dmp);
+uint8_t cxl_gfd_region_flags(const CXLGFD *gfd, int region);
+int cxl_gfd_region_dmp(const CXLGFD *gfd, int region);
+void cxl_gfd_update_cdat(CXLGFD *gfd);
 
 #endif /* CXL_GFD_H */
