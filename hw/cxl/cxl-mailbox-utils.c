@@ -3202,6 +3202,9 @@ static CDATObject *cxl_cci_get_cdat(CXLCCI *cci, Error **errp)
     if (object_dynamic_cast(obj, TYPE_CXL_TYPE3)) {
         return &CXL_TYPE3(obj)->cxl_cstate.cdat;
     }
+    if (object_dynamic_cast(obj, TYPE_CXL_GFD)) {
+        return &CXL_GFD(obj)->cdat;
+    }
     if (object_dynamic_cast(obj, TYPE_CXL_USP)) {
         CXLComponentState *cxl_cstate = &CXL_USP(obj)->cxl_cstate;
 
@@ -3219,13 +3222,15 @@ static CXLRetCode cmd_pbr_read_cdat(const struct cxl_cmd *cmd,
                                     CXLCCI *cci)
 {
     CXLPBRReadCDATIn *in = (void *)payload_in;
-    CXLPBRComponentState *pbr = cxl_pbr_state_from_cci(cci);
+    CXLPBRSwitch *s = cxl_pbr_switch_from_cci(cci);
+    CXLPBRComponentState *pbr = s ? &s->comp : NULL;
     Error *err = NULL;
     CDATObject *cdat;
 
     /*
      * Target PID is valid only for PBR switches (Table 8-306), and is
-     * otherwise ignored. No GAE is modeled in a switch, so there is no
+     * otherwise ignored, by a GFD for one, which returns its own CDAT
+     * (Section 7.7.12.4.2). No GAE is modeled in a switch, so there is no
      * routing path CDAT to report: for the switch itself, by its PID or
      * FFFh, the CDAT of the upstream port the CCI is reached through is
      * returned, and any other target is invalid.
@@ -7172,9 +7177,9 @@ static const struct cxl_cmd cxl_cmd_set_pbr_switch_vcs[256][256] = {
 /*
  * The FM Interface of a GFD, the CCI that FMs reach over its PBR link with
  * Fabric Crawl Out: the Generic Component commands that CXL r4.0 Table
- * 8-215 makes mandatory there (MGFD), but for Read CDAT and those of the
- * Events Command Set, which the GFD has no use for yet. Timestamp is
- * optional there, and not provided.
+ * 8-215 makes mandatory there (MGFD), but for those of the Events Command
+ * Set, which the GFD has no use for yet. Timestamp is optional there, and
+ * not provided.
  */
 static const struct cxl_cmd cxl_cmd_set_gfd_fm[256][256] = {
     [INFOSTAT][IS_IDENTIFY] = { "IDENTIFY", cmd_infostat_identify, 0, 0 },
@@ -7192,6 +7197,8 @@ static const struct cxl_cmd cxl_cmd_set_gfd_fm[256][256] = {
         0, 0 },
     [PBR_COMPONENT][CLAIM_OWNERSHIP] = { "PBR_COMPONENT_CLAIM_OWNERSHIP",
                                          cmd_pbr_claim_ownership, 0x15, 0 },
+    [PBR_COMPONENT][READ_CDAT] = { "PBR_COMPONENT_READ_CDAT",
+                                   cmd_pbr_read_cdat, 0x14, 0 },
 };
 
 static const struct cxl_cmd cxl_cmd_set_fm_dcd[256][256] = {

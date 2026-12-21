@@ -12,13 +12,99 @@
 #include "qemu/osdep.h"
 #include "qapi/error.h"
 #include "qemu/module.h"
+#include "qemu/units.h"
 #include "migration/vmstate.h"
 #include "hw/core/qdev-properties.h"
 #include "hw/cxl/cxl.h"
+#include "system/numa.h"
 #include "hw/cxl/cxl_gfd.h"
 #include "system/reset.h"
 
 #define UI64_NULL (~0ULL)
+
+/* The CDAT structures of a DMP: a DSMAS, and four DSLBIS */
+#define CXL_GFD_CDAT_PER_DMP    5
+
+/*
+ * The latencies and bandwidths of all DMPs, those that QEMU gives the
+ * memory of a Type 3 device (hw/mem/cxl_type3.c)
+ */
+static const struct {
+    uint8_t data_type;
+    uint64_t base_unit;
+    uint16_t entry;
+} cxl_gfd_lb[CXL_GFD_CDAT_PER_DMP - 1] = {
+    { HMAT_LB_DATA_READ_LATENCY, 10000, 15 },   /* 150 ns */
+    { HMAT_LB_DATA_WRITE_LATENCY, 10000, 25 },  /* 250 ns */
+    { HMAT_LB_DATA_READ_BANDWIDTH, 1000, 16 },  /* 16 GB/s */
+    { HMAT_LB_DATA_WRITE_BANDWIDTH, 1000, 16 },
+};
+
+/*
+ * Build the CDAT structures of the GFD: "GFDs are responsible for
+ * providing CDAT information covering their own characteristics" (CXL r4.0
+ * Section 7.7.12.4.2). For each DMP, a DSMAS, with the DMP index as its
+ * DSMAD Handle and the DPA range of the DMP, Dynamic Capacity, as all of
+ * the memory of a GFD is, NV if it is persistent memory, and the four
+ * DSLBIS that QEMU gives the memory of a Type 3 device. A GFD
+ * has no EFI memory type for a host to use: G-FAM is mapped by the GAE of
+ * each host (Section 7.7.2.4), so there is no DSEMTS.
+ */
+static int cxl_gfd_build_cdat_table(CDATSubHeader ***cdat_table, void *priv)
+{
+    CDATSubHeader **table;
+    int dmp, i, n = 0;
+
+    table = g_new0(CDATSubHeader *, CXL_GFD_NUM_DMPS * CXL_GFD_CDAT_PER_DMP);
+    for (dmp = 0; dmp < CXL_GFD_NUM_DMPS; dmp++) {
+        CDATDsmas *dsmas = g_new0(CDATDsmas, 1);
+
+        *dsmas = (CDATDsmas) {
+            .header = {
+                .type = CDAT_TYPE_DSMAS,
+                .length = sizeof(*dsmas),
+            },
+            .DSMADhandle = dmp,
+            /* DMP0 is DRAM, DMP1 persistent memory */
+            .flags = CDAT_DSMAS_FLAG_DYNAMIC_CAP |
+                     (dmp ? CDAT_DSMAS_FLAG_NV : 0),
+            .DPA_base = dmp * CXL_GFD_DMP_SIZE,
+            .DPA_length = CXL_GFD_DMP_SIZE,
+        };
+        table[n++] = (CDATSubHeader *)dsmas;
+
+        for (i = 0; i < ARRAY_SIZE(cxl_gfd_lb); i++) {
+            CDATDslbis *dslbis = g_new0(CDATDslbis, 1);
+
+            *dslbis = (CDATDslbis) {
+                .header = {
+                    .type = CDAT_TYPE_DSLBIS,
+                    .length = sizeof(*dslbis),
+                },
+                .handle = dmp,
+                .flags = HMAT_LB_MEM_MEMORY,
+                .data_type = cxl_gfd_lb[i].data_type,
+                .entry_base_unit = cxl_gfd_lb[i].base_unit,
+                .entry[0] = cxl_gfd_lb[i].entry,
+            };
+            table[n++] = (CDATSubHeader *)dslbis;
+        }
+    }
+
+    *cdat_table = table;
+    return n;
+}
+
+static void cxl_gfd_free_cdat_table(CDATSubHeader **cdat_table, int num,
+                                    void *priv)
+{
+    int i;
+
+    for (i = 0; i < num; i++) {
+        g_free(cdat_table[i]);
+    }
+    g_free(cdat_table);
+}
 
 static void cxl_gfd_realize(DeviceState *dev, Error **errp)
 {
@@ -42,6 +128,14 @@ static void cxl_gfd_realize(DeviceState *dev, Error **errp)
      * port number used twice on a switch is an error then
      */
     if (!cxl_pbr_switch_add_gfd(gfd->pbr, gfd, errp)) {
+        return;
+    }
+
+    gfd->cdat.build_cdat_table = cxl_gfd_build_cdat_table;
+    gfd->cdat.free_cdat_table = cxl_gfd_free_cdat_table;
+    gfd->cdat.private = gfd;
+    if (!cxl_cdat_init(&gfd->cdat, errp)) {
+        cxl_pbr_switch_del_gfd(gfd->pbr, gfd);
         return;
     }
 
@@ -69,6 +163,7 @@ static void cxl_gfd_unrealize(DeviceState *dev)
     cxl_pbr_switch_del_gfd(gfd->pbr, gfd);
     cxl_pbr_ingress_del(&gfd->comp, &gfd->fm_cci);
     cxl_destroy_cci(&gfd->fm_cci);
+    cxl_cdat_release(&gfd->cdat);
 }
 
 static void cxl_gfd_reset_hold(Object *obj, ResetType type)

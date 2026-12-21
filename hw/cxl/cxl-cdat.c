@@ -213,10 +213,13 @@ static bool ct3_load_cdat(CDATObject *cdat, Error **errp)
     return true;
 }
 
-bool cxl_doe_cdat_init(CXLComponentState *cxl_cstate, Error **errp)
+/*
+ * Load the CDAT of @cdat from its file, if it has one, or build it with its
+ * build_cdat_table(). For a CDAT that no DOE mailbox serves, such as that
+ * of a GFD, which Read CDAT returns (CXL r4.0 Section 8.2.10.8.3).
+ */
+bool cxl_cdat_init(CDATObject *cdat, Error **errp)
 {
-    CDATObject *cdat = &cxl_cstate->cdat;
-
     if (cdat->filename) {
         return ct3_load_cdat(cdat, errp);
     } else {
@@ -224,19 +227,15 @@ bool cxl_doe_cdat_init(CXLComponentState *cxl_cstate, Error **errp)
     }
 }
 
-void cxl_doe_cdat_update(CXLComponentState *cxl_cstate, Error **errp)
+void cxl_cdat_update(CDATObject *cdat, Error **errp)
 {
-    CDATObject *cdat = &cxl_cstate->cdat;
-
     if (cdat->to_update) {
         ct3_build_cdat(cdat, errp);
     }
 }
 
-void cxl_doe_cdat_release(CXLComponentState *cxl_cstate)
+void cxl_cdat_release(CDATObject *cdat)
 {
-    CDATObject *cdat = &cxl_cstate->cdat;
-
     if (cdat->buf) {
         /* Loaded from a file: the entries point into buf */
         g_free(cdat->entry);
@@ -244,4 +243,19 @@ void cxl_doe_cdat_release(CXLComponentState *cxl_cstate)
     } else {
         ct3_free_built_cdat(cdat);
     }
+}
+
+bool cxl_doe_cdat_init(CXLComponentState *cxl_cstate, Error **errp)
+{
+    return cxl_cdat_init(&cxl_cstate->cdat, errp);
+}
+
+void cxl_doe_cdat_update(CXLComponentState *cxl_cstate, Error **errp)
+{
+    cxl_cdat_update(&cxl_cstate->cdat, errp);
+}
+
+void cxl_doe_cdat_release(CXLComponentState *cxl_cstate)
+{
+    cxl_cdat_release(&cxl_cstate->cdat);
 }
