@@ -3325,9 +3325,14 @@ QEMU_BUILD_BUG_ON(sizeof(CXLPBRCrawlOutOut) != 0x4);
 /*
  * The CCI that a command crawled out of port @port of the PBR switch @s
  * reaches, NULL if none: that of the PBR component at the other end of
- * the link of a Fabric Port, which FMs reach over its PBR links (Section
- * 7.7.11.6). The command is sent with DPID FFFh, which the component
- * processes locally (Section 7.7.6.5), whatever its PID.
+ * the PBR link of the port, which FMs reach over its PBR links (Section
+ * 7.7.11.6): the switch at the other end of the link of a Fabric Port, or
+ * the GFD below a DSP linked to one, whose FM Interface it is. The
+ * command is sent with DPID FFFh, which the component processes locally
+ * (Section 7.7.6.5), whatever its PID. The spec describes this for "PBR
+ * devices with no assigned PID" (Section 7.7.13.2), but does not say that
+ * a GFD that has one ignores such a command from its link: it processes
+ * it (G-FAM design, Q29).
  *
  * "Valid targets for the tunneled commands include PBR switch ports, and
  * PBR devices" (Section 7.7.13.2): the far end of an edge port is no PBR
@@ -3340,12 +3345,15 @@ static CXLCCI *cxl_pbr_crawl_port(CXLPBRSwitch *s, uint8_t port)
 {
     CXLPBRLink *link;
 
-    if (s->port_role[port] != CXL_PBR_PORT_FABRIC) {
+    switch (s->port_role[port]) {
+    case CXL_PBR_PORT_FABRIC:
+        link = s->port_link[port];
+        return cxl_pbr_get_fm_cci(OBJECT(link->a == s ? link->b : link->a));
+    case CXL_PBR_PORT_GFD_DSP:
+        return cxl_pbr_get_fm_cci(OBJECT(s->port_gfd[port]));
+    default:
         return NULL;
     }
-    link = s->port_link[port];
-
-    return cxl_pbr_get_fm_cci(OBJECT(link->a == s ? link->b : link->a));
 }
 
 /*
@@ -3388,27 +3396,37 @@ typedef enum CXLPBRRouteEnd {
     CXL_PBR_ROUTE_SWITCH,
     /* Dropped by a switch, for the reason given */
     CXL_PBR_ROUTE_DROP,
+    /* At a GFD, over its GFD link, whatever its PID */
+    CXL_PBR_ROUTE_GFD,
 } CXLPBRRouteEnd;
 
 typedef struct CXLPBRRoute {
     CXLPBRRouteEnd end;
-    /* The switch where the message ends: reached, or dropping it */
+    /*
+     * The switch where the message ends: reached, or dropping it, or that
+     * of the GFD
+     */
     CXLPBRSwitch *sw;
-    /* The PBR links it crossed */
+    /* The PBR links it crossed, the GFD link not included */
     int hops;
     /* For CXL_PBR_ROUTE_DROP, why */
     const char *why;
+    /* For CXL_PBR_ROUTE_GFD, the GFD, below DSP port of sw */
+    CXLGFD *gfd;
+    uint8_t port;
 } CXLPBRRoute;
 
 /*
  * Route a message with DPID @dpid from the PBR switch @s, where it leaves
  * with DRT @drt, and say in @r where it ends. Each switch it reaches over
  * a Fabric Port routes it on with the DRT of that port, unless it has the
- * DPID (CXL r4.0 Section 7.7.6.3). A switch drops a message it cannot
- * route (Section 7.7.12.6.3): one whose DPID has no valid DRT entry, or
- * whose egress port is no Fabric Port, as no other port leads to a PBR
- * component. PBR has no hop limit, so a loop in the DRTs would route a
- * message for ever: QEMU drops it after CXL_PBR_CRAWL_MAX_HOPS links.
+ * DPID (CXL r4.0 Section 7.7.6.3). One routed out of a DSP above a GFD
+ * crosses the GFD link to the GFD, the end of the link, which decides
+ * what to do with it. A switch drops a message it cannot route (Section
+ * 7.7.12.6.3): one whose DPID has no valid DRT entry, or whose egress port
+ * is an edge port, which leads to no PBR component. PBR has no hop limit,
+ * so a loop in the DRTs would route a message for ever: QEMU drops it
+ * after CXL_PBR_CRAWL_MAX_HOPS links.
  */
 static void cxl_pbr_route_pid(CXLPBRSwitch *s, uint8_t drt, uint16_t dpid,
                               CXLPBRRoute *r)
@@ -3424,6 +3442,17 @@ static void cxl_pbr_route_pid(CXLPBRSwitch *s, uint8_t drt, uint16_t dpid,
 
         r->sw = sw;
         r->hops = hop;
+        r->why = NULL;
+        r->gfd = NULL;
+        if (port >= 0 && sw->port_role[port] == CXL_PBR_PORT_GFD_DSP) {
+            r->end = CXL_PBR_ROUTE_GFD;
+            r->gfd = sw->port_gfd[port];
+            r->port = port;
+            trace_cxl_pbr_crawl_out_hop(
+                object_get_canonical_path_component(OBJECT(sw)), dpid, port,
+                object_get_canonical_path_component(OBJECT(r->gfd)), 0);
+            return;
+        }
         if (port < 0 || sw->port_role[port] != CXL_PBR_PORT_FABRIC) {
             r->end = CXL_PBR_ROUTE_DROP;
             r->why = port < 0 ? "no valid DRT entry" : "egress port is no "
@@ -3450,13 +3479,15 @@ static void cxl_pbr_route_pid(CXLPBRSwitch *s, uint8_t drt, uint16_t dpid,
     r->sw = sw;
     r->hops = hop;
     r->why = NULL;
+    r->gfd = NULL;
 }
 
 /*
  * The CCI that a command crawled out by PID @dpid from the PBR switch @s,
- * received on its CCI @cci, reaches, in *@target: the CCI that the switch
- * with PID @dpid has for its PBR links (CXL r4.0 Section 7.7.11.6), that
- * of @s if it is @s.
+ * received on its CCI @cci, reaches, in *@target: the CCI that the PBR
+ * component with PID @dpid has for its PBR links (CXL r4.0 Section
+ * 7.7.11.6), that of @s if it is @s. That of a switch is its MCTP-based
+ * CCI, and that of a GFD its FM Interface.
  *
  * "Switch shall determine egress port using DRT" (Section 7.7.13.2): the
  * DRT of the port the command arrived on. A Fabric Crawl Out on the Switch
@@ -3471,14 +3502,23 @@ static void cxl_pbr_route_pid(CXLPBRSwitch *s, uint8_t drt, uint16_t dpid,
  * PID with no valid entry in the DRT", as at @s it does. A switch further
  * on drops it (Section 7.7.12.6.3), and the command, which QEMU completes
  * at once, fails with Internal Error (PBR design, section 8.5). An egress
- * port that is no Fabric Port leads to no valid target, as for Target
- * Type 0, and so does PID FFFh, which is reserved, and which no PBR
- * component has (Section 7.7.6.5).
+ * port that is an edge port leads to no valid target, as for Target Type
+ * 0, and so does PID FFFh, which is reserved, and which no PBR component
+ * has (Section 7.7.6.5).
+ *
+ * The switch forwards a command routed out of the DSP above a GFD to the
+ * GFD, whatever the PID of the GFD: having had a valid DRT entry, that is
+ * no Invalid Input, even at @s. A GFD that does not have PID @dpid, or
+ * none, drops the command, which fails with Internal Error, as for a
+ * drop further on. The spec does not say what a GFD does with a message
+ * for another PID.
  */
 static CXLRetCode cxl_pbr_crawl_pid(CXLPBRSwitch *s, CXLCCI *cci,
                                     uint16_t dpid, CXLCCI **target)
 {
+    const char *why;
     CXLPBRRoute r;
+    Object *drop;
     uint8_t drt;
 
     if (dpid == CXL_PBR_PID_NONE) {
@@ -3503,21 +3543,32 @@ static CXLRetCode cxl_pbr_crawl_pid(CXLPBRSwitch *s, CXLCCI *cci,
             object_get_canonical_path_component(OBJECT(r.sw)), dpid);
         *target = cxl_pbr_get_fm_cci(OBJECT(r.sw));
         return *target ? CXL_MBOX_SUCCESS : CXL_MBOX_INVALID_INPUT;
+    case CXL_PBR_ROUTE_GFD:
+        drop = OBJECT(r.gfd);
+        if (r.gfd->comp.pid != dpid) {
+            why = "the GFD does not have the PID";
+            break;
+        }
+        trace_cxl_pbr_crawl_out_reached(
+            object_get_canonical_path_component(drop), dpid);
+        *target = cxl_pbr_get_fm_cci(drop);
+        return *target ? CXL_MBOX_SUCCESS : CXL_MBOX_INVALID_INPUT;
     case CXL_PBR_ROUTE_DROP:
     default:
         /* The switch receiving the command did not forward it */
         if (!r.hops) {
             return CXL_MBOX_INVALID_INPUT;
         }
+        drop = OBJECT(r.sw);
+        why = r.why;
         break;
     }
 
-    trace_cxl_pbr_crawl_out_drop(
-        object_get_canonical_path_component(OBJECT(r.sw)), dpid, r.why);
+    trace_cxl_pbr_crawl_out_drop(object_get_canonical_path_component(drop),
+                                 dpid, why);
     qemu_log_mask(LOG_GUEST_ERROR, "%s: Fabric Crawl Out to PID 0x%03x "
-                  "dropped: %s\n",
-                  object_get_canonical_path_component(OBJECT(r.sw)), dpid,
-                  r.why);
+                  "dropped: %s\n", object_get_canonical_path_component(drop),
+                  dpid, why);
     return CXL_MBOX_INTERNAL_ERROR;
 }
 
