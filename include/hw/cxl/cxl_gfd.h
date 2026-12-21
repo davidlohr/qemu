@@ -26,6 +26,12 @@
 #define CXL_GFD_MAX_GRPIDS      31
 
 /*
+ * The SPID Access Table (SAT) of a GFD has an entry for each RPID, the PID
+ * of a requester, indexed by SPID[11:0] (CXL r4.0 Section 7.7.2.5)
+ */
+#define CXL_GFD_SAT_ENTRIES     4096
+
+/*
  * DMPs, DC Regions and the DPAs of their blocks are multiples of 256 MB
  * (CXL r4.0 Section 7.7.2.3), which Identify GFD reports capacities in,
  * and Decode Lengths are given in (Tables 8-347 and 8-353)
@@ -163,6 +169,12 @@ struct CXLGFD {
     CXLGFDAlloc *alloc;
     uint32_t grp_gen[CXL_GFD_MAX_GRPIDS];
     uint32_t tags_gen;
+
+    /*
+     * The SAT (CXL r4.0 Section 7.7.2.5): for each RPID, GrpAccVec, the
+     * Memory Groups it has access to, a bit for each GrpID
+     */
+    uint32_t sat[CXL_GFD_SAT_ENTRIES];
 
     /*
      * Set with Set Alert Configuration (CXL r4.0 Section 8.2.10.9.3.3).

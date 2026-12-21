@@ -139,6 +139,8 @@ enum {
         #define GFD_DC_ADD_REFERENCE        0x9
         #define GFD_DC_REMOVE_REFERENCE     0xA
         #define GFD_DC_LIST_TAGS            0xB
+        #define GET_GFD_SAT_ENTRY           0xC
+        #define SET_GFD_SAT_ENTRY           0xD
     PHYSICAL_SWITCH = 0x51,
         #define IDENTIFY_SWITCH_DEVICE      0x0
         #define GET_PHYSICAL_PORT_STATE     0x1
@@ -8243,7 +8245,18 @@ static void cxl_gfd_free_allocs(CXLGFD *gfd, CXLGFDExtents *e)
  */
 static bool cxl_gfd_group_in_use(const CXLGFD *gfd, uint16_t grpid)
 {
-    return cxl_gfd_group_extents(gfd, grpid);
+    int i;
+
+    if (cxl_gfd_group_extents(gfd, grpid)) {
+        return true;
+    }
+    for (i = 0; i < CXL_GFD_SAT_ENTRIES; i++) {
+        if (gfd->sat[i] & BIT(grpid)) {
+            return true;
+        }
+    }
+
+    return false;
 }
 
 /* Reclaim Memory Group @grpid of @gfd if it is unused: it is new again */
@@ -8576,6 +8589,130 @@ static CXLRetCode cmd_gfd_dc_list_tags(const struct cxl_cmd *cmd,
     return CXL_MBOX_SUCCESS;
 }
 
+/*
+ * CXL r4.0 Section 8.2.10.9.10.13: Get GFD SAT Entry (Opcode 490Ch): the
+ * SAT entries from Starting RPID Index on, SAT Entry Count of them, "Value
+ * should be >0 and not greater than 4096", but no more than fit the
+ * response. The list is at 6h, after Starting RPID Index: Table 8-375 has
+ * it at 5h, which overlaps that field.
+ */
+static CXLRetCode cmd_gfd_get_sat_entry(const struct cxl_cmd *cmd,
+                                        uint8_t *payload_in, size_t len_in,
+                                        uint8_t *payload_out,
+                                        size_t *len_out, CXLCCI *cci)
+{
+    struct {
+        uint8_t rsvd[2];
+        uint16_t count;
+        uint16_t start;
+    } QEMU_PACKED *in = (void *)payload_in;
+    struct {
+        uint8_t rsvd[2];
+        uint16_t returned;
+        uint16_t start;
+        uint32_t entries[];
+    } QEMU_PACKED *out = (void *)payload_out;
+    QEMU_BUILD_BUG_ON(sizeof(*out) != 6);
+    CXLGFD *gfd = CXL_GFD(cci->d);
+    uint16_t count = lduw_le_p(&in->count);
+    uint16_t start = lduw_le_p(&in->start);
+    int i, n;
+
+    if (!count || count > CXL_GFD_SAT_ENTRIES ||
+        start >= CXL_GFD_SAT_ENTRIES ||
+        count > CXL_GFD_SAT_ENTRIES - start) {
+        return CXL_MBOX_INVALID_INPUT;
+    }
+    n = MIN(count, (cci->payload_max - sizeof(*out)) /
+                   sizeof(out->entries[0]));
+
+    memset(out, 0, sizeof(*out));
+    stw_le_p(&out->returned, n);
+    stw_le_p(&out->start, start);
+    for (i = 0; i < n; i++) {
+        stl_le_p(&out->entries[i], gfd->sat[start + i]);
+    }
+
+    *len_out = sizeof(*out) + n * sizeof(out->entries[0]);
+    return CXL_MBOX_SUCCESS;
+}
+
+/* Set GFD SAT Entry: GFD SAT Update Format, CXL r4.0 Table 8-378 */
+#define CXL_GFD_SAT_RPID_MASK       0xfff
+#define CXL_GFD_SAT_NOTIFY_RPID     BIT(31)
+
+/*
+ * CXL r4.0 Section 8.2.10.9.10.14: Set GFD SAT Entry (Opcode 490Dh)
+ *
+ * Giving access to a group that "cannot exist", beyond the groups of the
+ * GFD, is Invalid Input. The spec lets each SAT entry be updated or not
+ * when the command fails: QEMU checks them all first, and updates none
+ * then. A group that an RPID no longer has access to is reclaimed if it
+ * has no capacity and no RPID has access to it.
+ *
+ * Notify RPID asks the GFD to send a GFD Async Message to the RPID once
+ * its entry is updated. QEMU does not model GFD Async Messages yet: it is
+ * accepted, and no message is sent.
+ */
+static CXLRetCode cmd_gfd_set_sat_entry(const struct cxl_cmd *cmd,
+                                        uint8_t *payload_in, size_t len_in,
+                                        uint8_t *payload_out,
+                                        size_t *len_out, CXLCCI *cci)
+{
+    struct {
+        uint16_t count;
+        struct {
+            uint16_t rpid;
+            uint32_t vec;
+        } QEMU_PACKED updates[];
+    } QEMU_PACKED *in = (void *)payload_in;
+    QEMU_BUILD_BUG_ON(sizeof(in->updates[0]) != 6);
+    CXLGFD *gfd = CXL_GFD(cci->d);
+    uint32_t groups = MAKE_64BIT_MASK(0, gfd->num_grpids);
+    uint32_t cleared = 0;
+    uint16_t count;
+    int i;
+
+    if (len_in < sizeof(*in)) {
+        return CXL_MBOX_INVALID_PAYLOAD_LENGTH;
+    }
+    count = lduw_le_p(&in->count);
+    if (!count || count > CXL_GFD_SAT_ENTRIES) {
+        return CXL_MBOX_INVALID_INPUT;
+    }
+    if (len_in != sizeof(*in) + count * sizeof(in->updates[0])) {
+        return CXL_MBOX_INVALID_PAYLOAD_LENGTH;
+    }
+    for (i = 0; i < count; i++) {
+        uint32_t vec = ldl_le_p(&in->updates[i].vec);
+
+        if (vec & ~(groups | CXL_GFD_SAT_NOTIFY_RPID)) {
+            return CXL_MBOX_INVALID_INPUT;
+        }
+    }
+
+    for (i = 0; i < count; i++) {
+        uint16_t rpid = lduw_le_p(&in->updates[i].rpid) &
+                        CXL_GFD_SAT_RPID_MASK;
+        uint32_t vec = ldl_le_p(&in->updates[i].vec);
+
+        cleared |= gfd->sat[rpid] & ~vec;
+        gfd->sat[rpid] = vec & groups;
+        if (vec & CXL_GFD_SAT_NOTIFY_RPID) {
+            qemu_log_mask(LOG_UNIMP, "GFD: no GFD Async Message is sent to "
+                          "RPID %03xh\n", rpid);
+        }
+    }
+    for (i = 0; i < gfd->num_grpids; i++) {
+        if (cleared & BIT(i)) {
+            cxl_gfd_reclaim_group(gfd, i);
+        }
+    }
+
+    *len_out = 0;
+    return CXL_MBOX_SUCCESS;
+}
+
 static const struct cxl_cmd cxl_cmd_set[256][256] = {
     [INFOSTAT][BACKGROUND_OPERATION_ABORT] = { "BACKGROUND_OPERATION_ABORT",
         cmd_infostat_bg_op_abort, 0, 0 },
@@ -8866,6 +9003,10 @@ static const struct cxl_cmd cxl_cmd_set_gfd_fm[256][256] = {
         CXL_MBOX_CONFIG_CHANGE_CXL_RESET | CXL_MBOX_IMMEDIATE_CONFIG_CHANGE },
     [GFD_COMPONENT_MGMT][GFD_DC_LIST_TAGS] = { "GFD_DC_LIST_TAGS",
                                                cmd_gfd_dc_list_tags, 8, 0 },
+    [GFD_COMPONENT_MGMT][GET_GFD_SAT_ENTRY] = { "GFD_GET_GFD_SAT_ENTRY",
+                                                cmd_gfd_get_sat_entry, 6, 0 },
+    [GFD_COMPONENT_MGMT][SET_GFD_SAT_ENTRY] = { "GFD_SET_GFD_SAT_ENTRY",
+        cmd_gfd_set_sat_entry, ~0, CXL_MBOX_IMMEDIATE_CONFIG_CHANGE },
 };
 
 static const struct cxl_cmd cxl_cmd_set_fm_dcd[256][256] = {

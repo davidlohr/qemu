@@ -95,7 +95,8 @@ uint8_t cxl_gfd_region_flags(const CXLGFD *gfd, int region)
 
 /*
  * The Dynamic Capacity of @gfd as it is until an FM configures it, and
- * after a reset: no extent is assigned, and
+ * after a reset: no extent is assigned, no RPID has access to a group in
+ * the SAT, and
  * - DMP i lies at DPA i * dmp-size, of dmp-size bytes, with blocks of
  *   256 MB;
  * - regions 0 and 1 are the two halves of DMP 0, or region 0 all of it if
@@ -143,6 +144,7 @@ static void cxl_gfd_reset_dc(CXLGFD *gfd)
     memset(gfd->alloc, 0, gfd->max_extents * sizeof(*gfd->alloc));
     memset(gfd->grp_gen, 0, sizeof(gfd->grp_gen));
     gfd->tags_gen = 0;
+    memset(gfd->sat, 0, sizeof(gfd->sat));
 }
 
 /*
@@ -544,7 +546,8 @@ static bool cxl_gfd_extent_valid(const CXLGFD *gfd, uint32_t i)
  * GFD with the same properties, and as the commands that change it leave
  * it: DMPs and regions as Set GFD DMP and DC Region Configuration do,
  * every extent blocks of the region of its allocation, every allocation
- * with extents. The CDAT is built from the DMPs it brought.
+ * with extents, access to its groups only. The CDAT is built from the
+ * DMPs it brought.
  */
 static int cxl_gfd_dc_post_load(void *opaque, int version_id)
 {
@@ -588,6 +591,11 @@ static int cxl_gfd_dc_post_load(void *opaque, int version_id)
             return -EINVAL;
         }
     }
+    for (i = 0; i < CXL_GFD_SAT_ENTRIES; i++) {
+        if (gfd->sat[i] & ~MAKE_64BIT_MASK(0, gfd->num_grpids)) {
+            return -EINVAL;
+        }
+    }
 
     cxl_gfd_update_cdat(gfd);
     return 0;
@@ -612,6 +620,7 @@ static const VMStateDescription vmstate_cxl_gfd_dc = {
                                              CXLGFDAlloc),
         VMSTATE_UINT32_ARRAY(grp_gen, CXLGFD, CXL_GFD_MAX_GRPIDS),
         VMSTATE_UINT32(tags_gen, CXLGFD),
+        VMSTATE_UINT32_ARRAY(sat, CXLGFD, CXL_GFD_SAT_ENTRIES),
         VMSTATE_END_OF_LIST()
     },
 };
