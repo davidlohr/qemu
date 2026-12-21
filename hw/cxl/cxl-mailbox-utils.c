@@ -78,6 +78,8 @@ enum {
         #define CLEAR_RECORDS   0x1
         #define GET_INTERRUPT_POLICY   0x2
         #define SET_INTERRUPT_POLICY   0x3
+        #define GET_MCTP_EVENT_INTERRUPT_POLICY 0x4
+        #define SET_MCTP_EVENT_INTERRUPT_POLICY 0x5
     FIRMWARE_UPDATE = 0x02,
         #define GET_INFO      0x0
         #define TRANSFER      0x1
@@ -6990,6 +6992,114 @@ static CXLRetCode cmd_fm_initiate_dc_release(const struct cxl_cmd *cmd,
 }
 
 /*
+ * The event logs of a GFD (CXL r4.0 Table 8-231): Informational, Warning,
+ * Failure, Fatal and Dynamic Capacity, as Identify Memory Device reports
+ * them
+ */
+#define CXL_GFD_EVENT_LOGS      (CXL_EVENT_TYPE_DYNAMIC_CAP + 1)
+
+/*
+ * CXL r4.0 Section 8.2.10.2.2: Get Event Records (Opcode 0100h) on a GFD.
+ * Nothing that QEMU models of a GFD is an event that it would log, so its
+ * logs are always empty.
+ */
+static CXLRetCode cmd_gfd_get_event_records(const struct cxl_cmd *cmd,
+                                            uint8_t *payload_in,
+                                            size_t len_in,
+                                            uint8_t *payload_out,
+                                            size_t *len_out, CXLCCI *cci)
+{
+    if (payload_in[0] >= CXL_GFD_EVENT_LOGS) {
+        return CXL_MBOX_INVALID_INPUT;
+    }
+
+    /* No flags, no record */
+    memset(payload_out, 0, CXL_EVENT_PAYLOAD_HDR_SIZE);
+    *len_out = CXL_EVENT_PAYLOAD_HDR_SIZE;
+    return CXL_MBOX_SUCCESS;
+}
+
+/*
+ * CXL r4.0 Section 8.2.10.2.3: Clear Event Records (Opcode 0101h) on a GFD,
+ * whose event logs are empty (see cmd_gfd_get_event_records()): every
+ * handle is an Invalid Handle, and Clear All Events, "only allowed when
+ * the Event Log has overflowed", Invalid Input.
+ */
+static CXLRetCode cmd_gfd_clear_event_records(const struct cxl_cmd *cmd,
+                                              uint8_t *payload_in,
+                                              size_t len_in,
+                                              uint8_t *payload_out,
+                                              size_t *len_out, CXLCCI *cci)
+{
+    CXLClearEventPayload *in = (void *)payload_in;
+    /* Clear Event Flags, Table 8-233 */
+    const uint8_t clear_all_events = BIT(0);
+
+    if (len_in < sizeof(*in) ||
+        len_in != sizeof(*in) + sizeof(in->handle[0]) * in->nr_recs) {
+        return CXL_MBOX_INVALID_PAYLOAD_LENGTH;
+    }
+    if (in->event_log >= CXL_GFD_EVENT_LOGS ||
+        in->clear_flags & clear_all_events) {
+        return CXL_MBOX_INVALID_INPUT;
+    }
+    if (in->nr_recs) {
+        return CXL_MBOX_INVALID_HANDLE;
+    }
+
+    *len_out = 0;
+    return CXL_MBOX_SUCCESS;
+}
+
+/*
+ * MCTP Event Interrupt Settings, CXL r4.0 Table 8-236: a bit for each event
+ * log, and one for Background Operation completion
+ */
+#define CXL_MCTP_EVENT_INT_LOGS     MAKE_64BIT_MASK(0, CXL_GFD_EVENT_LOGS)
+#define CXL_MCTP_EVENT_INT_BG_OP    BIT(15)
+
+/*
+ * CXL r4.0 Section 8.2.10.2.6: Get MCTP Event Interrupt Policy (Opcode
+ * 0104h) on a GFD. The policy is kept, but a GFD sends no Event
+ * Notification: its logs are always empty, and it has no background
+ * operation.
+ */
+static CXLRetCode cmd_gfd_get_mctp_event_int_policy(const struct cxl_cmd *cmd,
+                                                    uint8_t *payload_in,
+                                                    size_t len_in,
+                                                    uint8_t *payload_out,
+                                                    size_t *len_out,
+                                                    CXLCCI *cci)
+{
+    stw_le_p(payload_out, CXL_GFD(cci->d)->mctp_event_int_policy);
+    *len_out = 2;
+    return CXL_MBOX_SUCCESS;
+}
+
+/*
+ * CXL r4.0 Section 8.2.10.2.7: Set MCTP Event Interrupt Policy (Opcode
+ * 0105h) on a GFD. Reserved bits 14:5 are ignored, so that software can
+ * tell from the resulting settings, which the response has (Table 8-236),
+ * that a bit defined later is not supported (Section 8.2.10).
+ */
+static CXLRetCode cmd_gfd_set_mctp_event_int_policy(const struct cxl_cmd *cmd,
+                                                    uint8_t *payload_in,
+                                                    size_t len_in,
+                                                    uint8_t *payload_out,
+                                                    size_t *len_out,
+                                                    CXLCCI *cci)
+{
+    CXLGFD *gfd = CXL_GFD(cci->d);
+    uint16_t settings = lduw_le_p(payload_in) &
+                        (CXL_MCTP_EVENT_INT_LOGS | CXL_MCTP_EVENT_INT_BG_OP);
+
+    gfd->mctp_event_int_policy = settings;
+    stw_le_p(payload_out, settings);
+    *len_out = 2;
+    return CXL_MBOX_SUCCESS;
+}
+
+/*
  * CXL r4.0 Section 8.2.10.9.1.1: Identify Memory Device (Opcode 4000h) on
  * a GFD, which "has no legacy static capacity" (Section 7.7.2.3), so no
  * capacity is reported here, nor partitions, nor an LSA. The poison
@@ -9103,8 +9213,8 @@ static const struct cxl_cmd cxl_cmd_set_pbr_switch_vcs[256][256] = {
 /*
  * The FM Interface of a GFD, the CCI that FMs reach over its PBR link with
  * Fabric Crawl Out: the Generic Component commands that CXL r4.0 Table
- * 8-215 makes mandatory there (MGFD), but for those of the Events Command
- * Set, which the GFD has no use for yet, and the memory device commands
+ * 8-215 makes mandatory there (MGFD), but for those that a GFD sends, and
+ * the memory device commands
  * that Table 8-308 makes mandatory there: Identify Memory Device, those of
  * the Health Information and Alerts Command Set, and the GFD Component
  * Management commands. Timestamp is optional there, and not provided.
@@ -9117,6 +9227,18 @@ static const struct cxl_cmd cxl_cmd_set_gfd_fm[256][256] = {
                                            cmd_get_response_msg_limit, 0, 0 },
     [INFOSTAT][SET_RESPONSE_MSG_LIMIT] = { "SET_RESPONSE_MSG_LIMIT",
                                            cmd_set_response_msg_limit, 1, 0 },
+    [EVENTS][GET_RECORDS] = { "EVENTS_GET_RECORDS",
+                              cmd_gfd_get_event_records, 1, 0 },
+    [EVENTS][CLEAR_RECORDS] = { "EVENTS_CLEAR_RECORDS",
+                                cmd_gfd_clear_event_records, ~0,
+                                CXL_MBOX_IMMEDIATE_LOG_CHANGE },
+    [EVENTS][GET_MCTP_EVENT_INTERRUPT_POLICY] = {
+        "EVENTS_GET_MCTP_EVENT_INTERRUPT_POLICY",
+        cmd_gfd_get_mctp_event_int_policy, 0, 0 },
+    [EVENTS][SET_MCTP_EVENT_INTERRUPT_POLICY] = {
+        "EVENTS_SET_MCTP_EVENT_INTERRUPT_POLICY",
+        cmd_gfd_set_mctp_event_int_policy, 2,
+        CXL_MBOX_IMMEDIATE_POLICY_CHANGE },
     [LOGS][GET_SUPPORTED] = { "LOGS_GET_SUPPORTED", cmd_logs_get_supported, 0,
                               0 },
     [LOGS][GET_LOG] = { "LOGS_GET_LOG", cmd_logs_get_log, 0x18, 0 },

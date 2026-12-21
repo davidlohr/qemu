@@ -197,6 +197,9 @@ struct CXLGFD {
     CXLGFDQoSControl qos_ctl;
     uint8_t qos_limit[CXL_GFD_SAT_ENTRIES];
 
+    /* Set with Set MCTP Event Interrupt Policy (CXL r4.0 Table 8-236) */
+    uint16_t mctp_event_int_policy;
+
     /*
      * Set with Set Alert Configuration (CXL r4.0 Section 8.2.10.9.3.3).
      * CXLAlertConfig is packed: aligned, its 16-bit fields are, as the

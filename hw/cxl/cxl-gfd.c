@@ -394,6 +394,7 @@ static void cxl_gfd_reset_hold(Object *obj, ResetType type)
     }
     cxl_gfd_reset_alert_config(gfd);
     cxl_gfd_reset_qos(gfd);
+    gfd->mctp_event_int_policy = 0;
     /* Set Response Message Limit lasts until reset */
     gfd->fm_cci.payload_max = CXL_PBR_FM_CCI_PAYLOAD_MAX;
 }
@@ -694,6 +695,16 @@ static const VMStateDescription vmstate_cxl_gfd_qos = {
     },
 };
 
+static const VMStateDescription vmstate_cxl_gfd_events = {
+    .name = TYPE_CXL_GFD "/events",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .fields = (const VMStateField[]) {
+        VMSTATE_UINT16(mctp_event_int_policy, CXLGFD),
+        VMSTATE_END_OF_LIST()
+    },
+};
+
 static const VMStateDescription vmstate_cxl_gfd = {
     .name = TYPE_CXL_GFD,
     .version_id = 1,
@@ -708,6 +719,7 @@ static const VMStateDescription vmstate_cxl_gfd = {
         &vmstate_cxl_gfd_dc,
         &vmstate_cxl_gfd_health,
         &vmstate_cxl_gfd_qos,
+        &vmstate_cxl_gfd_events,
         NULL
     },
 };
