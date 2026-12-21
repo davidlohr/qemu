@@ -129,6 +129,8 @@ enum {
     GFD_COMPONENT_MGMT = 0x49,
         #define IDENTIFY_GFD                0x0
         #define GET_GFD_STATUS              0x1
+        #define GET_GFD_DMP_CONFIG          0x5
+        #define SET_GFD_DMP_CONFIG          0x6
     PHYSICAL_SWITCH = 0x51,
         #define IDENTIFY_SWITCH_DEVICE      0x0
         #define GET_PHYSICAL_PORT_STATE     0x1
@@ -7162,6 +7164,225 @@ static CXLRetCode cmd_gfd_get_status(const struct cxl_cmd *cmd,
     return CXL_MBOX_SUCCESS;
 }
 
+/*
+ * The configuration of a DC Region or of a DMP of a GFD (CXL r4.0 Tables
+ * 8-357 and 8-363), its decode length in units of 256 MB, as Decode
+ * Lengths are given (Table 8-347)
+ */
+typedef struct CXLGFDConfigRaw {
+    uint64_t base;
+    uint64_t decode_len;
+    uint64_t len;
+    uint64_t blk_size;
+    uint8_t flags;
+    uint8_t dmp_index;      /* Reserved for a region */
+    uint8_t rsvd1[2];
+    uint8_t sanitize;
+    uint8_t rsvd2[3];
+} QEMU_PACKED CXLGFDConfigRaw;
+QEMU_BUILD_BUG_ON(sizeof(CXLGFDConfigRaw) != 0x28);
+
+/*
+ * The length in bytes of the Decode Length @units, in units of 256 MB, or
+ * 0 if it does not fit
+ */
+static uint64_t cxl_gfd_decode_len(uint64_t units)
+{
+    if (units > UINT64_MAX / CXL_GFD_CAPACITY_UNIT) {
+        return 0;
+    }
+
+    return units * CXL_GFD_CAPACITY_UNIT;
+}
+
+/* Whether DPA ranges [@b1, @b1 + @l1) and [@b2, @b2 + @l2) overlap */
+static bool cxl_gfd_ranges_overlap(uint64_t b1, uint64_t l1, uint64_t b2,
+                                   uint64_t l2)
+{
+    return l1 && l2 && b1 < b2 + l2 && b2 < b1 + l1;
+}
+
+/* Whether capacity is assigned in the DPA range [@base, @base + @len) */
+static bool cxl_gfd_range_in_use(const CXLGFD *gfd, uint64_t base,
+                                 uint64_t len)
+{
+    uint32_t i;
+
+    for (i = 0; i < gfd->nr_extents; i++) {
+        if (cxl_gfd_ranges_overlap(base, len, gfd->ext[i].dpa,
+                                   gfd->ext[i].len)) {
+            return true;
+        }
+    }
+
+    return false;
+}
+
+/*
+ * CXL r4.0 Section 8.2.10.9.10.6: Get GFD DMP Configuration (Opcode 4905h).
+ * DMP Count is the "Maximum number of DMP configurations to return": as
+ * many are returned as there are from Starting DMP Index on. It "should
+ * be >0".
+ */
+static CXLRetCode cmd_gfd_get_dmp_config(const struct cxl_cmd *cmd,
+                                         uint8_t *payload_in, size_t len_in,
+                                         uint8_t *payload_out,
+                                         size_t *len_out, CXLCCI *cci)
+{
+    struct {
+        uint8_t rsvd[2];
+        uint8_t count;
+        uint8_t start;
+    } QEMU_PACKED *in = (void *)payload_in;
+    struct {
+        uint8_t rsvd[2];
+        uint8_t num_dmps;
+        uint8_t returned;
+        CXLGFDConfigRaw dmps[];
+    } QEMU_PACKED *out = (void *)payload_out;
+    CXLGFD *gfd = CXL_GFD(cci->d);
+    int i, n;
+
+    if (!in->count || in->start >= gfd->num_dmps) {
+        return CXL_MBOX_INVALID_INPUT;
+    }
+    n = MIN(in->count, gfd->num_dmps - in->start);
+
+    memset(out, 0, sizeof(*out) + n * sizeof(out->dmps[0]));
+    /* "Number of Available DMPs", as Identify GFD reports it */
+    out->num_dmps = gfd->num_dmps;
+    out->returned = n;
+    for (i = 0; i < n; i++) {
+        const CXLGFDDMP *d = &gfd->dmp[in->start + i];
+        CXLGFDConfigRaw *e = &out->dmps[i];
+
+        stq_le_p(&e->base, d->base);
+        stq_le_p(&e->decode_len, d->decode_len / CXL_GFD_CAPACITY_UNIT);
+        stq_le_p(&e->len, d->len);
+        stq_le_p(&e->blk_size, d->blk_size);
+        e->flags = cxl_gfd_dmp_flags(gfd, in->start + i);
+        e->dmp_index = in->start + i;
+    }
+
+    *len_out = sizeof(*out) + n * sizeof(out->dmps[0]);
+    return CXL_MBOX_SUCCESS;
+}
+
+/*
+ * Make the regions of @gfd that no longer lie in a DMP, with the block size
+ * of that DMP (CXL r4.0 Section 7.7.2.3), unavailable
+ */
+static void cxl_gfd_drop_stray_regions(CXLGFD *gfd)
+{
+    int i, dmp;
+
+    for (i = 0; i < gfd->num_regions; i++) {
+        CXLGFDRegion *r = &gfd->region[i];
+
+        dmp = cxl_gfd_region_dmp(gfd, i);
+        if (dmp < 0 || r->blk_size != gfd->dmp[dmp].blk_size) {
+            r->base = 0;
+            r->decode_len = 0;
+            r->len = 0;
+            r->blk_size = 0;
+        }
+    }
+}
+
+/*
+ * CXL r4.0 Section 8.2.10.9.10.7: Set GFD DMP Configuration (Opcode 4906h)
+ *
+ * Each DMP is checked against Section 7.7.2.3: its base and length are
+ * multiples of 256 MB, and of its block size, which it supports. Its
+ * length is that of its decode length, as Table 8-363 expects, and no
+ * more than its media. DMPs do not overlap. The command "does not set the
+ * media attributes", nor does QEMU let it set Sanitize on Release, which
+ * is a property of regions. Each entry has a DMP Index, which must be that
+ * of its place in the list, from Starting DMP Index on: the spec does not
+ * say which wins if they differ.
+ *
+ * It "shall fail with Invalid Input when the device has any defined Memory
+ * Groups active in the DMP's decoded DPA range": capacity assigned in the
+ * range of the DMP, or in the range it would have. Regions that no longer
+ * lie in a DMP with their block size become unavailable. The CDAT, which
+ * describes the DMPs, is built again.
+ */
+static CXLRetCode cmd_gfd_set_dmp_config(const struct cxl_cmd *cmd,
+                                         uint8_t *payload_in, size_t len_in,
+                                         uint8_t *payload_out,
+                                         size_t *len_out, CXLCCI *cci)
+{
+    struct {
+        uint8_t rsvd[2];
+        uint8_t count;
+        uint8_t start;
+        CXLGFDConfigRaw dmps[];
+    } QEMU_PACKED *in = (void *)payload_in;
+    CXLGFD *gfd = CXL_GFD(cci->d);
+    CXLGFDDMP dmp[CXL_GFD_MAX_DMPS];
+    int i, j;
+
+    if (len_in < sizeof(*in)) {
+        return CXL_MBOX_INVALID_PAYLOAD_LENGTH;
+    }
+    if (!in->count || in->start >= gfd->num_dmps ||
+        in->count > gfd->num_dmps - in->start) {
+        return CXL_MBOX_INVALID_INPUT;
+    }
+    if (len_in != sizeof(*in) + in->count * sizeof(in->dmps[0])) {
+        return CXL_MBOX_INVALID_PAYLOAD_LENGTH;
+    }
+
+    memcpy(dmp, gfd->dmp, sizeof(dmp));
+    for (i = 0; i < in->count; i++) {
+        const CXLGFDConfigRaw *e = &in->dmps[i];
+        CXLGFDDMP *d = &dmp[in->start + i];
+
+        if (e->dmp_index != in->start + i) {
+            return CXL_MBOX_INVALID_INPUT;
+        }
+        d->base = ldq_le_p(&e->base);
+        d->decode_len = cxl_gfd_decode_len(ldq_le_p(&e->decode_len));
+        d->len = ldq_le_p(&e->len);
+        d->blk_size = ldq_le_p(&e->blk_size);
+        if (!d->decode_len || d->len != d->decode_len ||
+            d->len > gfd->dmp_size ||
+            !is_power_of_2(d->blk_size) ||
+            !(d->blk_size & gfd->dmp_blk_mask) ||
+            !QEMU_IS_ALIGNED(d->base, CXL_GFD_CAPACITY_UNIT) ||
+            !QEMU_IS_ALIGNED(d->base, d->blk_size) ||
+            !QEMU_IS_ALIGNED(d->len, d->blk_size) ||
+            d->base + d->len < d->base) {
+            return CXL_MBOX_INVALID_INPUT;
+        }
+    }
+    for (i = 0; i < gfd->num_dmps; i++) {
+        for (j = i + 1; j < gfd->num_dmps; j++) {
+            if (cxl_gfd_ranges_overlap(dmp[i].base, dmp[i].decode_len,
+                                       dmp[j].base, dmp[j].decode_len)) {
+                return CXL_MBOX_INVALID_INPUT;
+            }
+        }
+    }
+    for (i = in->start; i < in->start + in->count; i++) {
+        if (memcmp(&dmp[i], &gfd->dmp[i], sizeof(dmp[i])) &&
+            (cxl_gfd_range_in_use(gfd, gfd->dmp[i].base,
+                                  gfd->dmp[i].decode_len) ||
+             cxl_gfd_range_in_use(gfd, dmp[i].base, dmp[i].decode_len))) {
+            return CXL_MBOX_INVALID_INPUT;
+        }
+    }
+
+    if (memcmp(dmp, gfd->dmp, sizeof(dmp))) {
+        memcpy(gfd->dmp, dmp, sizeof(dmp));
+        cxl_gfd_drop_stray_regions(gfd);
+        cxl_gfd_update_cdat(gfd);
+    }
+
+    *len_out = 0;
+    return CXL_MBOX_SUCCESS;
+}
+
 static const struct cxl_cmd cxl_cmd_set[256][256] = {
     [INFOSTAT][BACKGROUND_OPERATION_ABORT] = { "BACKGROUND_OPERATION_ABORT",
         cmd_infostat_bg_op_abort, 0, 0 },
@@ -7422,6 +7643,11 @@ static const struct cxl_cmd cxl_cmd_set_gfd_fm[256][256] = {
                                            cmd_gfd_identify, 0, 0 },
     [GFD_COMPONENT_MGMT][GET_GFD_STATUS] = { "GFD_GET_GFD_STATUS",
                                              cmd_gfd_get_status, 0, 0 },
+    [GFD_COMPONENT_MGMT][GET_GFD_DMP_CONFIG] = { "GFD_GET_GFD_DMP_CONFIG",
+                                                 cmd_gfd_get_dmp_config, 4,
+                                                 0 },
+    [GFD_COMPONENT_MGMT][SET_GFD_DMP_CONFIG] = { "GFD_SET_GFD_DMP_CONFIG",
+        cmd_gfd_set_dmp_config, ~0, CXL_MBOX_IMMEDIATE_CONFIG_CHANGE },
 };
 
 static const struct cxl_cmd cxl_cmd_set_fm_dcd[256][256] = {
