@@ -956,8 +956,12 @@ Fabric Crawl Out. Its Identify reports Component Type 04h, GFD, and its
 maximum message payload is 1024 bytes. It carries the commands that
 CXL r4.0 Table 8-215 requires on the FM Interface of a GFD: Identify,
 Background Operation Status, Get and Set Response Message Limit, Get
-Supported Logs, Get Log, and the PBR Component Command Set, but for
-the Events Command Set. It is gated as the CCIs of a switch are: until
+Supported Logs, Get Log, the PBR Component Command Set, Get and Clear
+Event Records, Get and Set MCTP Event Interrupt Policy, Identify Memory
+Device, Get Health Info, Get and Set Alert Configuration, and the GFD
+Component Management Command Set, described below, but for Get and Set
+GDT Configuration (opcodes 4913h and 4914h), which are Unsupported. It
+is gated as the CCIs of a switch are: until
 an FM registers as primary FM with Claim Ownership, it accepts only the
 five commands that a switch accepts from any FM. The PID and FM
 registrations of a GFD are cleared on machine reset, with its response
@@ -966,16 +970,108 @@ message limit, and are in the migration stream of the cxl-gfd device.
 Read CDAT on the FM Interface returns the CDAT of the GFD, which reports
 its own characteristics (CXL r4.0 Section 7.7.12.4.2), whatever the
 Target PID, which only a switch uses. It has a DSMAS for each Device
-Media Partition, all Dynamic Capacity, two of 4 GiB, DRAM then
-persistent memory, with the latency and bandwidth DSLBIS entries of the
-memory of a Type 3 device. The GFD Component Management Command Set
-(opcodes 49xxh) is not implemented yet: its commands are Unsupported.
+Media Partition (DMP), all Dynamic Capacity, with the media attributes
+and at the base and length the DMP has, with the latency and bandwidth
+DSLBIS entries of the memory of a Type 3 device. It is built again when
+Set GFD DMP Configuration changes a DMP, with a new sequence number.
+
+The memory of a GFD is Dynamic Capacity only (CXL r4.0 Section 7.7.2.3).
+Its properties are:
+
+* ``num-dmps``, 1 to 4, by default 2: its DMPs. Even DMPs are DRAM, odd
+  ones persistent memory. DMP 0 is Sharable.
+* ``dmp-size``, by default 4 GiB: the size of each DMP, a multiple of
+  512 MiB, up to 1 PiB.
+* ``dmp-block-size-mask``, by default 7C000000h, 64 MiB to 1 GiB: the
+  block sizes that the DMPs support (Supported Block Size Mask of
+  Identify GFD), which must include 256 MiB, bit 28.
+* ``num-regions``, 1 to 8, by default 3: the DC Regions that hosts
+  decode the memory of the GFD through.
+* ``num-grpids``, 1 to 31, by default 31: its Memory Groups, the Number
+  of Group IDs that Identify GFD reports. A SAT entry has 31 bits for
+  the groups an RPID has access to.
+* ``max-extents``, by default 64, and ``max-tags``, by default 16, 1 to
+  1024: the extents and tags that it tracks.
+
+After a reset, DMP i is at i times ``dmp-size``, with 256 MiB blocks.
+Regions 0 and 1 are the halves of DMP 0; region 0 is all of DMP 0 if
+there is only one region. Region k, from 2 on, is all of DMP k - 1, if
+there is one; the other regions have no capacity. A region has the
+memory attributes of the DMP it lies in: "On a GFD, DC Region block
+size and memory attributes shall align with those of the DMP that
+sources the media capacity" (CXL r4.0 Section 8.2.10.9.10.6). So
+regions 0 and 1 are Sharable, and no region is read-only, although the
+sharing example of CXL r4.0 Section 8.2.10.9.10.8 shares capacity
+read-only through another Sharable region. No capacity is assigned, no
+RPID has access to any group, and the QoS controls (CXL r4.0 Table
+8-379), the MCTP Event Interrupt Policy and the Alert Configuration are
+at their defaults. All of it is in the migration stream of the cxl-gfd
+device.
+
+Decode Lengths, and the capacities of Identify GFD, are in units of
+256 MB, as the spec gives them; bases, lengths and block sizes are in
+bytes. The GFD Component Management commands behave as follows where
+the spec leaves room:
+
+* Set GFD DMP Configuration checks each DMP against CXL r4.0 Section
+  7.7.2.3, and that the DMPs do not overlap. The DMP Index of each entry
+  must be that of its place in the list. A DMP with capacity assigned in
+  its range, or in the range it would have, cannot change: Invalid
+  Input. Regions that no longer lie in a DMP with their block size lose
+  their capacity. Sanitize on Release of a DMP is ignored: it is a
+  property of regions.
+* Set GFD DC Region Configuration puts a region in one DMP, with its
+  block size; regions do not overlap. A Decode Length and a Length of 0
+  take the capacity of a region away. A region with capacity assigned
+  in it cannot change: Invalid Input.
+* GFD Dynamic Capacity Add makes an allocation, in one region, that
+  Memory Groups access, with a tag of 16 bytes, or none if the tag is
+  0s: capacity without a tag cannot be named by its tag. Capacity in a
+  Sharable region must have a tag ("Within sharable regions ... this
+  field is required", CXL r4.0 Table 8-230): Invalid Input, or an
+  Invalid Extent List for the Prescriptive policy, otherwise. A tag names
+  one allocation, and a tag in use is Invalid Input, or an Invalid
+  Extent List for the Prescriptive policy, whose Region Number, Length
+  and Tag are reserved: the capacity has the tag of its extents, which
+  must all have the same, and lie in one region. The Shared Extent
+  Sequence of an extent in a Sharable region is its place, in DPA
+  order, among those of its allocation.
+* Enable Shared Access lets another group access tagged capacity in a
+  Sharable region, through a Sharable region, without moving it. The
+  spec gives a block one Memory Group (CXL r4.0 Section 7.7.2.5), and
+  does not say how sharing fits that.
+* GFD Dynamic Capacity Release by tag, of the length of the capacity,
+  takes it from the group; of less, of its last blocks in DPA order, if
+  no other group accesses it; of more, Resources Exhausted. A
+  Prescriptive release must name blocks that the group accesses, none
+  of Sharable, tagged capacity. Capacity that no group accesses, and
+  that the FM holds no reference on, is freed, with its tag. Sanitize
+  on Release has nothing to do, as there is no data. A group with no
+  capacity, and no RPID given access to it, is reclaimed: its
+  Generation Number is 0 again.
+* GFD Dynamic Capacity Add Reference and Remove Reference need a tag of
+  capacity in a Sharable region; removing a reference that the FM does
+  not hold does nothing.
+* The list of Get GFD SAT Entry is at 06h: CXL r4.0 Table 8-375 puts it
+  at 05h, inside Starting RPID Index. Set GFD SAT Entry checks every
+  entry before setting any. Notify RPID is accepted, but no GFD Async
+  Message is sent.
+* The QoS controls and QoS Limit Fractions are kept, but no traffic is
+  modeled: Get GFD QoS Status reports no backpressure.
+* The event logs, which Identify Memory Device reports as one record
+  long, are always empty. Set MCTP Event Interrupt Policy ignores the
+  reserved bits, and returns the resulting settings, as CXL r4.0 Table
+  8-236 defines an output payload. No Event Notification is ever sent.
+* Lists are cut to what fits the response of the CCI.
+
+The host interface of a GFD, which a host reaches through its GAE, and
+its GDT, are not modeled.
 
 Not modeled yet:
 
-* GAEs, and the memory of GFDs, which no command configures yet; routing
-  by the DRTs and RGTs of anything but Fabric Crawl Out, and dynamic
-  routing.
+* GAEs, the memory of GFDs as hosts access it, the host interface and
+  GDT of GFDs, and GFD Async Messages; routing by the DRTs and RGTs of
+  anything but Fabric Crawl Out, and dynamic routing.
 * Link Partner Info messages and the events of links going up or down.
 * The Hot Reset of a vDSP and a vUSP when they are bound (CXL r4.0
   Section 7.7.11.3.4), unbinding them, and VCSs added at runtime.
