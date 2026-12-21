@@ -3630,6 +3630,7 @@ QEMU_BUILD_BUG_ON(sizeof(CXLPBRGetLinkPartnerOut) != 0x4);
 
 /* Device Type of the sender of Link Partner Info, Section 7.7.11.5.1 */
 #define CXL_PBR_LPI_DEVICE_TYPE_SWITCH  0x0
+#define CXL_PBR_LPI_DEVICE_TYPE_GFD     0x1
 
 /*
  * The VC lists of Link Partner Info, whose encoding the spec does not
@@ -3641,36 +3642,70 @@ QEMU_BUILD_BUG_ON(sizeof(CXLPBRGetLinkPartnerOut) != 0x4);
 #define CXL_PBR_LPI_UIO_FC_VC_LIST      0
 
 /*
- * Fill in @info, the Link Partner Info that Fabric Port @port of the PBR
- * switch @s has received from the other end of its link (Section
- * 7.7.11.5.1). The VDM "is also sent whenever a payload field value is
+ * The Physical Port ID that a GFD sends in its Link Partner Info. A GFD
+ * may have several ports (CXL r4.0 Section 7.7.6.5), but QEMU models one,
+ * whose number the spec does not give: it is 0.
+ */
+#define CXL_PBR_LPI_GFD_PORT            0
+
+/*
+ * Fill in @info, the Link Partner Info that port @port of the PBR switch
+ * @s, the end of a PBR link, has received from the other end of the link
+ * (Section 7.7.11.5.1): a Fabric Port of another PBR switch, at the end of
+ * an ISL, or a GFD, at the end of a GFD link. "Both send the same Link
+ * Partner Info format but have a different value for the device type of
+ * the sender." The VDM "is also sent whenever a payload field value is
  * updated", so that is what the other end currently is.
  */
 static CXLRetCode cxl_pbr_fill_link_partner(CXLPBRSwitch *s, uint8_t port,
                                             CXLPBRLinkPartnerInfo *info)
 {
-    CXLPBRLink *link = s->port_link[port];
-    CXLPBRSwitch *peer = link->a == s ? link->b : link->a;
-    uint8_t far_port = link->a == s ? link->b_port : link->a_port;
-    CXLCCI *peer_cci = cxl_pbr_get_fm_cci(OBJECT(peer));
+    CXLPBRComponentState *peer_state;
+    uint8_t far_port, type;
     CXLIdentifyOut id;
+    CXLCCI *peer_cci;
+    Object *peer;
+    uint16_t pid;
 
-    if (!peer_cci) {
+    /*
+     * The PID is that of the sending port, FFFh if it has none, rather
+     * than that of the sending switch, which only the PTH SPID of the VDM
+     * carries (PBR design, section 17, S18). The port of a GFD has the PID
+     * of the GFD, the one PID that QEMU models for it.
+     */
+    switch (s->port_role[port]) {
+    case CXL_PBR_PORT_FABRIC: {
+        CXLPBRLink *link = s->port_link[port];
+        CXLPBRSwitch *sw = link->a == s ? link->b : link->a;
+
+        far_port = link->a == s ? link->b_port : link->a_port;
+        pid = cxl_pbr_switch_port_pid(sw, far_port);
+        type = CXL_PBR_LPI_DEVICE_TYPE_SWITCH;
+        peer = OBJECT(sw);
+        break;
+    }
+    case CXL_PBR_PORT_GFD_DSP: {
+        CXLGFD *gfd = s->port_gfd[port];
+
+        far_port = CXL_PBR_LPI_GFD_PORT;
+        pid = gfd->comp.pid;
+        type = CXL_PBR_LPI_DEVICE_TYPE_GFD;
+        peer = OBJECT(gfd);
+        break;
+    }
+    default:
+        return CXL_MBOX_INVALID_INPUT;
+    }
+    peer_cci = cxl_pbr_get_fm_cci(peer);
+    peer_state = cxl_pbr_get_state(peer);
+    if (!peer_cci || !peer_state) {
         return CXL_MBOX_INTERNAL_ERROR;
     }
 
     memset(info, 0, sizeof(*info));
     info->port_id = port;
     info->far_port_id = far_port;
-    /*
-     * The PID is that of the sending port, FFFh if it has none, rather
-     * than that of the sending switch, which only the PTH SPID of the VDM
-     * carries (PBR design, section 17, S18). The ends of a link are both
-     * PBR switches.
-     */
-    stw_le_p(&info->pid_type,
-             cxl_pbr_switch_port_pid(peer, far_port) |
-             CXL_PBR_LPI_DEVICE_TYPE_SWITCH << 12);
+    stw_le_p(&info->pid_type, pid | type << 12);
     /* "the first 16 bytes of the Identify Output Payload" of the sender */
     cxl_cci_fill_identify(peer_cci, &id);
     QEMU_BUILD_BUG_ON(sizeof(id) < sizeof(info->link_partner_id));
@@ -3678,9 +3713,9 @@ static CXLRetCode cxl_pbr_fill_link_partner(CXLPBRSwitch *s, uint8_t port,
     info->std_fc_vc_list = CXL_PBR_LPI_STD_FC_VC_LIST;
     info->uio_fc_vc_list = CXL_PBR_LPI_UIO_FC_VC_LIST;
     /* All 0s if not initialized, as when no FM is registered */
-    memcpy(info->primary_fm_uuid, peer->comp.primary.uuid.data,
+    memcpy(info->primary_fm_uuid, peer_state->primary.uuid.data,
            sizeof(info->primary_fm_uuid));
-    memcpy(info->secondary_fm_uuid, peer->comp.secondary.uuid.data,
+    memcpy(info->secondary_fm_uuid, peer_state->secondary.uuid.data,
            sizeof(info->secondary_fm_uuid));
 
     return CXL_MBOX_SUCCESS;
@@ -3688,9 +3723,9 @@ static CXLRetCode cxl_pbr_fill_link_partner(CXLPBRSwitch *s, uint8_t port,
 
 /*
  * CXL r4.0 Section 7.7.13.3: Get PBR Link Partner Info (Opcode 5702h).
- * Only Fabric Ports, the ends of PBR links, receive Link Partner Info:
- * any other port is Invalid Input, as are more ports than a response
- * fits.
+ * Only the ends of PBR links, Fabric Ports and DSPs above GFDs, receive
+ * Link Partner Info: any other port is Invalid Input, as are more ports
+ * than a response fits.
  */
 static CXLRetCode cmd_pbr_get_link_partner_info(const struct cxl_cmd *cmd,
                                                 uint8_t *payload_in,
@@ -3718,7 +3753,8 @@ static CXLRetCode cmd_pbr_get_link_partner_info(const struct cxl_cmd *cmd,
     }
 
     for (i = 0; i < in->num_ports; i++) {
-        if (s->port_role[in->ports[i]] != CXL_PBR_PORT_FABRIC) {
+        if (s->port_role[in->ports[i]] != CXL_PBR_PORT_FABRIC &&
+            s->port_role[in->ports[i]] != CXL_PBR_PORT_GFD_DSP) {
             return CXL_MBOX_INVALID_INPUT;
         }
     }
