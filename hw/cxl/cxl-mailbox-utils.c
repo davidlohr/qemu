@@ -129,6 +129,8 @@ enum {
     GFD_COMPONENT_MGMT = 0x49,
         #define IDENTIFY_GFD                0x0
         #define GET_GFD_STATUS              0x1
+        #define GET_GFD_DC_REGION_CONFIG    0x2
+        #define SET_GFD_DC_REGION_CONFIG    0x3
         #define GET_GFD_DMP_CONFIG          0x5
         #define SET_GFD_DMP_CONFIG          0x6
     PHYSICAL_SWITCH = 0x51,
@@ -7218,6 +7220,191 @@ static bool cxl_gfd_range_in_use(const CXLGFD *gfd, uint64_t base,
     return false;
 }
 
+/* The tags of @gfd: those of its allocations that have one */
+static uint32_t cxl_gfd_num_tags(const CXLGFD *gfd)
+{
+    static const uint8_t no_tag[0x10];
+    uint32_t i, n = 0;
+
+    for (i = 0; i < gfd->max_extents; i++) {
+        if (gfd->alloc[i].valid &&
+            memcmp(gfd->alloc[i].tag, no_tag, sizeof(no_tag))) {
+            n++;
+        }
+    }
+
+    return n;
+}
+
+/* Whether capacity is assigned in region @region of @gfd */
+static bool cxl_gfd_region_in_use(const CXLGFD *gfd, int region)
+{
+    uint32_t i;
+
+    for (i = 0; i < gfd->max_extents; i++) {
+        if (gfd->alloc[i].valid && gfd->alloc[i].region == region) {
+            return true;
+        }
+    }
+
+    return false;
+}
+
+/*
+ * CXL r4.0 Section 8.2.10.9.10.3: Get GFD DC Region Configuration (Opcode
+ * 4902h). Region Count is the "Maximum number of region configurations to
+ * return": as many are returned as there are from Starting Region Index
+ * on, and fit the response, none for a count of 0, but the extent and tag
+ * counts that follow the list. Decode Length is in units of 256 MB (see
+ * cmd_gfd_get_dmp_config()).
+ */
+static CXLRetCode cmd_gfd_get_dc_region_config(const struct cxl_cmd *cmd,
+                                               uint8_t *payload_in,
+                                               size_t len_in,
+                                               uint8_t *payload_out,
+                                               size_t *len_out, CXLCCI *cci)
+{
+    struct {
+        uint8_t rsvd[2];
+        uint8_t count;
+        uint8_t start;
+    } QEMU_PACKED *in = (void *)payload_in;
+    struct {
+        uint8_t rsvd[2];
+        uint8_t num_regions;
+        uint8_t returned;
+        CXLGFDConfigRaw regions[];
+    } QEMU_PACKED *out = (void *)payload_out;
+    struct {
+        uint32_t extents_supported;
+        uint32_t extents_available;
+        uint32_t tags_supported;
+        uint32_t tags_available;
+    } QEMU_PACKED *counts;
+    CXLGFD *gfd = CXL_GFD(cci->d);
+    uint32_t tags = cxl_gfd_num_tags(gfd);
+    int i, n;
+
+    if (in->start >= gfd->num_regions) {
+        return CXL_MBOX_INVALID_INPUT;
+    }
+    n = MIN(in->count, gfd->num_regions - in->start);
+    /* As many as fit the response, with the counts */
+    n = MIN(n, (cci->payload_max - sizeof(*out) - sizeof(*counts)) /
+               sizeof(out->regions[0]));
+
+    memset(out, 0, sizeof(*out) + n * sizeof(out->regions[0]));
+    /* As Get Dynamic Capacity Configuration reports it (Table 8-346) */
+    out->num_regions = gfd->num_regions;
+    out->returned = n;
+    for (i = 0; i < n; i++) {
+        const CXLGFDRegion *r = &gfd->region[in->start + i];
+        CXLGFDConfigRaw *e = &out->regions[i];
+
+        stq_le_p(&e->base, r->base);
+        stq_le_p(&e->decode_len, r->decode_len / CXL_GFD_CAPACITY_UNIT);
+        stq_le_p(&e->len, r->len);
+        stq_le_p(&e->blk_size, r->blk_size);
+        e->flags = cxl_gfd_region_flags(gfd, in->start + i);
+        e->sanitize = r->sanitize_on_release;
+    }
+
+    counts = (void *)&out->regions[n];
+    stl_le_p(&counts->extents_supported, gfd->max_extents);
+    stl_le_p(&counts->extents_available, gfd->max_extents - gfd->nr_extents);
+    stl_le_p(&counts->tags_supported, gfd->max_tags);
+    stl_le_p(&counts->tags_available, gfd->max_tags - MIN(tags, gfd->max_tags));
+
+    *len_out = sizeof(*out) + n * sizeof(out->regions[0]) + sizeof(*counts);
+    return CXL_MBOX_SUCCESS;
+}
+
+/*
+ * CXL r4.0 Section 8.2.10.9.10.4: Set GFD DC Region Configuration (Opcode
+ * 4903h)
+ *
+ * A region lies in one DMP: "A GFD decoder must not straddle DMP
+ * boundaries", and "The DC Region's block size is determined by the
+ * associated DMP's block size" (Section 7.7.2.3). Its base and decode
+ * length are multiples of 256 MB, its length a multiple of its block size,
+ * no more than its decode length (Table 8-347). Regions do not overlap. A
+ * decode length and a length of 0 make the region unavailable.
+ *
+ * Every region may have its Sanitize on Release changed, as Identify GFD
+ * reports. QEMU refuses to change a region with capacity assigned in it,
+ * as Invalid Input.
+ */
+static CXLRetCode cmd_gfd_set_dc_region_config(const struct cxl_cmd *cmd,
+                                               uint8_t *payload_in,
+                                               size_t len_in,
+                                               uint8_t *payload_out,
+                                               size_t *len_out, CXLCCI *cci)
+{
+    struct {
+        uint8_t region;
+        uint8_t rsvd1[3];
+        uint64_t blk_size;
+        uint8_t sanitize;
+        uint8_t rsvd2[3];
+        uint64_t base;
+        uint64_t decode_len;
+        uint64_t len;
+    } QEMU_PACKED *in = (void *)payload_in;
+    QEMU_BUILD_BUG_ON(sizeof(*in) != 0x28);
+    CXLGFD *gfd = CXL_GFD(cci->d);
+    CXLGFDRegion r = {
+        .base = ldq_le_p(&in->base),
+        .decode_len = cxl_gfd_decode_len(ldq_le_p(&in->decode_len)),
+        .len = ldq_le_p(&in->len),
+        .blk_size = ldq_le_p(&in->blk_size),
+        .sanitize_on_release = in->sanitize & BIT(0),
+    };
+    CXLGFDRegion old;
+    int i, dmp;
+
+    if (in->region >= gfd->num_regions ||
+        cxl_gfd_region_in_use(gfd, in->region)) {
+        return CXL_MBOX_INVALID_INPUT;
+    }
+
+    if (!ldq_le_p(&in->decode_len) && !r.len) {
+        /* Unavailable for Dynamic Capacity */
+        r.base = 0;
+        r.blk_size = 0;
+        gfd->region[in->region] = r;
+        *len_out = 0;
+        return CXL_MBOX_SUCCESS;
+    }
+
+    if (!r.decode_len || !r.len || r.len > r.decode_len ||
+        r.base + r.decode_len < r.base ||
+        !QEMU_IS_ALIGNED(r.base, CXL_GFD_CAPACITY_UNIT) ||
+        !is_power_of_2(r.blk_size) ||
+        !QEMU_IS_ALIGNED(r.base, r.blk_size) ||
+        !QEMU_IS_ALIGNED(r.len, r.blk_size)) {
+        return CXL_MBOX_INVALID_INPUT;
+    }
+    for (i = 0; i < gfd->num_regions; i++) {
+        if (i != in->region &&
+            cxl_gfd_ranges_overlap(r.base, r.decode_len,
+                                   gfd->region[i].base,
+                                   gfd->region[i].decode_len)) {
+            return CXL_MBOX_INVALID_INPUT;
+        }
+    }
+
+    old = gfd->region[in->region];
+    gfd->region[in->region] = r;
+    dmp = cxl_gfd_region_dmp(gfd, in->region);
+    if (dmp < 0 || r.blk_size != gfd->dmp[dmp].blk_size) {
+        gfd->region[in->region] = old;
+        return CXL_MBOX_INVALID_INPUT;
+    }
+
+    *len_out = 0;
+    return CXL_MBOX_SUCCESS;
+}
+
 /*
  * CXL r4.0 Section 8.2.10.9.10.6: Get GFD DMP Configuration (Opcode 4905h).
  * DMP Count is the "Maximum number of DMP configurations to return": as
@@ -7643,6 +7830,12 @@ static const struct cxl_cmd cxl_cmd_set_gfd_fm[256][256] = {
                                            cmd_gfd_identify, 0, 0 },
     [GFD_COMPONENT_MGMT][GET_GFD_STATUS] = { "GFD_GET_GFD_STATUS",
                                              cmd_gfd_get_status, 0, 0 },
+    [GFD_COMPONENT_MGMT][GET_GFD_DC_REGION_CONFIG] = {
+        "GFD_GET_GFD_DC_REGION_CONFIG", cmd_gfd_get_dc_region_config, 4, 0 },
+    [GFD_COMPONENT_MGMT][SET_GFD_DC_REGION_CONFIG] = {
+        "GFD_SET_GFD_DC_REGION_CONFIG", cmd_gfd_set_dc_region_config, 0x28,
+        CXL_MBOX_CONFIG_CHANGE_COLD_RESET | CXL_MBOX_IMMEDIATE_CONFIG_CHANGE |
+        CXL_MBOX_IMMEDIATE_DATA_CHANGE },
     [GFD_COMPONENT_MGMT][GET_GFD_DMP_CONFIG] = { "GFD_GET_GFD_DMP_CONFIG",
                                                  cmd_gfd_get_dmp_config, 4,
                                                  0 },
