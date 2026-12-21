@@ -15,6 +15,7 @@
 #include "hw/pci/msix.h"
 #include "hw/cxl/cxl.h"
 #include "hw/cxl/cxl_events.h"
+#include "hw/cxl/cxl_gfd.h"
 #include "hw/cxl/cxl_mailbox.h"
 #include "hw/cxl/cxl_pbr.h"
 #include "hw/cxl/cxl_port.h"
@@ -582,10 +583,12 @@ QEMU_BUILD_BUG_ON(sizeof(CXLIdentifyOut) != 18);
 /* Component Type, Table 8-216 */
 #define CXL_IDENTIFY_SWITCH     0x0
 #define CXL_IDENTIFY_TYPE3      0x3
+#define CXL_IDENTIFY_GFD        0x4
 
 /*
  * Fill in the Identify response on @cci. A PBR switch, hosting a CCI that
- * is no PCI function, has PCIe IDs of its own.
+ * is no PCI function, and a GFD, which has none, have PCIe IDs of their
+ * own.
  */
 static void cxl_cci_fill_identify(CXLCCI *cci, CXLIdentifyOut *out)
 {
@@ -599,6 +602,13 @@ static void cxl_cci_fill_identify(CXLCCI *cci, CXLIdentifyOut *out)
         stw_le_p(&out->pcie_subsys_id, s->ssid);
         stq_le_p(&out->sn, s->sn);
         out->component_type = CXL_IDENTIFY_SWITCH;
+    } else if (object_dynamic_cast(OBJECT(cci->d), TYPE_CXL_GFD)) {
+        CXLGFD *gfd = CXL_GFD(cci->d);
+
+        stw_le_p(&out->pcie_vid, gfd->vid);
+        stw_le_p(&out->pcie_did, gfd->did);
+        stq_le_p(&out->sn, gfd->sn);
+        out->component_type = CXL_IDENTIFY_GFD;
     } else if (object_dynamic_cast(OBJECT(cci->d), TYPE_CXL_USP)) {
         PCIDeviceClass *class = PCI_DEVICE_GET_CLASS(cci->d);
 
@@ -7051,6 +7061,31 @@ static const struct cxl_cmd cxl_cmd_set_pbr_switch_vcs[256][256] = {
         cmd_virtual_switch_get_info, ~0, 0 },
 };
 
+/*
+ * The FM Interface of a GFD, the CCI that FMs reach over its PBR link with
+ * Fabric Crawl Out: the Generic Component commands that CXL r4.0 Table
+ * 8-215 makes mandatory there (MGFD), but for Read CDAT and those of the
+ * Events Command Set, which the GFD has no use for yet. Timestamp is
+ * optional there, and not provided.
+ */
+static const struct cxl_cmd cxl_cmd_set_gfd_fm[256][256] = {
+    [INFOSTAT][IS_IDENTIFY] = { "IDENTIFY", cmd_infostat_identify, 0, 0 },
+    [INFOSTAT][BACKGROUND_OPERATION_STATUS] = { "BACKGROUND_OPERATION_STATUS",
+        cmd_infostat_bg_op_sts, 0, 0 },
+    [INFOSTAT][GET_RESPONSE_MSG_LIMIT] = { "GET_RESPONSE_MSG_LIMIT",
+                                           cmd_get_response_msg_limit, 0, 0 },
+    [INFOSTAT][SET_RESPONSE_MSG_LIMIT] = { "SET_RESPONSE_MSG_LIMIT",
+                                           cmd_set_response_msg_limit, 1, 0 },
+    [LOGS][GET_SUPPORTED] = { "LOGS_GET_SUPPORTED", cmd_logs_get_supported, 0,
+                              0 },
+    [LOGS][GET_LOG] = { "LOGS_GET_LOG", cmd_logs_get_log, 0x18, 0 },
+    [PBR_COMPONENT][IDENTIFY_PBR_COMPONENT] = {
+        "PBR_COMPONENT_IDENTIFY_PBR_COMPONENT", cmd_pbr_identify_component,
+        0, 0 },
+    [PBR_COMPONENT][CLAIM_OWNERSHIP] = { "PBR_COMPONENT_CLAIM_OWNERSHIP",
+                                         cmd_pbr_claim_ownership, 0x15, 0 },
+};
+
 static const struct cxl_cmd cxl_cmd_set_fm_dcd[256][256] = {
     [FMAPI_DCD_MGMT][GET_DCD_INFO] = { "GET_DCD_INFO",
         cmd_fm_get_dcd_info, 0, 0 },
@@ -7365,6 +7400,19 @@ void cxl_initialize_pbr_switch_fm_cci(CXLCCI *cci, DeviceState *d,
     if (pbr->num_rgts) {
         cxl_copy_cci_commands(cci, cxl_cmd_set_pbr_switch_rgt);
     }
+    cci->d = d;
+    cci->intf = d;
+    cxl_init_cci(cci, payload_max);
+}
+
+/*
+ * The FM Interface of the GFD @d, the CCI that FMs reach over its PBR link
+ * (CXL r4.0 Section 7.7.11.6), hosted by the GFD
+ */
+void cxl_initialize_gfd_fm_cci(CXLCCI *cci, DeviceState *d,
+                               size_t payload_max)
+{
+    cxl_copy_cci_commands(cci, cxl_cmd_set_gfd_fm);
     cci->d = d;
     cci->intf = d;
     cxl_init_cci(cci, payload_max);
