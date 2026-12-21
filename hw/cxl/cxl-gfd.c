@@ -242,6 +242,23 @@ static void cxl_gfd_reset_alert_config(CXLGFD *gfd)
 }
 
 /*
+ * The QoS controls of a GFD after a reset, the defaults of CXL r4.0 Table
+ * 8-379, and no QoS Limit Fraction, its default (Table 8-382)
+ */
+static void cxl_gfd_reset_qos(CXLGFD *gfd)
+{
+    gfd->qos_ctl = (CXLGFDQoSControl) {
+        .telemetry_ctl = 0,
+        .egress_moderate_pct = 10,
+        .egress_severe_pct = 25,
+        .sample_interval = 8,
+        .req_cmp_basis = { 0 },
+        .completion_interval = 64,
+    };
+    memset(gfd->qos_limit, 0, sizeof(gfd->qos_limit));
+}
+
+/*
  * Check the properties that size the Dynamic Capacity of @gfd, named
  * @name, against CXL r4.0 Table 8-353 and Section 7.7.2.3, and against the
  * default layout of its regions (see cxl_gfd_reset_dc())
@@ -322,6 +339,7 @@ static void cxl_gfd_realize(DeviceState *dev, Error **errp)
     gfd->alloc = g_new0(CXLGFDAlloc, gfd->max_extents);
     cxl_gfd_reset_dc(gfd);
     cxl_gfd_reset_alert_config(gfd);
+    cxl_gfd_reset_qos(gfd);
 
     gfd->cdat.build_cdat_table = cxl_gfd_build_cdat_table;
     gfd->cdat.free_cdat_table = cxl_gfd_free_cdat_table;
@@ -375,6 +393,7 @@ static void cxl_gfd_reset_hold(Object *obj, ResetType type)
         cxl_gfd_update_cdat(gfd);
     }
     cxl_gfd_reset_alert_config(gfd);
+    cxl_gfd_reset_qos(gfd);
     /* Set Response Message Limit lasts until reset */
     gfd->fm_cci.payload_max = CXL_PBR_FM_CCI_PAYLOAD_MAX;
 }
@@ -659,6 +678,22 @@ static const VMStateDescription vmstate_cxl_gfd_health = {
     },
 };
 
+static const VMStateDescription vmstate_cxl_gfd_qos = {
+    .name = TYPE_CXL_GFD "/qos",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .fields = (const VMStateField[]) {
+        VMSTATE_UINT8(qos_ctl.telemetry_ctl, CXLGFD),
+        VMSTATE_UINT8(qos_ctl.egress_moderate_pct, CXLGFD),
+        VMSTATE_UINT8(qos_ctl.egress_severe_pct, CXLGFD),
+        VMSTATE_UINT8(qos_ctl.sample_interval, CXLGFD),
+        VMSTATE_UINT8_ARRAY(qos_ctl.req_cmp_basis, CXLGFD, 2),
+        VMSTATE_UINT8(qos_ctl.completion_interval, CXLGFD),
+        VMSTATE_UINT8_ARRAY(qos_limit, CXLGFD, CXL_GFD_SAT_ENTRIES),
+        VMSTATE_END_OF_LIST()
+    },
+};
+
 static const VMStateDescription vmstate_cxl_gfd = {
     .name = TYPE_CXL_GFD,
     .version_id = 1,
@@ -672,6 +707,7 @@ static const VMStateDescription vmstate_cxl_gfd = {
         &vmstate_cxl_gfd_fm_cci,
         &vmstate_cxl_gfd_dc,
         &vmstate_cxl_gfd_health,
+        &vmstate_cxl_gfd_qos,
         NULL
     },
 };

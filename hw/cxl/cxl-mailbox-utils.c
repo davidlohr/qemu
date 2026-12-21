@@ -141,6 +141,11 @@ enum {
         #define GFD_DC_LIST_TAGS            0xB
         #define GET_GFD_SAT_ENTRY           0xC
         #define SET_GFD_SAT_ENTRY           0xD
+        #define GET_GFD_QOS_CONTROL         0xE
+        #define SET_GFD_QOS_CONTROL         0xF
+        #define GET_GFD_QOS_STATUS          0x10
+        #define GET_GFD_QOS_BW_LIMIT        0x11
+        #define SET_GFD_QOS_BW_LIMIT        0x12
     PHYSICAL_SWITCH = 0x51,
         #define IDENTIFY_SWITCH_DEVICE      0x0
         #define GET_PHYSICAL_PORT_STATE     0x1
@@ -7097,6 +7102,12 @@ static CXLRetCode cmd_gfd_identify(const struct cxl_cmd *cmd,
     memset(out, 0, sizeof(*out));
     out->num_dmps = gfd->num_dmps;
     out->num_regions = gfd->num_regions;
+    /*
+     * Egress Port Congestion, which makes Get GFD QoS Status mandatory, and
+     * Temporary Throughput Reduction: their controls are kept, and do
+     * nothing
+     */
+    out->qos_caps = BIT(0) | BIT(1);
     stw_le_p(&out->num_grpids, gfd->num_grpids);
     /*
      * Free, Contiguous and Prescriptive. Enable Shared Access has no bit:
@@ -8713,6 +8724,163 @@ static CXLRetCode cmd_gfd_set_sat_entry(const struct cxl_cmd *cmd,
     return CXL_MBOX_SUCCESS;
 }
 
+/*
+ * CXL r4.0 Section 8.2.10.9.10.15: Get GFD QoS Control (Opcode 490Eh). The
+ * controls of the QoS Telemetry of a GFD (Section 3.3.4) are kept, but no
+ * traffic is modeled for them to act on.
+ */
+static CXLRetCode cmd_gfd_get_qos_control(const struct cxl_cmd *cmd,
+                                          uint8_t *payload_in,
+                                          size_t len_in,
+                                          uint8_t *payload_out,
+                                          size_t *len_out, CXLCCI *cci)
+{
+    CXLGFD *gfd = CXL_GFD(cci->d);
+
+    memcpy(payload_out, &gfd->qos_ctl, sizeof(gfd->qos_ctl));
+    *len_out = sizeof(gfd->qos_ctl);
+    return CXL_MBOX_SUCCESS;
+}
+
+/*
+ * CXL r4.0 Section 8.2.10.9.10.16: Set GFD QoS Control (Opcode 490Fh),
+ * Table 8-379: a parameter "outside their valid range" is Invalid Input.
+ * The response has the resulting parameters.
+ */
+static CXLRetCode cmd_gfd_set_qos_control(const struct cxl_cmd *cmd,
+                                          uint8_t *payload_in,
+                                          size_t len_in,
+                                          uint8_t *payload_out,
+                                          size_t *len_out, CXLCCI *cci)
+{
+    CXLGFDQoSControl *in = (void *)payload_in;
+    CXLGFD *gfd = CXL_GFD(cci->d);
+
+    if (in->egress_moderate_pct < 1 || in->egress_moderate_pct > 100 ||
+        in->egress_severe_pct < 1 || in->egress_severe_pct > 100 ||
+        in->sample_interval > 15) {
+        return CXL_MBOX_INVALID_INPUT;
+    }
+
+    gfd->qos_ctl = *in;
+    /* Bits 7:2 of QoS Telemetry Control are reserved */
+    gfd->qos_ctl.telemetry_ctl &= BIT(0) | BIT(1);
+    memcpy(payload_out, &gfd->qos_ctl, sizeof(gfd->qos_ctl));
+    *len_out = sizeof(gfd->qos_ctl);
+    return CXL_MBOX_SUCCESS;
+}
+
+/*
+ * CXL r4.0 Section 8.2.10.9.10.17: Get GFD QoS Status (Opcode 4910h): no
+ * traffic, so no congestion
+ */
+static CXLRetCode cmd_gfd_get_qos_status(const struct cxl_cmd *cmd,
+                                         uint8_t *payload_in, size_t len_in,
+                                         uint8_t *payload_out,
+                                         size_t *len_out, CXLCCI *cci)
+{
+    /* Backpressure Average Percentage */
+    payload_out[0] = 0;
+    *len_out = 1;
+    return CXL_MBOX_SUCCESS;
+}
+
+/*
+ * The QoS BW Limit payload of CXL r4.0 Tables 8-382 and 8-383: the QoS
+ * Limit Fraction of Number of RPIDs RPIDs, from Start RPID on
+ */
+typedef struct CXLGFDQoSBWLimit {
+    uint16_t num_rpids;
+    uint16_t start_rpid;
+    uint8_t limit[];
+} QEMU_PACKED CXLGFDQoSBWLimit;
+
+/* Bits 11:0 of Start RPID (Tables 8-381 to 8-383) */
+#define CXL_GFD_QOS_RPID_MASK       0xfff
+
+/*
+ * Check the RPIDs that the QoS BW Limit request @in names: at least one
+ * ("This field shall have a minimum value of 1"), all of them RPIDs.
+ * Returns the first in *@start, and how many there are in *@n.
+ */
+static CXLRetCode cxl_gfd_qos_rpids(const CXLGFDQoSBWLimit *in,
+                                    uint16_t *start, uint16_t *n)
+{
+    *start = lduw_le_p(&in->start_rpid) & CXL_GFD_QOS_RPID_MASK;
+    *n = lduw_le_p(&in->num_rpids);
+    if (!*n || *n > CXL_GFD_SAT_ENTRIES - *start) {
+        return CXL_MBOX_INVALID_INPUT;
+    }
+
+    return CXL_MBOX_SUCCESS;
+}
+
+/*
+ * CXL r4.0 Section 8.2.10.9.10.18: Get GFD QoS BW Limit (Opcode 4911h).
+ * The response has as many RPIDs as fit it, and says how many.
+ */
+static CXLRetCode cmd_gfd_get_qos_bw_limit(const struct cxl_cmd *cmd,
+                                           uint8_t *payload_in,
+                                           size_t len_in,
+                                           uint8_t *payload_out,
+                                           size_t *len_out, CXLCCI *cci)
+{
+    CXLGFDQoSBWLimit *in = (void *)payload_in;
+    CXLGFDQoSBWLimit *out = (void *)payload_out;
+    CXLGFD *gfd = CXL_GFD(cci->d);
+    uint16_t start, n;
+    CXLRetCode ret;
+
+    ret = cxl_gfd_qos_rpids(in, &start, &n);
+    if (ret != CXL_MBOX_SUCCESS) {
+        return ret;
+    }
+    n = MIN(n, cci->payload_max - sizeof(*out));
+
+    stw_le_p(&out->num_rpids, n);
+    stw_le_p(&out->start_rpid, start);
+    memcpy(out->limit, &gfd->qos_limit[start], n);
+    *len_out = sizeof(*out) + n;
+    return CXL_MBOX_SUCCESS;
+}
+
+/*
+ * CXL r4.0 Section 8.2.10.9.10.19: Set GFD QoS BW Limit (Opcode 4912h).
+ * Every QoS Limit Fraction is valid, 0 to 255, so the limits are set for
+ * all the RPIDs, or none. The response has the resulting limits.
+ */
+static CXLRetCode cmd_gfd_set_qos_bw_limit(const struct cxl_cmd *cmd,
+                                           uint8_t *payload_in,
+                                           size_t len_in,
+                                           uint8_t *payload_out,
+                                           size_t *len_out, CXLCCI *cci)
+{
+    CXLGFDQoSBWLimit *in = (void *)payload_in;
+    CXLGFDQoSBWLimit *out = (void *)payload_out;
+    CXLGFD *gfd = CXL_GFD(cci->d);
+    uint16_t start, n;
+    CXLRetCode ret;
+
+    if (len_in < sizeof(*in)) {
+        return CXL_MBOX_INVALID_PAYLOAD_LENGTH;
+    }
+    ret = cxl_gfd_qos_rpids(in, &start, &n);
+    if (ret != CXL_MBOX_SUCCESS) {
+        return ret;
+    }
+    if (len_in != sizeof(*in) + n) {
+        return CXL_MBOX_INVALID_PAYLOAD_LENGTH;
+    }
+
+    memcpy(&gfd->qos_limit[start], in->limit, n);
+    /* The request is no longer than the response may be */
+    memmove(out->limit, &gfd->qos_limit[start], n);
+    stw_le_p(&out->num_rpids, n);
+    stw_le_p(&out->start_rpid, start);
+    *len_out = sizeof(*out) + n;
+    return CXL_MBOX_SUCCESS;
+}
+
 static const struct cxl_cmd cxl_cmd_set[256][256] = {
     [INFOSTAT][BACKGROUND_OPERATION_ABORT] = { "BACKGROUND_OPERATION_ABORT",
         cmd_infostat_bg_op_abort, 0, 0 },
@@ -9007,6 +9175,20 @@ static const struct cxl_cmd cxl_cmd_set_gfd_fm[256][256] = {
                                                 cmd_gfd_get_sat_entry, 6, 0 },
     [GFD_COMPONENT_MGMT][SET_GFD_SAT_ENTRY] = { "GFD_SET_GFD_SAT_ENTRY",
         cmd_gfd_set_sat_entry, ~0, CXL_MBOX_IMMEDIATE_CONFIG_CHANGE },
+    [GFD_COMPONENT_MGMT][GET_GFD_QOS_CONTROL] = { "GFD_GET_GFD_QOS_CONTROL",
+                                                  cmd_gfd_get_qos_control, 0,
+                                                  0 },
+    [GFD_COMPONENT_MGMT][SET_GFD_QOS_CONTROL] = { "GFD_SET_GFD_QOS_CONTROL",
+        cmd_gfd_set_qos_control, 7, CXL_MBOX_IMMEDIATE_POLICY_CHANGE },
+    [GFD_COMPONENT_MGMT][GET_GFD_QOS_STATUS] = { "GFD_GET_GFD_QOS_STATUS",
+                                                 cmd_gfd_get_qos_status, 0,
+                                                 0 },
+    [GFD_COMPONENT_MGMT][GET_GFD_QOS_BW_LIMIT] = {
+        "GFD_GET_GFD_QOS_BW_LIMIT", cmd_gfd_get_qos_bw_limit, 4, 0 },
+    [GFD_COMPONENT_MGMT][SET_GFD_QOS_BW_LIMIT] = {
+        "GFD_SET_GFD_QOS_BW_LIMIT", cmd_gfd_set_qos_bw_limit, ~0,
+        CXL_MBOX_CONFIG_CHANGE_COLD_RESET | CXL_MBOX_IMMEDIATE_CONFIG_CHANGE |
+        CXL_MBOX_IMMEDIATE_DATA_CHANGE },
 };
 
 static const struct cxl_cmd cxl_cmd_set_fm_dcd[256][256] = {

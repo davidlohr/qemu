@@ -102,6 +102,20 @@ typedef struct CXLGFDAlloc {
 } CXLGFDAlloc;
 
 /*
+ * The QoS controls of a GFD (CXL r4.0 Table 8-379), as Get and Set GFD QoS
+ * Control carry them. Nothing uses ReqCmpBasis, which is kept as the
+ * little-endian bytes of its 16-bit value, so the structure is all bytes.
+ */
+typedef struct CXLGFDQoSControl {
+    uint8_t telemetry_ctl;
+    uint8_t egress_moderate_pct;
+    uint8_t egress_severe_pct;
+    uint8_t sample_interval;
+    uint8_t req_cmp_basis[2];
+    uint8_t completion_interval;
+} QEMU_PACKED CXLGFDQoSControl;
+
+/*
  * A G-FAM device, a cxl-pbr-component (CXL r4.0 Section 7.7.2). It is
  * connected over a PBR link, a GFD link, to a downstream port of a PBR
  * switch (Section 7.7.5), and has no PCIe function (Section 7.7.11.6), so
@@ -175,6 +189,13 @@ struct CXLGFD {
      * Memory Groups it has access to, a bit for each GrpID
      */
     uint32_t sat[CXL_GFD_SAT_ENTRIES];
+
+    /*
+     * The QoS controls, and the QoS Limit Fraction of each RPID (CXL r4.0
+     * Section 3.3.4.3.7)
+     */
+    CXLGFDQoSControl qos_ctl;
+    uint8_t qos_limit[CXL_GFD_SAT_ENTRIES];
 
     /*
      * Set with Set Alert Configuration (CXL r4.0 Section 8.2.10.9.3.3).
