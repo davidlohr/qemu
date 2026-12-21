@@ -224,6 +224,22 @@ static void cxl_gfd_free_cdat_table(CDATSubHeader **cdat_table, int num,
 }
 
 /*
+ * The alert configuration of a GFD after a reset: the thresholds that QEMU
+ * gives a Type 3 device (hw/mem/cxl_type3.c), no warning enabled
+ */
+static void cxl_gfd_reset_alert_config(CXLGFD *gfd)
+{
+    gfd->alert_config = (CXLAlertConfig) {
+        .life_used_crit_alert_thresh = 75,
+        .life_used_warn_thresh = 40,
+        .over_temp_crit_alert_thresh = 35,
+        .under_temp_crit_alert_thresh = 10,
+        .over_temp_warn_thresh = 25,
+        .under_temp_warn_thresh = 20,
+    };
+}
+
+/*
  * Check the properties that size the Dynamic Capacity of @gfd, named
  * @name, against CXL r4.0 Table 8-353 and Section 7.7.2.3, and against the
  * default layout of its regions (see cxl_gfd_reset_dc())
@@ -303,6 +319,7 @@ static void cxl_gfd_realize(DeviceState *dev, Error **errp)
     gfd->ext = g_new0(CXLGFDExtent, gfd->max_extents);
     gfd->alloc = g_new0(CXLGFDAlloc, gfd->max_extents);
     cxl_gfd_reset_dc(gfd);
+    cxl_gfd_reset_alert_config(gfd);
 
     gfd->cdat.build_cdat_table = cxl_gfd_build_cdat_table;
     gfd->cdat.free_cdat_table = cxl_gfd_free_cdat_table;
@@ -355,6 +372,7 @@ static void cxl_gfd_reset_hold(Object *obj, ResetType type)
     if (memcmp(dmp, gfd->dmp, sizeof(dmp))) {
         cxl_gfd_update_cdat(gfd);
     }
+    cxl_gfd_reset_alert_config(gfd);
     /* Set Response Message Limit lasts until reset */
     gfd->fm_cci.payload_max = CXL_PBR_FM_CCI_PAYLOAD_MAX;
 }
@@ -598,6 +616,40 @@ static const VMStateDescription vmstate_cxl_gfd_dc = {
     },
 };
 
+/* VMSTATE_UINT16 accesses the 16-bit fields of the packed CXLAlertConfig */
+QEMU_BUILD_BUG_ON(offsetof(CXLGFD, alert_config) % 2 ||
+                  offsetof(CXLAlertConfig, over_temp_crit_alert_thresh) % 2);
+
+static const VMStateDescription vmstate_cxl_alert_config = {
+    .name = TYPE_CXL_GFD "/alert-config",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .fields = (const VMStateField[]) {
+        VMSTATE_UINT8(valid_alerts, CXLAlertConfig),
+        VMSTATE_UINT8(enable_alerts, CXLAlertConfig),
+        VMSTATE_UINT8(life_used_crit_alert_thresh, CXLAlertConfig),
+        VMSTATE_UINT8(life_used_warn_thresh, CXLAlertConfig),
+        VMSTATE_UINT16(over_temp_crit_alert_thresh, CXLAlertConfig),
+        VMSTATE_UINT16(under_temp_crit_alert_thresh, CXLAlertConfig),
+        VMSTATE_UINT16(over_temp_warn_thresh, CXLAlertConfig),
+        VMSTATE_UINT16(under_temp_warn_thresh, CXLAlertConfig),
+        VMSTATE_UINT16(cor_vmem_err_warn_thresh, CXLAlertConfig),
+        VMSTATE_UINT16(cor_pmem_err_warn_thresh, CXLAlertConfig),
+        VMSTATE_END_OF_LIST()
+    },
+};
+
+static const VMStateDescription vmstate_cxl_gfd_health = {
+    .name = TYPE_CXL_GFD "/health",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .fields = (const VMStateField[]) {
+        VMSTATE_STRUCT(alert_config, CXLGFD, 1, vmstate_cxl_alert_config,
+                       CXLAlertConfig),
+        VMSTATE_END_OF_LIST()
+    },
+};
+
 static const VMStateDescription vmstate_cxl_gfd = {
     .name = TYPE_CXL_GFD,
     .version_id = 1,
@@ -610,6 +662,7 @@ static const VMStateDescription vmstate_cxl_gfd = {
     .subsections = (const VMStateDescription * const []) {
         &vmstate_cxl_gfd_fm_cci,
         &vmstate_cxl_gfd_dc,
+        &vmstate_cxl_gfd_health,
         NULL
     },
 };

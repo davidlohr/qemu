@@ -32,6 +32,12 @@
  */
 #define CXL_GFD_CAPACITY_UNIT   (256 * MiB)
 
+/*
+ * The records each event log of a GFD holds (CXL r4.0 Table 8-309): "The
+ * device shall support 1 or more events in each Event Log"
+ */
+#define CXL_GFD_EVENT_LOG_SIZE  1
+
 /* The most extents and tags a GFD may be given with its properties */
 #define CXL_GFD_MAX_EXTENTS     1024
 
@@ -157,6 +163,13 @@ struct CXLGFD {
     CXLGFDAlloc *alloc;
     uint32_t grp_gen[CXL_GFD_MAX_GRPIDS];
     uint32_t tags_gen;
+
+    /*
+     * Set with Set Alert Configuration (CXL r4.0 Section 8.2.10.9.3.3).
+     * CXLAlertConfig is packed: aligned, its 16-bit fields are, as the
+     * vmsd accesses them.
+     */
+    CXLAlertConfig alert_config QEMU_ALIGNED(2);
 };
 
 uint8_t cxl_gfd_dmp_flags(const CXLGFD *gfd, int dmp);

@@ -105,6 +105,7 @@ enum {
         #define GET_LSA       0x2
         #define SET_LSA       0x3
     HEALTH_INFO_ALERTS = 0x42,
+        #define GET_HEALTH_INFO 0x0
         #define GET_ALERT_CONFIG 0x1
         #define SET_ALERT_CONFIG 0x2
     SANITIZE    = 0x44,
@@ -4848,6 +4849,20 @@ static CXLRetCode cmd_ccls_set_lsa(const struct cxl_cmd *cmd,
     return CXL_MBOX_SUCCESS;
 }
 
+/*
+ * The alert configuration of the memory device that hosts @cci: a Type 3
+ * device, or a GFD, whose FM Interface has the Health Information and
+ * Alerts commands (CXL r4.0 Table 8-308)
+ */
+static CXLAlertConfig *cxl_cci_alert_config(CXLCCI *cci)
+{
+    if (object_dynamic_cast(OBJECT(cci->d), TYPE_CXL_GFD)) {
+        return &CXL_GFD(cci->d)->alert_config;
+    }
+
+    return &CXL_TYPE3(cci->d)->alert_config;
+}
+
 /* CXL r3.2 Section 8.2.10.9.3.2 Get Alert Configuration (Opcode 4201h) */
 static CXLRetCode cmd_get_alert_config(const struct cxl_cmd *cmd,
                                        uint8_t *payload_in,
@@ -4856,11 +4871,11 @@ static CXLRetCode cmd_get_alert_config(const struct cxl_cmd *cmd,
                                        size_t *len_out,
                                        CXLCCI *cci)
 {
-    CXLType3Dev *ct3d = CXL_TYPE3(cci->d);
+    CXLAlertConfig *alert_config = cxl_cci_alert_config(cci);
     CXLAlertConfig *out = (CXLAlertConfig *)payload_out;
 
-    memcpy(out, &ct3d->alert_config, sizeof(ct3d->alert_config));
-    *len_out = sizeof(ct3d->alert_config);
+    memcpy(out, alert_config, sizeof(*alert_config));
+    *len_out = sizeof(*alert_config);
 
     return CXL_MBOX_SUCCESS;
 }
@@ -4873,8 +4888,7 @@ static CXLRetCode cmd_set_alert_config(const struct cxl_cmd *cmd,
                                        size_t *len_out,
                                        CXLCCI *cci)
 {
-    CXLType3Dev *ct3d = CXL_TYPE3(cci->d);
-    CXLAlertConfig *alert_config = &ct3d->alert_config;
+    CXLAlertConfig *alert_config = cxl_cci_alert_config(cci);
     struct {
         uint8_t valid_alert_actions;
         uint8_t enable_alert_actions;
@@ -6959,6 +6973,82 @@ static CXLRetCode cmd_fm_initiate_dc_release(const struct cxl_cmd *cmd,
 }
 
 /*
+ * CXL r4.0 Section 8.2.10.9.1.1: Identify Memory Device (Opcode 4000h) on
+ * a GFD, which "has no legacy static capacity" (Section 7.7.2.3), so no
+ * capacity is reported here, nor partitions, nor an LSA. The poison
+ * commands are not provided. Its event logs hold one record each.
+ */
+static CXLRetCode cmd_gfd_identify_memory_device(const struct cxl_cmd *cmd,
+                                                 uint8_t *payload_in,
+                                                 size_t len_in,
+                                                 uint8_t *payload_out,
+                                                 size_t *len_out,
+                                                 CXLCCI *cci)
+{
+    struct {
+        char fw_revision[0x10];
+        uint64_t total_capacity;
+        uint64_t volatile_capacity;
+        uint64_t persistent_capacity;
+        uint64_t partition_align;
+        uint16_t info_event_log_size;
+        uint16_t warning_event_log_size;
+        uint16_t failure_event_log_size;
+        uint16_t fatal_event_log_size;
+        uint32_t lsa_size;
+        uint8_t poison_list_max_mer[3];
+        uint16_t inject_poison_limit;
+        uint8_t poison_caps;
+        uint8_t qos_telemetry_caps;
+        uint16_t dc_event_log_size;
+    } QEMU_PACKED *id = (void *)payload_out;
+    QEMU_BUILD_BUG_ON(sizeof(*id) != 0x45);
+
+    memset(id, 0, sizeof(*id));
+    snprintf(id->fw_revision, 0x10, "BWFW VERSION %02d", 0);
+    stw_le_p(&id->info_event_log_size, CXL_GFD_EVENT_LOG_SIZE);
+    stw_le_p(&id->warning_event_log_size, CXL_GFD_EVENT_LOG_SIZE);
+    stw_le_p(&id->failure_event_log_size, CXL_GFD_EVENT_LOG_SIZE);
+    stw_le_p(&id->fatal_event_log_size, CXL_GFD_EVENT_LOG_SIZE);
+    stw_le_p(&id->dc_event_log_size, CXL_GFD_EVENT_LOG_SIZE);
+
+    *len_out = sizeof(*id);
+    return CXL_MBOX_SUCCESS;
+}
+
+/*
+ * CXL r4.0 Section 8.2.10.9.3.1: Get Health Info (Opcode 4200h) on a GFD,
+ * which is healthy: normal health and media status, 3% of its life used,
+ * at 25 degrees Celsius, and no shutdown was dirty, nor error corrected
+ */
+static CXLRetCode cmd_gfd_get_health_info(const struct cxl_cmd *cmd,
+                                          uint8_t *payload_in,
+                                          size_t len_in,
+                                          uint8_t *payload_out,
+                                          size_t *len_out,
+                                          CXLCCI *cci)
+{
+    struct {
+        uint8_t health_status;
+        uint8_t media_status;
+        uint8_t additional_status;
+        uint8_t life_used;
+        uint16_t device_temperature;
+        uint32_t dirty_shutdown_count;
+        uint32_t corrected_volatile_error_count;
+        uint32_t corrected_persistent_error_count;
+    } QEMU_PACKED *out = (void *)payload_out;
+    QEMU_BUILD_BUG_ON(sizeof(*out) != 0x12);
+
+    memset(out, 0, sizeof(*out));
+    out->life_used = 3;
+    stw_le_p(&out->device_temperature, 25);
+
+    *len_out = sizeof(*out);
+    return CXL_MBOX_SUCCESS;
+}
+
+/*
  * GFD Component Management Command Set (CXL r4.0 Section 8.2.10.9.10), on
  * the FM Interface of a GFD
  */
@@ -7295,8 +7385,10 @@ static const struct cxl_cmd cxl_cmd_set_pbr_switch_vcs[256][256] = {
  * The FM Interface of a GFD, the CCI that FMs reach over its PBR link with
  * Fabric Crawl Out: the Generic Component commands that CXL r4.0 Table
  * 8-215 makes mandatory there (MGFD), but for those of the Events Command
- * Set, which the GFD has no use for yet, and the GFD Component Management
- * commands of Table 8-308. Timestamp is optional there, and not provided.
+ * Set, which the GFD has no use for yet, and the memory device commands
+ * that Table 8-308 makes mandatory there: Identify Memory Device, those of
+ * the Health Information and Alerts Command Set, and the GFD Component
+ * Management commands. Timestamp is optional there, and not provided.
  */
 static const struct cxl_cmd cxl_cmd_set_gfd_fm[256][256] = {
     [INFOSTAT][IS_IDENTIFY] = { "IDENTIFY", cmd_infostat_identify, 0, 0 },
@@ -7316,6 +7408,16 @@ static const struct cxl_cmd cxl_cmd_set_gfd_fm[256][256] = {
                                          cmd_pbr_claim_ownership, 0x15, 0 },
     [PBR_COMPONENT][READ_CDAT] = { "PBR_COMPONENT_READ_CDAT",
                                    cmd_pbr_read_cdat, 0x14, 0 },
+    [IDENTIFY][MEMORY_DEVICE] = { "IDENTIFY_MEMORY_DEVICE",
+        cmd_gfd_identify_memory_device, 0, 0 },
+    [HEALTH_INFO_ALERTS][GET_HEALTH_INFO] = {
+        "HEALTH_INFO_ALERTS_GET_HEALTH_INFO", cmd_gfd_get_health_info, 0, 0 },
+    [HEALTH_INFO_ALERTS][GET_ALERT_CONFIG] = {
+        "HEALTH_INFO_ALERTS_GET_ALERT_CONFIG",
+        cmd_get_alert_config, 0, 0 },
+    [HEALTH_INFO_ALERTS][SET_ALERT_CONFIG] = {
+        "HEALTH_INFO_ALERTS_SET_ALERT_CONFIG",
+        cmd_set_alert_config, 12, CXL_MBOX_IMMEDIATE_POLICY_CHANGE },
     [GFD_COMPONENT_MGMT][IDENTIFY_GFD] = { "GFD_IDENTIFY_GFD",
                                            cmd_gfd_identify, 0, 0 },
     [GFD_COMPONENT_MGMT][GET_GFD_STATUS] = { "GFD_GET_GFD_STATUS",
