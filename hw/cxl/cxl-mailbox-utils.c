@@ -135,6 +135,10 @@ enum {
         #define GET_GFD_DMP_CONFIG          0x5
         #define SET_GFD_DMP_CONFIG          0x6
         #define GFD_DC_ADD                  0x7
+        #define GFD_DC_RELEASE              0x8
+        #define GFD_DC_ADD_REFERENCE        0x9
+        #define GFD_DC_REMOVE_REFERENCE     0xA
+        #define GFD_DC_LIST_TAGS            0xB
     PHYSICAL_SWITCH = 0x51,
         #define IDENTIFY_SWITCH_DEVICE      0x0
         #define GET_PHYSICAL_PORT_STATE     0x1
@@ -7959,7 +7963,38 @@ static CXLRetCode cxl_gfd_prescribe(const CXLGFD *gfd, CXLGFDExtents *e,
 #define CXL_GFD_ADD_FREE            0x0
 #define CXL_GFD_ADD_CONTIGUOUS      0x1
 #define CXL_GFD_ADD_PRESCRIPTIVE    0x2
+#define CXL_GFD_ADD_SHARED_ACCESS   0x3
 #define CXL_GFD_ADD_POLICY_MASK     0xf
+
+/*
+ * Enable Shared Access, for GFD Dynamic Capacity Add: let Memory Group
+ * @grpid of @gfd access the capacity with tag @tag, through region
+ * @region, which must be Sharable. The capacity must be in a Sharable
+ * region, and not accessed by the group yet (CXL r4.0 Section
+ * 8.2.10.9.10.8). The DPAs of the capacity do not change: it is shared, in
+ * the region it is in, which may not be @region, as when capacity written
+ * in a Sharable region is shared through another, in the example of that
+ * section. There, the other region is read-only; no region is in QEMU, as
+ * a region has the attributes of its DMP (Section 8.2.10.9.10.6).
+ */
+static CXLRetCode cxl_gfd_enable_shared_access(CXLGFD *gfd, uint16_t grpid,
+                                               int region,
+                                               const uint8_t *tag)
+{
+    int a = cxl_gfd_find_tag(gfd, tag);
+
+    if (region >= gfd->num_regions || !gfd->region[region].len ||
+        !cxl_gfd_region_sharable(gfd, region) || a < 0 ||
+        !cxl_gfd_region_sharable(gfd, gfd->alloc[a].region) ||
+        gfd->alloc[a].groups & BIT(grpid)) {
+        return CXL_MBOX_INVALID_INPUT;
+    }
+
+    gfd->alloc[a].groups |= BIT(grpid);
+    gfd->grp_gen[grpid]++;
+
+    return CXL_MBOX_SUCCESS;
+}
 
 /*
  * CXL r4.0 Section 8.2.10.9.10.8: GFD Dynamic Capacity Add (Opcode 4907h)
@@ -7973,7 +8008,10 @@ static CXLRetCode cxl_gfd_prescribe(const CXLGFD *gfd, CXLGFDExtents *e,
  * - Prescriptive: the extents of the request, in one region, whose Region
  *   Number, Length and Tag are reserved for this policy. The capacity has
  *   the tag of its extents, which must all have the same: the spec does
- *   not say which, if any, it has.
+ *   not say which, if any, it has;
+ * - Enable Shared Access, for which Length is reserved: the group accesses
+ *   the capacity with the tag of the request too (see
+ *   cxl_gfd_enable_shared_access()).
  * The fields that a policy reserves are ignored. A tag of 0s is no tag:
  * capacity without one cannot be named by its tag. "Within sharable
  * regions ... this field is required" (Table 8-230), so capacity added to
@@ -8064,6 +8102,18 @@ static CXLRetCode cmd_gfd_dc_add(const struct cxl_cmd *cmd,
             ret = CXL_MBOX_RESOURCES_EXHAUSTED;
         }
         break;
+    case CXL_GFD_ADD_SHARED_ACCESS:
+        if (len_in != sizeof(*in)) {
+            return CXL_MBOX_INVALID_PAYLOAD_LENGTH;
+        }
+        ret = cxl_gfd_enable_shared_access(gfd, grpid, in->region, tag);
+        if (ret != CXL_MBOX_SUCCESS) {
+            return ret;
+        }
+        cxl_gfd_extent_list(gfd, cci, grpid, 0,
+                            ldl_le_p(&in->max_rsp_extents),
+                            (void *)payload_out, len_out);
+        return CXL_MBOX_SUCCESS;
     default:
         return CXL_MBOX_INVALID_INPUT;
     }
@@ -8092,6 +8142,437 @@ static CXLRetCode cmd_gfd_dc_add(const struct cxl_cmd *cmd,
 
     cxl_gfd_extent_list(gfd, cci, grpid, 0, ldl_le_p(&in->max_rsp_extents),
                         (void *)payload_out, len_out);
+    return CXL_MBOX_SUCCESS;
+}
+
+/*
+ * Remove the DPA range [@dpa, @dpa + @len) from the extents of @e, which
+ * may split one of them in two. False if @e is full then.
+ */
+static bool cxl_gfd_extents_remove(CXLGFDExtents *e, uint64_t dpa,
+                                   uint64_t len)
+{
+    uint64_t end = dpa + len;
+    uint32_t i = 0;
+
+    while (i < e->nr) {
+        CXLGFDExtent x = e->ext[i];
+        uint64_t x_end = x.dpa + x.len;
+
+        if (x_end <= dpa || x.dpa >= end) {
+            i++;
+            continue;
+        }
+        /* Remove it, and add back what is outside the range */
+        memmove(&e->ext[i], &e->ext[i + 1], (e->nr - i - 1) * sizeof(x));
+        e->nr--;
+        if (x.dpa < dpa && !cxl_gfd_extents_add(e, x.dpa, dpa - x.dpa,
+                                                x.alloc)) {
+            return false;
+        }
+        if (x_end > end && !cxl_gfd_extents_add(e, end, x_end - end,
+                                                x.alloc)) {
+            return false;
+        }
+    }
+
+    return true;
+}
+
+/* Remove the extents of allocation @alloc from @e */
+static void cxl_gfd_extents_remove_alloc(CXLGFDExtents *e, uint32_t alloc)
+{
+    uint32_t i, n = 0;
+
+    for (i = 0; i < e->nr; i++) {
+        if (e->ext[i].alloc != alloc) {
+            e->ext[n++] = e->ext[i];
+        }
+    }
+    e->nr = n;
+}
+
+/* The capacity of allocation @alloc in @e */
+static uint64_t cxl_gfd_extents_alloc_size(const CXLGFDExtents *e,
+                                           uint32_t alloc)
+{
+    uint64_t sum = 0;
+    uint32_t i;
+
+    for (i = 0; i < e->nr; i++) {
+        if (e->ext[i].alloc == alloc) {
+            sum += e->ext[i].len;
+        }
+    }
+
+    return sum;
+}
+
+/*
+ * Free the allocations of @gfd that no Memory Group accesses and the FM
+ * holds no reference on, and those left with no extent in @e, before @e
+ * is committed: "the tagged capacity will be sanitized (if appropriate)
+ * and freed, at which point the tag no longer exists and the capacity is
+ * available for future use" (CXL r4.0 Section 8.2.10.9.10.8). A GFD has
+ * no data to sanitize.
+ */
+static void cxl_gfd_free_allocs(CXLGFD *gfd, CXLGFDExtents *e)
+{
+    uint32_t i;
+
+    for (i = 0; i < gfd->max_extents; i++) {
+        CXLGFDAlloc *a = &gfd->alloc[i];
+
+        if (!a->valid ||
+            ((a->groups || a->fm_ref) && cxl_gfd_extents_alloc_size(e, i))) {
+            continue;
+        }
+        cxl_gfd_extents_remove_alloc(e, i);
+        if (memcmp(a->tag, cxl_gfd_no_tag, sizeof(a->tag))) {
+            gfd->tags_gen++;
+        }
+        memset(a, 0, sizeof(*a));
+    }
+}
+
+/*
+ * Whether Memory Group @grpid of @gfd is in use: "If the Memory Group has
+ * no remaining capacity, and no enabled RPIDs, the associated GrpID is
+ * automatically reclaimed to the 'unused' list by the GFD" (CXL r4.0
+ * Section 8.2.10.9.10.9)
+ */
+static bool cxl_gfd_group_in_use(const CXLGFD *gfd, uint16_t grpid)
+{
+    return cxl_gfd_group_extents(gfd, grpid);
+}
+
+/* Reclaim Memory Group @grpid of @gfd if it is unused: it is new again */
+static void cxl_gfd_reclaim_group(CXLGFD *gfd, uint16_t grpid)
+{
+    if (!cxl_gfd_group_in_use(gfd, grpid)) {
+        gfd->grp_gen[grpid] = 0;
+    }
+}
+
+/*
+ * Release, for GFD Dynamic Capacity Release with the Tag-based policy,
+ * @len bytes of the capacity with tag @tag from Memory Group @grpid of
+ * @gfd, in @e. The spec does not say what Length means for tagged capacity
+ * that "should be reclaimed all at once": the length of the capacity
+ * removes it from the group; less removes as much of it, its last blocks
+ * in DPA order, if no other group accesses it; more is Resources
+ * Exhausted, "the length of the removed capacity exceeds the total
+ * assigned capacity ... for the specified tag".
+ */
+static CXLRetCode cxl_gfd_release_tag(CXLGFD *gfd, CXLGFDExtents *e,
+                                      uint16_t grpid, const uint8_t *tag,
+                                      uint64_t len)
+{
+    int a = cxl_gfd_find_tag(gfd, tag);
+    uint64_t size;
+    uint32_t i;
+
+    if (a < 0 || !(gfd->alloc[a].groups & BIT(grpid)) || !len ||
+        !QEMU_IS_ALIGNED(len,
+                         gfd->region[gfd->alloc[a].region].blk_size)) {
+        return CXL_MBOX_INVALID_INPUT;
+    }
+    size = cxl_gfd_extents_alloc_size(e, a);
+    if (len > size) {
+        return CXL_MBOX_RESOURCES_EXHAUSTED;
+    }
+    if (len == size) {
+        gfd->alloc[a].groups &= ~BIT(grpid);
+        return CXL_MBOX_SUCCESS;
+    }
+    if (gfd->alloc[a].groups != BIT(grpid)) {
+        return CXL_MBOX_INVALID_INPUT;
+    }
+
+    for (i = e->nr; i-- > 0 && len;) {
+        CXLGFDExtent *x = &e->ext[i];
+
+        if (x->alloc != a) {
+            continue;
+        }
+        if (x->len > len) {
+            x->len -= len;
+            break;
+        }
+        len -= x->len;
+        memmove(x, x + 1, (e->nr - i - 1) * sizeof(*x));
+        e->nr--;
+    }
+
+    return CXL_MBOX_SUCCESS;
+}
+
+/*
+ * Release, for GFD Dynamic Capacity Release with the Prescriptive policy,
+ * the extents of the request @in, @n of them, from Memory Group @grpid of
+ * @gfd, in @e. Each must be blocks of a region, all accessed by the group,
+ * none of "sharable, tagged capacity", or the request has an Invalid
+ * Extent List.
+ */
+static CXLRetCode cxl_gfd_release_extents(CXLGFD *gfd, CXLGFDExtents *e,
+                                          uint16_t grpid,
+                                          const CXLGFDDCChangeReq *in,
+                                          uint32_t n)
+{
+    uint32_t i, j;
+
+    for (i = 0; i < n; i++) {
+        uint64_t dpa = ldq_le_p(&in->extents[i].start_dpa);
+        uint64_t len = ldq_le_p(&in->extents[i].len);
+        uint64_t covered = dpa;
+        int region = cxl_gfd_dpa_region(gfd, dpa, len);
+
+        if (!len || region < 0 ||
+            !QEMU_IS_ALIGNED(dpa, gfd->region[region].blk_size) ||
+            !QEMU_IS_ALIGNED(len, gfd->region[region].blk_size)) {
+            return CXL_MBOX_INVALID_EXTENT_LIST;
+        }
+        /* The extents of the group cover the range, in DPA order */
+        for (j = 0; j < e->nr && covered < dpa + len; j++) {
+            const CXLGFDExtent *x = &e->ext[j];
+            const CXLGFDAlloc *a = &gfd->alloc[x->alloc];
+
+            if (x->dpa + x->len <= covered) {
+                continue;
+            }
+            if (x->dpa > covered || !(a->groups & BIT(grpid))) {
+                break;
+            }
+            if (cxl_gfd_region_sharable(gfd, a->region) &&
+                memcmp(a->tag, cxl_gfd_no_tag, sizeof(a->tag))) {
+                return CXL_MBOX_INVALID_EXTENT_LIST;
+            }
+            covered = x->dpa + x->len;
+        }
+        if (covered < dpa + len) {
+            return CXL_MBOX_INVALID_EXTENT_LIST;
+        }
+        if (!cxl_gfd_extents_remove(e, dpa, len)) {
+            return CXL_MBOX_RESOURCES_EXHAUSTED;
+        }
+    }
+
+    return CXL_MBOX_SUCCESS;
+}
+
+/* GFD Dynamic Capacity Release Removal Policies, CXL r4.0 Table 8-367 */
+#define CXL_GFD_RELEASE_TAG             0x0
+#define CXL_GFD_RELEASE_PRESCRIPTIVE    0x1
+#define CXL_GFD_RELEASE_POLICY_MASK     0xf
+
+/*
+ * CXL r4.0 Section 8.2.10.9.10.9: GFD Dynamic Capacity Release (Opcode
+ * 4908h)
+ *
+ * - Tag-based: the capacity with the tag of the request is released from
+ *   the Memory Group (see cxl_gfd_release_tag());
+ * - Prescriptive: the extents of the request, whose Length and Tag are
+ *   reserved for this policy, and ignored.
+ * Capacity that no group accesses any more, and that the FM holds no
+ * reference on, is freed. Sanitize on Release is supported, and has
+ * nothing to do: a GFD has no data. The response lists the extents left
+ * in the group, up to Max Response Extent List Size and to what fits the
+ * response. A group with no capacity left and no RPID given access to it
+ * is reclaimed: its Extent List Generation Number is 0 again.
+ */
+static CXLRetCode cmd_gfd_dc_release(const struct cxl_cmd *cmd,
+                                     uint8_t *payload_in, size_t len_in,
+                                     uint8_t *payload_out, size_t *len_out,
+                                     CXLCCI *cci)
+{
+    CXLGFDDCChangeReq *in = (void *)payload_in;
+    CXLGFD *gfd = CXL_GFD(cci->d);
+    g_autofree CXLGFDExtent *ext = NULL;
+    g_autofree CXLGFDAlloc *alloc = NULL;
+    CXLGFDExtents e;
+    CXLRetCode ret;
+    uint16_t grpid;
+    uint32_t n;
+
+    /* Of variable length: no shorter than the request before its list */
+    if (len_in < sizeof(*in)) {
+        return CXL_MBOX_INVALID_PAYLOAD_LENGTH;
+    }
+    grpid = lduw_le_p(&in->grpid);
+    n = ldl_le_p(&in->extent_count);
+    if (grpid >= gfd->num_grpids) {
+        return CXL_MBOX_INVALID_INPUT;
+    }
+
+    /* The allocations are changed too, and restored if it fails */
+    alloc = g_memdup2(gfd->alloc, gfd->max_extents * sizeof(*gfd->alloc));
+    cxl_gfd_extents_get(gfd, &e);
+    ext = e.ext;
+
+    switch (in->policy & CXL_GFD_RELEASE_POLICY_MASK) {
+    case CXL_GFD_RELEASE_TAG:
+        if (len_in != sizeof(*in)) {
+            return CXL_MBOX_INVALID_PAYLOAD_LENGTH;
+        }
+        ret = cxl_gfd_release_tag(gfd, &e, grpid, in->tag,
+                                  ldq_le_p(&in->len));
+        break;
+    case CXL_GFD_RELEASE_PRESCRIPTIVE:
+        if (!n || n > gfd->max_extents ||
+            len_in != sizeof(*in) + n * sizeof(in->extents[0])) {
+            return CXL_MBOX_INVALID_EXTENT_LIST;
+        }
+        ret = cxl_gfd_release_extents(gfd, &e, grpid, in, n);
+        break;
+    default:
+        return CXL_MBOX_INVALID_INPUT;
+    }
+    if (ret != CXL_MBOX_SUCCESS) {
+        memcpy(gfd->alloc, alloc, gfd->max_extents * sizeof(*gfd->alloc));
+        return ret;
+    }
+
+    cxl_gfd_free_allocs(gfd, &e);
+    cxl_gfd_extents_commit(gfd, &e);
+    gfd->grp_gen[grpid]++;
+
+    cxl_gfd_extent_list(gfd, cci, grpid, 0, ldl_le_p(&in->max_rsp_extents),
+                        (void *)payload_out, len_out);
+    cxl_gfd_reclaim_group(gfd, grpid);
+    return CXL_MBOX_SUCCESS;
+}
+
+/*
+ * The allocation of @gfd with tag @tag, if it is "an existing sharable
+ * tag": in a Sharable region. Otherwise -1.
+ */
+static int cxl_gfd_find_sharable_tag(const CXLGFD *gfd, const uint8_t *tag)
+{
+    int a = cxl_gfd_find_tag(gfd, tag);
+
+    if (a < 0 || !cxl_gfd_region_sharable(gfd, gfd->alloc[a].region)) {
+        return -1;
+    }
+
+    return a;
+}
+
+/*
+ * CXL r4.0 Section 8.2.10.9.10.10: GFD Dynamic Capacity Add Reference
+ * (Opcode 4909h): the capacity is not freed while the FM holds it, even
+ * if no Memory Group accesses it
+ */
+static CXLRetCode cmd_gfd_dc_add_reference(const struct cxl_cmd *cmd,
+                                           uint8_t *payload_in,
+                                           size_t len_in,
+                                           uint8_t *payload_out,
+                                           size_t *len_out, CXLCCI *cci)
+{
+    CXLGFD *gfd = CXL_GFD(cci->d);
+    int a = cxl_gfd_find_sharable_tag(gfd, payload_in);
+
+    if (a < 0) {
+        return CXL_MBOX_INVALID_INPUT;
+    }
+    /* "no effect ... if the FM has already added a reference" */
+    if (!gfd->alloc[a].fm_ref) {
+        gfd->alloc[a].fm_ref = true;
+        gfd->tags_gen++;
+    }
+
+    *len_out = 0;
+    return CXL_MBOX_SUCCESS;
+}
+
+/*
+ * CXL r4.0 Section 8.2.10.9.10.11: GFD Dynamic Capacity Remove Reference
+ * (Opcode 490Ah): the capacity is freed if no Memory Group accesses it.
+ * The spec does not say what removing a reference that the FM does not
+ * hold does: nothing.
+ */
+static CXLRetCode cmd_gfd_dc_remove_reference(const struct cxl_cmd *cmd,
+                                              uint8_t *payload_in,
+                                              size_t len_in,
+                                              uint8_t *payload_out,
+                                              size_t *len_out, CXLCCI *cci)
+{
+    CXLGFD *gfd = CXL_GFD(cci->d);
+    int a = cxl_gfd_find_sharable_tag(gfd, payload_in);
+    g_autofree CXLGFDExtent *ext = NULL;
+    CXLGFDExtents e;
+
+    if (a < 0) {
+        return CXL_MBOX_INVALID_INPUT;
+    }
+    if (gfd->alloc[a].fm_ref) {
+        gfd->alloc[a].fm_ref = false;
+        gfd->tags_gen++;
+        cxl_gfd_extents_get(gfd, &e);
+        ext = e.ext;
+        cxl_gfd_free_allocs(gfd, &e);
+        cxl_gfd_extents_commit(gfd, &e);
+    }
+
+    *len_out = 0;
+    return CXL_MBOX_SUCCESS;
+}
+
+/*
+ * CXL r4.0 Section 8.2.10.9.10.12: GFD Dynamic Capacity List Tags (Opcode
+ * 490Bh): the tags, from Starting Index on, up to Max Tags, 0 for the
+ * counts only, and to what fits the response. The response has no count
+ * of the tags returned: its length tells it.
+ */
+static CXLRetCode cmd_gfd_dc_list_tags(const struct cxl_cmd *cmd,
+                                       uint8_t *payload_in, size_t len_in,
+                                       uint8_t *payload_out,
+                                       size_t *len_out, CXLCCI *cci)
+{
+    struct {
+        uint32_t start;
+        uint32_t max;
+    } QEMU_PACKED *in = (void *)payload_in;
+    struct {
+        uint32_t generation;
+        uint32_t total;
+        uint8_t rsvd[4];
+        struct {
+            uint8_t tag[0x10];
+            uint8_t flags;
+            uint8_t rsvd[3];
+        } QEMU_PACKED tags[];
+    } QEMU_PACKED *out = (void *)payload_out;
+    QEMU_BUILD_BUG_ON(sizeof(*out) != 0xc || sizeof(out->tags[0]) != 0x14);
+    /* Table 8-373 */
+    const uint8_t fm_holds_reference = BIT(0);
+    CXLGFD *gfd = CXL_GFD(cci->d);
+    uint32_t start = ldl_le_p(&in->start);
+    uint32_t total = cxl_gfd_num_tags(gfd);
+    uint32_t max, i, t = 0, n = 0;
+
+    if (start > total) {
+        return CXL_MBOX_INVALID_INPUT;
+    }
+    max = MIN(ldl_le_p(&in->max), (cci->payload_max - sizeof(*out)) /
+                                  sizeof(out->tags[0]));
+
+    memset(out, 0, sizeof(*out));
+    for (i = 0; i < gfd->max_extents && n < max; i++) {
+        const CXLGFDAlloc *a = &gfd->alloc[i];
+
+        if (!a->valid || !memcmp(a->tag, cxl_gfd_no_tag, sizeof(a->tag)) ||
+            t++ < start) {
+            continue;
+        }
+        memset(&out->tags[n], 0, sizeof(out->tags[n]));
+        memcpy(out->tags[n].tag, a->tag, sizeof(a->tag));
+        out->tags[n].flags = a->fm_ref ? fm_holds_reference : 0;
+        n++;
+    }
+    stl_le_p(&out->generation, gfd->tags_gen);
+    stl_le_p(&out->total, total);
+
+    *len_out = sizeof(*out) + n * sizeof(out->tags[0]);
     return CXL_MBOX_SUCCESS;
 }
 
@@ -8371,6 +8852,20 @@ static const struct cxl_cmd cxl_cmd_set_gfd_fm[256][256] = {
         cmd_gfd_set_dmp_config, ~0, CXL_MBOX_IMMEDIATE_CONFIG_CHANGE },
     [GFD_COMPONENT_MGMT][GFD_DC_ADD] = { "GFD_DC_ADD", cmd_gfd_dc_add, ~0,
                                          CXL_MBOX_IMMEDIATE_CONFIG_CHANGE },
+    [GFD_COMPONENT_MGMT][GFD_DC_RELEASE] = { "GFD_DC_RELEASE",
+        cmd_gfd_dc_release, ~0,
+        CXL_MBOX_CONFIG_CHANGE_COLD_RESET | CXL_MBOX_IMMEDIATE_CONFIG_CHANGE |
+        CXL_MBOX_IMMEDIATE_DATA_CHANGE },
+    [GFD_COMPONENT_MGMT][GFD_DC_ADD_REFERENCE] = { "GFD_DC_ADD_REFERENCE",
+        cmd_gfd_dc_add_reference, 0x10,
+        CXL_MBOX_CONFIG_CHANGE_COLD_RESET | CXL_MBOX_CONFIG_CHANGE_CONV_RESET |
+        CXL_MBOX_CONFIG_CHANGE_CXL_RESET | CXL_MBOX_IMMEDIATE_CONFIG_CHANGE },
+    [GFD_COMPONENT_MGMT][GFD_DC_REMOVE_REFERENCE] = {
+        "GFD_DC_REMOVE_REFERENCE", cmd_gfd_dc_remove_reference, 0x10,
+        CXL_MBOX_CONFIG_CHANGE_COLD_RESET | CXL_MBOX_CONFIG_CHANGE_CONV_RESET |
+        CXL_MBOX_CONFIG_CHANGE_CXL_RESET | CXL_MBOX_IMMEDIATE_CONFIG_CHANGE },
+    [GFD_COMPONENT_MGMT][GFD_DC_LIST_TAGS] = { "GFD_DC_LIST_TAGS",
+                                               cmd_gfd_dc_list_tags, 8, 0 },
 };
 
 static const struct cxl_cmd cxl_cmd_set_fm_dcd[256][256] = {
