@@ -735,7 +735,10 @@ static void cxl_pbr_identify_switch_ports(const CXLPBRSwitch *s,
     int port, i;
 
     for (port = 0; port < CXL_PBR_MAX_PORTS; port++) {
-        /* An FPort is a physical port, but no vPPB of a VCS */
+        /*
+         * An FPort, or the DSP above a GFD, is a physical port, but no
+         * vPPB of a VCS
+         */
         if (s->port_role[port] != CXL_PBR_PORT_UNUSED) {
             out->num_physical_ports++;
             out->active_port_bitmask[port / 8] |= 1 << (port % 8);
@@ -983,6 +986,20 @@ static void cxl_port_state_fabric(CXLPortStateInfo *port)
 }
 
 /*
+ * The state of the DSP of a PBR switch above a GFD, the switch end of a
+ * GFD link (CXL r4.0 Section 7.7.11.1). A GFD is detected below a DSP,
+ * with a PBR-enabled link (Table 7-113): the port is a DSP, connected in
+ * PBR mode to a PBR component (Table 7-21). The link has no PCIe
+ * registers, and is reported as that of a Fabric Port is.
+ */
+static void cxl_port_state_gfd_dsp(CXLPortStateInfo *port)
+{
+    cxl_port_state_fabric(port);
+    port->config_state = CXL_PORT_CONFIG_STATE_DSP;
+    port->connected_device_mode = CXL_PORT_CONNECTED_DEV_MODE_PBR;
+}
+
+/*
  * The state of physical port @pn of the PBR switch @s, from the role of
  * the port: the switch may have ports that are no PCI device, and any
  * number of upstream ports, none included, one per VCS. Invalid Input
@@ -1010,6 +1027,9 @@ static CXLRetCode cxl_pbr_port_state(CXLPBRSwitch *s, uint8_t pn,
         break;
     case CXL_PBR_PORT_FABRIC:
         cxl_port_state_fabric(port);
+        return CXL_MBOX_SUCCESS;
+    case CXL_PBR_PORT_GFD_DSP:
+        cxl_port_state_gfd_dsp(port);
         return CXL_MBOX_SUCCESS;
     default:
         return CXL_MBOX_INVALID_INPUT;
@@ -1182,7 +1202,8 @@ static CXLRetCode cmd_physical_port_control(const struct cxl_cmd *cmd,
      * The PPBs of a PBR switch are those of all its VCSs, whichever the
      * CCI is a function of. Only the PPBs of the VCSs are modeled: not the
      * PPB of a Fabric Port of a PBR switch, an ISL PPB (PBR design,
-     * section 3), Invalid Input as a port the switch does not have.
+     * section 3), nor that of the DSP above a GFD, the end of a GFD link,
+     * Invalid Input as a port the switch does not have.
      */
     if (pp->pbr) {
         dev = cxl_pbr_switch_edge_port(pp->pbr, in->ppb_id);

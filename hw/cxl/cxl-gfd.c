@@ -38,6 +38,14 @@ static void cxl_gfd_realize(DeviceState *dev, Error **errp)
     }
 
     /*
+     * The ports of the switch are found when the machine is built, and a
+     * port number used twice on a switch is an error then
+     */
+    if (!cxl_pbr_switch_add_gfd(gfd->pbr, gfd, errp)) {
+        return;
+    }
+
+    /*
      * The CCI that FMs reach over the GFD link, its FM Interface, and the
      * ingress of the GFD for these FMs, which all arrive by Fabric Crawl
      * Out, so that the FM using it is never known
@@ -58,6 +66,7 @@ static void cxl_gfd_unrealize(DeviceState *dev)
     CXLGFD *gfd = CXL_GFD(dev);
 
     qemu_unregister_resettable(OBJECT(dev));
+    cxl_pbr_switch_del_gfd(gfd->pbr, gfd);
     cxl_pbr_ingress_del(&gfd->comp, &gfd->fm_cci);
     cxl_destroy_cci(&gfd->fm_cci);
 }

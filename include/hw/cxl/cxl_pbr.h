@@ -173,6 +173,11 @@ typedef enum CXLPBRPortRole {
     CXL_PBR_PORT_DS_EDGE,
     /* A Fabric Port, linked to a Fabric Port of another PBR switch */
     CXL_PBR_PORT_FABRIC,
+    /*
+     * A DSP linked to a GFD, the switch end of a GFD link (Section
+     * 7.7.11.1), which no VCS has
+     */
+    CXL_PBR_PORT_GFD_DSP,
 } CXLPBRPortRole;
 
 /* Target Type, CXL r4.0 Section 7.7.13.4, Table 7-122 */
@@ -246,6 +251,9 @@ OBJECT_DECLARE_SIMPLE_TYPE(CXLPBRSwitch, CXL_PBR_SWITCH)
  */
 #define TYPE_CXL_PBR_LINK "cxl-pbr-link"
 OBJECT_DECLARE_SIMPLE_TYPE(CXLPBRLink, CXL_PBR_LINK)
+
+/* A G-FAM device, hw/cxl/cxl_gfd.h */
+struct CXLGFD;
 
 /*
  * vDSPs a PBR switch may have. vPPB indices are 8-bit (CXL r4.0 Table
@@ -347,6 +355,9 @@ struct CXLPBRSwitch {
     /* The PBR links of the switch, as they are realized */
     CXLPBRLink *links[CXL_PBR_MAX_PORTS];
     uint16_t num_links;
+    /* The GFDs connected to DSPs of the switch, as they are realized */
+    struct CXLGFD *gfds[CXL_PBR_MAX_PORTS];
+    uint16_t num_gfds;
 
     /*
      * The roles of the physical ports and the PID targets, found when the
@@ -360,6 +371,8 @@ struct CXLPBRSwitch {
     uint8_t port_vcs[CXL_PBR_MAX_PORTS];
     /* The link of each Fabric Port */
     CXLPBRLink *port_link[CXL_PBR_MAX_PORTS];
+    /* The GFD below each DSP linked to one */
+    struct CXLGFD *port_gfd[CXL_PBR_MAX_PORTS];
     /* In ascending physical port order: at most one per port */
     CXLPBRTarget targets[CXL_PBR_MAX_PORTS];
     uint16_t ntargets;
@@ -396,6 +409,9 @@ void cxl_pbr_switch_del_usp(CXLPBRSwitch *s, PCIDevice *usp);
 bool cxl_pbr_switch_add_link(CXLPBRSwitch *s, CXLPBRLink *link,
                              Error **errp);
 void cxl_pbr_switch_del_link(CXLPBRSwitch *s, CXLPBRLink *link);
+bool cxl_pbr_switch_add_gfd(CXLPBRSwitch *s, struct CXLGFD *gfd,
+                            Error **errp);
+void cxl_pbr_switch_del_gfd(CXLPBRSwitch *s, struct CXLGFD *gfd);
 bool cxl_pbr_switch_target_has_pid(const CXLPBRSwitch *s, uint16_t pid);
 uint16_t cxl_pbr_switch_port_pid(const CXLPBRSwitch *s, uint8_t port);
 CXLPBRDRTEntry *cxl_pbr_switch_drt(CXLPBRSwitch *s, uint8_t drt);

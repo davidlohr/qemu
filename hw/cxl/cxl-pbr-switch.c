@@ -19,6 +19,7 @@
 #include "hw/pci/pci_bridge.h"
 #include "hw/pci/pcie_port.h"
 #include "hw/cxl/cxl.h"
+#include "hw/cxl/cxl_gfd.h"
 #include "hw/cxl/cxl_pbr.h"
 #include "hw/pci-bridge/cxl_upstream_port.h"
 #include "system/reset.h"
@@ -441,6 +442,7 @@ static void cxl_pbr_switch_clear_ports(CXLPBRSwitch *s)
     memset(s->port_dev, 0, sizeof(s->port_dev));
     memset(s->port_vcs, 0, sizeof(s->port_vcs));
     memset(s->port_link, 0, sizeof(s->port_link));
+    memset(s->port_gfd, 0, sizeof(s->port_gfd));
     memset(s->targets, 0, sizeof(s->targets));
     s->ntargets = 0;
     memset(s->vdsp, 0, sizeof(s->vdsp));
@@ -535,6 +537,38 @@ void cxl_pbr_switch_del_link(CXLPBRSwitch *s, CXLPBRLink *link)
             memmove(&s->links[i], &s->links[i + 1],
                     (s->num_links - i - 1) * sizeof(s->links[0]));
             s->links[--s->num_links] = NULL;
+            return;
+        }
+    }
+}
+
+/*
+ * Add @gfd, a GFD being realized, to the GFDs connected to DSPs of the
+ * switch. Its DSP is found with the other ports when the machine is built.
+ */
+bool cxl_pbr_switch_add_gfd(CXLPBRSwitch *s, CXLGFD *gfd, Error **errp)
+{
+    if (s->num_gfds == ARRAY_SIZE(s->gfds)) {
+        error_setg(errp, "PBR switch '%s' has more than %zu GFDs",
+                   object_get_canonical_path_component(OBJECT(s)),
+                   ARRAY_SIZE(s->gfds));
+        return false;
+    }
+    s->gfds[s->num_gfds++] = gfd;
+
+    return true;
+}
+
+/* Remove @gfd, being unrealized, from the GFDs of the switch */
+void cxl_pbr_switch_del_gfd(CXLPBRSwitch *s, CXLGFD *gfd)
+{
+    int i;
+
+    for (i = 0; i < s->num_gfds; i++) {
+        if (s->gfds[i] == gfd) {
+            memmove(&s->gfds[i], &s->gfds[i + 1],
+                    (s->num_gfds - i - 1) * sizeof(s->gfds[0]));
+            s->gfds[--s->num_gfds] = NULL;
             return;
         }
     }
@@ -737,8 +771,9 @@ static void cxl_pbr_switch_add_dsp(PCIBus *bus, PCIDevice *d, void *opaque)
  * machine is built, but for @gone, a device being unplugged, if not NULL:
  * the upstream port of each Host ES VCS, its Host Edge Port, the
  * downstream ports below the upstream ports, its Downstream Edge Ports,
- * but for its vDSPs, and the ends of its PBR links, its Fabric Ports. The
- * physical ports of all VCSs have one number each. A vUSP is no physical
+ * but for its vDSPs, the ends of its PBR links, its Fabric Ports, and the
+ * DSPs above its GFDs, which no VCS has. The physical ports of all VCSs,
+ * and these, have one number each. A vUSP is no physical
  * port: the switch reaches the host of a Downstream ES VCS over Fabric
  * Ports, and "vDSPs and vUSPs are never assigned PIDs" (Section 7.7.6.4).
  */
@@ -777,6 +812,13 @@ static void cxl_pbr_switch_build_ports(CXLPBRSwitch *s, PCIDevice *gone)
                                 CXL_PBR_PORT_FABRIC);
         s->port_link[port] = link;
     }
+    for (i = 0; i < s->num_gfds; i++) {
+        CXLGFD *gfd = s->gfds[i];
+
+        cxl_pbr_switch_add_port(scan, DEVICE(gfd), gfd->pbr_port,
+                                CXL_PBR_PORT_GFD_DSP);
+        s->port_gfd[gfd->pbr_port] = gfd;
+    }
 
     /*
      * One target per port, in ascending physical port order. A Host Edge
@@ -804,6 +846,14 @@ static void cxl_pbr_switch_build_ports(CXLPBRSwitch *s, PCIDevice *gone)
             t->type = CXL_PBR_TARGET_FABRIC_PORT;
             t->ninst = 1;
             break;
+        case CXL_PBR_PORT_GFD_DSP:
+            /*
+             * The DSP above a GFD is the end of a PBR link, a GFD link
+             * (Section 7.7.11.1), which is routed to with the PID that the
+             * GFD gets when an FM claims it (Section 7.7.12.3): Get PID
+             * Target List reports only "additional possible PID
+             * assignments", so it is no target (G-FAM design, G2).
+             */
         default:
             continue;
         }
