@@ -3351,6 +3351,76 @@ static int cxl_pbr_route(CXLPBRSwitch *s, uint8_t drt, uint16_t dpid)
     }
 }
 
+/* Where a PBR-routed message ends, see cxl_pbr_route_pid() */
+typedef enum CXLPBRRouteEnd {
+    /* At the switch with the DPID, which processes it locally */
+    CXL_PBR_ROUTE_SWITCH,
+    /* Dropped by a switch, for the reason given */
+    CXL_PBR_ROUTE_DROP,
+} CXLPBRRouteEnd;
+
+typedef struct CXLPBRRoute {
+    CXLPBRRouteEnd end;
+    /* The switch where the message ends: reached, or dropping it */
+    CXLPBRSwitch *sw;
+    /* The PBR links it crossed */
+    int hops;
+    /* For CXL_PBR_ROUTE_DROP, why */
+    const char *why;
+} CXLPBRRoute;
+
+/*
+ * Route a message with DPID @dpid from the PBR switch @s, where it leaves
+ * with DRT @drt, and say in @r where it ends. Each switch it reaches over
+ * a Fabric Port routes it on with the DRT of that port, unless it has the
+ * DPID (CXL r4.0 Section 7.7.6.3). A switch drops a message it cannot
+ * route (Section 7.7.12.6.3): one whose DPID has no valid DRT entry, or
+ * whose egress port is no Fabric Port, as no other port leads to a PBR
+ * component. PBR has no hop limit, so a loop in the DRTs would route a
+ * message for ever: QEMU drops it after CXL_PBR_CRAWL_MAX_HOPS links.
+ */
+static void cxl_pbr_route_pid(CXLPBRSwitch *s, uint8_t drt, uint16_t dpid,
+                              CXLPBRRoute *r)
+{
+    CXLPBRSwitch *sw = s;
+    int hop;
+
+    for (hop = 0; dpid != sw->comp.pid; hop++) {
+        int port = cxl_pbr_route(sw, drt, dpid);
+        CXLPBRSwitch *peer;
+        CXLPBRLink *link;
+        uint8_t peer_port;
+
+        r->sw = sw;
+        r->hops = hop;
+        if (port < 0 || sw->port_role[port] != CXL_PBR_PORT_FABRIC) {
+            r->end = CXL_PBR_ROUTE_DROP;
+            r->why = port < 0 ? "no valid DRT entry" : "egress port is no "
+                "Fabric Port";
+            return;
+        }
+        if (hop == CXL_PBR_CRAWL_MAX_HOPS) {
+            r->end = CXL_PBR_ROUTE_DROP;
+            r->why = "too many hops";
+            return;
+        }
+
+        link = sw->port_link[port];
+        peer = link->a == sw ? link->b : link->a;
+        peer_port = link->a == sw ? link->b_port : link->a_port;
+        trace_cxl_pbr_crawl_out_hop(
+            object_get_canonical_path_component(OBJECT(sw)), dpid, port,
+            object_get_canonical_path_component(OBJECT(peer)), peer_port);
+        sw = peer;
+        drt = cxl_pbr_switch_port_drt(sw, peer_port);
+    }
+
+    r->end = CXL_PBR_ROUTE_SWITCH;
+    r->sw = sw;
+    r->hops = hop;
+    r->why = NULL;
+}
+
 /*
  * The CCI that a command crawled out by PID @dpid from the PBR switch @s,
  * received on its CCI @cci, reaches, in *@target: the CCI that the switch
@@ -3364,7 +3434,7 @@ static int cxl_pbr_route(CXLPBRSwitch *s, uint8_t drt, uint16_t dpid)
  * it carries leaves from the switch rather than from a port: the spec
  * does not say which DRT routes it, and it is DRT 0 (PBR design, section
  * 17, S14). The switches that the command reaches over Fabric Ports route
- * it on with the DRTs of these ports.
+ * it on with the DRTs of these ports (cxl_pbr_route_pid()).
  *
  * "This command fails with Invalid Input if the target specifies ... a
  * PID with no valid entry in the DRT", as at @s it does. A switch further
@@ -3377,10 +3447,8 @@ static int cxl_pbr_route(CXLPBRSwitch *s, uint8_t drt, uint16_t dpid)
 static CXLRetCode cxl_pbr_crawl_pid(CXLPBRSwitch *s, CXLCCI *cci,
                                     uint16_t dpid, CXLCCI **target)
 {
-    CXLPBRSwitch *sw = s;
-    const char *why;
+    CXLPBRRoute r;
     uint8_t drt;
-    int hop;
 
     if (dpid == CXL_PBR_PID_NONE) {
         return CXL_MBOX_INVALID_INPUT;
@@ -3397,47 +3465,28 @@ static CXLRetCode cxl_pbr_crawl_pid(CXLPBRSwitch *s, CXLCCI *cci,
         drt = 0;
     }
 
-    for (hop = 0; dpid != sw->comp.pid; hop++) {
-        int port = cxl_pbr_route(sw, drt, dpid);
-        CXLPBRSwitch *peer;
-        CXLPBRLink *link;
-        uint8_t peer_port;
-
-        if (port < 0 || sw->port_role[port] != CXL_PBR_PORT_FABRIC) {
-            if (!hop) {
-                return CXL_MBOX_INVALID_INPUT;
-            }
-            why = port < 0 ? "no valid DRT entry" : "egress port is no "
-                "Fabric Port";
-            goto drop;
+    cxl_pbr_route_pid(s, drt, dpid, &r);
+    switch (r.end) {
+    case CXL_PBR_ROUTE_SWITCH:
+        trace_cxl_pbr_crawl_out_reached(
+            object_get_canonical_path_component(OBJECT(r.sw)), dpid);
+        *target = cxl_pbr_get_fm_cci(OBJECT(r.sw));
+        return *target ? CXL_MBOX_SUCCESS : CXL_MBOX_INVALID_INPUT;
+    case CXL_PBR_ROUTE_DROP:
+    default:
+        /* The switch receiving the command did not forward it */
+        if (!r.hops) {
+            return CXL_MBOX_INVALID_INPUT;
         }
-        if (hop == CXL_PBR_CRAWL_MAX_HOPS) {
-            why = "too many hops";
-            goto drop;
-        }
-
-        link = sw->port_link[port];
-        peer = link->a == sw ? link->b : link->a;
-        peer_port = link->a == sw ? link->b_port : link->a_port;
-        trace_cxl_pbr_crawl_out_hop(
-            object_get_canonical_path_component(OBJECT(sw)), dpid, port,
-            object_get_canonical_path_component(OBJECT(peer)), peer_port);
-        sw = peer;
-        drt = cxl_pbr_switch_port_drt(sw, peer_port);
+        break;
     }
 
-    trace_cxl_pbr_crawl_out_reached(
-        object_get_canonical_path_component(OBJECT(sw)), dpid);
-    *target = cxl_pbr_get_fm_cci(OBJECT(sw));
-    return *target ? CXL_MBOX_SUCCESS : CXL_MBOX_INVALID_INPUT;
-
-drop:
     trace_cxl_pbr_crawl_out_drop(
-        object_get_canonical_path_component(OBJECT(sw)), dpid, why);
+        object_get_canonical_path_component(OBJECT(r.sw)), dpid, r.why);
     qemu_log_mask(LOG_GUEST_ERROR, "%s: Fabric Crawl Out to PID 0x%03x "
                   "dropped: %s\n",
-                  object_get_canonical_path_component(OBJECT(sw)), dpid,
-                  why);
+                  object_get_canonical_path_component(OBJECT(r.sw)), dpid,
+                  r.why);
     return CXL_MBOX_INTERNAL_ERROR;
 }
 
