@@ -700,8 +700,9 @@ On a PBR switch with links:
   the FMs registered with the other switch, or 0. The spec gives the
   PID of the sending port there, rather than that of the sending
   switch. QEMU sends no message on the link: the info is that of the
-  other switch as it is when the command runs. Any port but a Fabric
-  Port is Invalid Input.
+  other switch as it is when the command runs. It reports a GFD below a
+  DSP of the switch too, as described under G-FAM devices. Any other
+  port is Invalid Input.
 
 Each cxl-pbr-switch also has an MCTP-based CCI, which FMs reach over
 its PBR links (CXL r4.0 Section 7.7.11.6), and which is not a function
@@ -825,18 +826,20 @@ migrated.
 Fabric Crawl Out
 ~~~~~~~~~~~~~~~~
 Fabric Crawl Out (opcode 5701h, CXL r4.0 Section 7.7.13.2) carries a
-command to another PBR switch of the fabric and returns its response.
+command to another PBR component of the fabric, a PBR switch or a GFD,
+and returns its response.
 It is one of the PBR Switch Command Set, so it is sent to the
 MCTP-based CCI of a switch, or to its Switch Mailbox CCI with
 ``x-mailbox-fmapi=on``, from the primary FM. The command reaches the
-MCTP-based CCI of the other switch, which processes it as one that
-arrived over a PBR link:
+MCTP-based CCI of the other switch, or the FM Interface of a GFD, which
+processes it as one that arrived over a PBR link:
 
 * By port (Target Type 0), the command goes out a Fabric Port of the
   switch, with DPID FFFh, to the switch at the other end of its link,
-  whatever its PID. This is how an FM reaches a switch it has not
-  assigned a PID yet. A port the switch does not have is Invalid
-  Input. So is an edge port: its far end is a host, or a device that is
+  whatever its PID, or out the DSP above a GFD to the GFD. This is how
+  an FM reaches a PBR component it has not assigned a PID yet. A port
+  the switch does not have is Invalid Input. So is an edge port: its
+  far end is a host, or a device that is
   no PBR component, and the spec makes PBR components the only valid
   targets. The Tunnel Management Command does not reach the Type 3
   devices below the switch either, as described under PBR switch
@@ -851,16 +854,20 @@ arrived over a PBR link:
   routing; dynamic routing is not modeled. Each switch the command
   reaches over a Fabric Port routes it on with the DRT of that port,
   unless it has the PID. The PID of the switch itself reaches its own
-  MCTP-based CCI. The spec does not say which DRT routes a command
-  leaving from the switch itself, nor which DRT a port uses, which is
+  MCTP-based CCI. A command routed out the DSP above a GFD reaches the
+  GFD, which processes it if it has the PID, and otherwise drops it.
+  The spec does not say which DRT routes a command leaving from the
+  switch itself, nor which DRT a port uses, which is
   ``x-port-drt``.
 * The switch that receives the command fails it with Invalid Input if
   the PID has no valid entry in its DRT, if the entry routes out an edge
   port, or for PID FFFh, which is reserved. A switch further on drops
   it, as PBR switches drop unroutable transactions, and so does a loop
-  in the DRTs, once the command has crossed 32 links: Fabric Crawl Out
-  then fails with Internal Error, as QEMU completes it at once. The
-  trace events ``cxl_pbr_crawl_out_*`` follow the command from switch to
+  in the DRTs, once the command has crossed 32 links, and so does a GFD
+  without the PID, even below the switch that received the command:
+  Fabric Crawl Out then fails with Internal Error, as QEMU completes it
+  at once. The trace events ``cxl_pbr_crawl_out_*`` follow the command
+  from switch to
   switch.
 
 The switch that the command reaches takes it to come from the FM that
@@ -898,12 +905,78 @@ The response is returned at once: the spec does not say how it is
 routed back. No message crosses a link, and the switches that a command
 crosses on its way are not otherwise involved.
 
+G-FAM devices
+~~~~~~~~~~~~~
+A G-FAM device (GFD, CXL r4.0 Section 7.7.2) is a memory device of a
+PBR fabric, shared by the hosts of the fabric, which reach it through
+their GAEs. It is connected only to a downstream port of a PBR switch
+(CXL r4.0 Section 7.7.5), over a PBR link of its own, a GFD link, and
+has no PCIe function, so the host does not see it. A GFD is created
+with cxl-gfd, which sits on no bus, and names its switch with
+``pbr-switch``, which must come first on the command line, and the
+physical port number of the downstream port above it with
+``pbr-port``. ``sn`` is required, and is the serial number that its
+Identify reports, with the PCIe IDs ``vid`` and ``did``, by default
+19E5h and A129h, which are arbitrary, as it has no function. For
+instance, two GFDs below ports 12 and 13 of pbr0 above, and one below
+port 4 of pbr1, a switch reached over PBR links only::
+
+  -device cxl-gfd,id=gfd0,pbr-switch=pbr0,pbr-port=12,sn=0x6000 \
+  -device cxl-gfd,id=gfd1,pbr-switch=pbr0,pbr-port=13,sn=0x6001 \
+  -device cxl-gfd,id=gfd2,pbr-switch=pbr1,pbr-port=4,sn=0x6002
+
+The downstream port above a GFD shares the physical port numbers of its
+switch with its other ports, and a number used twice is an error. It is
+no PCI device, as no GFD link needs PCIe enumeration (CXL r4.0 Section
+7.7.11.6), and it is a vPPB of no VCS. GFDs cannot be hotplugged. On the
+switch:
+
+* Identify Switch Device counts the port among the physical ports of the
+  switch, but not among its vPPBs.
+* Get Physical Port State reports it as a DSP, connected to a PBR
+  component in PBR mode, PBR and 256B Flit capable, with its link up, in
+  L0, at x16 and 64 GT/s, as for a Fabric Port.
+* Physical Port Control does not control its PPB, which is not modeled:
+  the port is Invalid Input.
+* Get PID Target List does not list it. A GFD gets its PID when an FM
+  claims it, and messages for it are routed with that PID. The spec
+  names a downstream port connected to a GFD an Edge DSP, but gives it
+  no PID that would ever be used.
+* A DRT or RGT entry may route to it.
+* Get PBR Link Partner Info reports what the GFD sends: Device Type 1,
+  the PID of the GFD, or FFFh until an FM claims it, the first 16 bytes
+  of its Identify response, and the UUIDs of the FMs registered with it.
+  A GFD may have several ports and PIDs (CXL r4.0 Section 7.7.6.5), but
+  QEMU models one of each: the far end port is reported as port 0, a
+  number the spec does not give.
+
+FMs reach the FM Interface of a GFD with Fabric Crawl Out, by port, or
+by PID once they have claimed it and routed its PID, as described under
+Fabric Crawl Out. Its Identify reports Component Type 04h, GFD, and its
+maximum message payload is 1024 bytes. It carries the commands that
+CXL r4.0 Table 8-215 requires on the FM Interface of a GFD: Identify,
+Background Operation Status, Get and Set Response Message Limit, Get
+Supported Logs, Get Log, and the PBR Component Command Set, but for
+the Events Command Set. It is gated as the CCIs of a switch are: until
+an FM registers as primary FM with Claim Ownership, it accepts only the
+five commands that a switch accepts from any FM. The PID and FM
+registrations of a GFD are cleared on machine reset, with its response
+message limit, and are in the migration stream of the cxl-gfd device.
+
+Read CDAT on the FM Interface returns the CDAT of the GFD, which reports
+its own characteristics (CXL r4.0 Section 7.7.12.4.2), whatever the
+Target PID, which only a switch uses. It has a DSMAS for each Device
+Media Partition, all Dynamic Capacity, two of 4 GiB, DRAM then
+persistent memory, with the latency and bandwidth DSLBIS entries of the
+memory of a Type 3 device. The GFD Component Management Command Set
+(opcodes 49xxh) is not implemented yet: its commands are Unsupported.
+
 Not modeled yet:
 
-* GAEs and GFDs; routing by the DRTs and RGTs of anything but Fabric
-  Crawl Out, and dynamic routing.
-* Link Partner Info messages and the events of links going up or down;
-  links between a switch and a GFD.
+* GAEs, and the memory of GFDs, which no command configures yet; routing
+  by the DRTs and RGTs of anything but Fabric Crawl Out, and dynamic
+  routing.
+* Link Partner Info messages and the events of links going up or down.
 * The Hot Reset of a vDSP and a vUSP when they are bound (CXL r4.0
   Section 7.7.11.3.4), unbinding them, and VCSs added at runtime.
 * Bind vPPB, Unbind vPPB and Generate AER Event, the optional commands
