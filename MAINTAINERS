@@ -3403,6 +3403,7 @@ F: hw/cxl/
 F: hw/mem/cxl_type3.c
 F: include/hw/cxl/
 F: qapi/cxl.json
+F: tests/qtest/cxl-gfam-test.c
 F: tests/qtest/cxl-pbr-test.c
 F: tests/qtest/libqos/cxl-mbox.*
 
