@@ -176,6 +176,12 @@ enum {
         #define SET_DRT                     0x9
         #define GET_RGT                     0xA
         #define SET_RGT                     0xB
+    GAE_MGMT = 0x59,
+        #define IDENTIFY_VCS_GAE            0x0
+        #define GET_VCS_PID_ACCESS_VECTORS  0x1
+        #define CONFIGURE_VCS_PID_ACCESS    0x2
+        #define GET_VENDPREFIXL0_STATE      0x3
+        #define SET_VENDPREFIXL0_STATE      0x4
 };
 
 /* CCI Message Format CXL r3.1 Figure 7-19 */
@@ -4729,6 +4735,345 @@ static CXLRetCode cmd_pbr_set_rgt(const struct cxl_cmd *cmd,
     return CXL_MBOX_SUCCESS;
 }
 
+/*
+ * The GAE of VCS @vcs_id of the PBR switch that hosts @cci, NULL if the
+ * switch has no such VCS, or the VCS no GAE
+ */
+static CXLGAE *cxl_gae_of_vcs(CXLCCI *cci, uint8_t vcs_id)
+{
+    CXLPBRSwitch *s = cxl_pbr_switch_from_cci(cci);
+
+    if (!s || vcs_id >= CXL_PBR_MAX_VCS) {
+        return NULL;
+    }
+
+    return s->vcs[vcs_id].gae;
+}
+
+/* CXL r4.0 Section 7.7.14.1, Table 7-159, and Table 7-160 */
+typedef struct CXLGAEIdentifyOut {
+    uint16_t caps;
+    uint16_t total_threads;
+    uint16_t avail_threads;
+    uint8_t start_vppb;
+    uint8_t num_vppbs;
+    struct {
+        uint16_t num_segs;
+        uint8_t rsvd[2];
+    } QEMU_PACKED vppb[];
+} QEMU_PACKED CXLGAEIdentifyOut;
+QEMU_BUILD_BUG_ON(sizeof(CXLGAEIdentifyOut) != 0x08);
+
+/* Bits of the first field of Table 7-159 */
+#define CXL_GAE_ID_MAX_PIDS_MASK        0x0fff
+#define CXL_GAE_ID_VP_L0_SHIFT          12
+#define CXL_GAE_ID_GIM_CONFIG           BIT(14)
+
+/* VendPrefixL0 bits of Tables 7-170, 7-188 and 7-189 */
+#define CXL_GAE_VP_L0_MASK              0x3
+
+/*
+ * Proxy threads that the GAE has free. Proxy GFD Management Command is
+ * not supported yet, so all are.
+ */
+static uint16_t cxl_gae_avail_threads(const CXLGAE *gae)
+{
+    return gae->num_threads;
+}
+
+/*
+ * The response to Identify GAE and Identify VCS GAE (CXL r4.0 Sections
+ * 7.7.14.1 and 7.7.15.1) for @gae, with the vPPB Global Memory Support
+ * Info of @num vPPBs from @start: vPPB 0, the upstream port, has the FAST,
+ * and the downstream ports none, as their peer FASTs are not modeled. The
+ * spec names no error for vPPBs that the VCS does not have: Invalid Input.
+ * The list is cut to what fits the response, and Number of vPPBs says how
+ * many it has.
+ */
+static CXLRetCode cxl_gae_identify(CXLGAE *gae, uint8_t start, uint8_t num,
+                                   uint8_t *payload_out, size_t *len_out,
+                                   size_t payload_max)
+{
+    CXLGAEIdentifyOut *out = (void *)payload_out;
+    unsigned int n, i;
+
+    if (start + num > gae->pbr->vcs[gae->vcs_id].num_vppbs) {
+        return CXL_MBOX_INVALID_INPUT;
+    }
+    n = MIN(num, (payload_max - sizeof(*out)) / sizeof(out->vppb[0]));
+
+    memset(out, 0, sizeof(*out) + n * sizeof(out->vppb[0]));
+    /*
+     * The VendPrefixL0 support "as configured by the FM for this host with
+     * the Set VendPrefixL0 State command", and the GIM bit of the FAST
+     * entries may be set
+     */
+    stw_le_p(&out->caps, (gae->max_pids & CXL_GAE_ID_MAX_PIDS_MASK) |
+             gae->vp_l0_fm << CXL_GAE_ID_VP_L0_SHIFT | CXL_GAE_ID_GIM_CONFIG);
+    stw_le_p(&out->total_threads, gae->num_threads);
+    stw_le_p(&out->avail_threads, cxl_gae_avail_threads(gae));
+    out->start_vppb = start;
+    out->num_vppbs = n;
+    for (i = 0; i < n; i++) {
+        stw_le_p(&out->vppb[i].num_segs, start + i ? 0 : gae->fast_segs);
+    }
+
+    *len_out = sizeof(*out) + n * sizeof(out->vppb[0]);
+    return CXL_MBOX_SUCCESS;
+}
+
+/*
+ * The response to Get PID Interrupt Vector, Get PID Access Vectors and Get
+ * VCS PID Access Vectors (CXL r4.0 Tables 7-162 and 7-165): @num bytes of
+ * the vector @vec of @size bytes from @start, Invalid Input past its end,
+ * cut to what fits the response. Number of Bytes says how many it has.
+ */
+static CXLRetCode cxl_gae_get_vector(const uint8_t *vec, size_t size,
+                                     uint32_t start, uint32_t num,
+                                     uint8_t *payload_out, size_t *len_out,
+                                     size_t payload_max)
+{
+    uint32_t n;
+
+    if ((uint64_t)start + num > size) {
+        return CXL_MBOX_INVALID_INPUT;
+    }
+    n = MIN(num, payload_max - 4);
+
+    stl_le_p(payload_out, n);
+    memcpy(payload_out + 4, vec + start, n);
+
+    *len_out = 4 + n;
+    return CXL_MBOX_SUCCESS;
+}
+
+/* CXL r4.0 Section 7.7.15.1, Table 7-184 */
+typedef struct CXLGAEIdentifyVCSIn {
+    uint8_t vcs_id;
+    uint8_t start_vppb;
+    uint8_t num_vppbs;
+} QEMU_PACKED CXLGAEIdentifyVCSIn;
+QEMU_BUILD_BUG_ON(sizeof(CXLGAEIdentifyVCSIn) != 0x03);
+
+/* CXL r4.0 Section 7.7.15.1: Identify VCS GAE (Opcode 5900h) */
+static CXLRetCode cmd_gae_identify_vcs_gae(const struct cxl_cmd *cmd,
+                                           uint8_t *payload_in,
+                                           size_t len_in,
+                                           uint8_t *payload_out,
+                                           size_t *len_out, CXLCCI *cci)
+{
+    CXLGAEIdentifyVCSIn *in = (void *)payload_in;
+    CXLGAE *gae = cxl_gae_of_vcs(cci, in->vcs_id);
+
+    if (!gae) {
+        return CXL_MBOX_INVALID_INPUT;
+    }
+
+    return cxl_gae_identify(gae, in->start_vppb, in->num_vppbs, payload_out,
+                            len_out, cci->payload_max);
+}
+
+/* CXL r4.0 Section 7.7.15.2, Table 7-185 */
+typedef struct CXLGAEGetVCSVectorsIn {
+    uint8_t vcs_id;
+    uint8_t rsvd[3];
+    uint32_t start;
+    uint32_t num;
+} QEMU_PACKED CXLGAEGetVCSVectorsIn;
+QEMU_BUILD_BUG_ON(sizeof(CXLGAEGetVCSVectorsIn) != 0x0c);
+
+/*
+ * CXL r4.0 Section 7.7.15.2: Get VCS PID Access Vectors (Opcode 5901h):
+ * "Invalid Input ... The requested byte range exceeds the size of the
+ * access vector buffer ... The specified VCS does not include a GAE"
+ */
+static CXLRetCode cmd_gae_get_vcs_access_vectors(const struct cxl_cmd *cmd,
+                                                 uint8_t *payload_in,
+                                                 size_t len_in,
+                                                 uint8_t *payload_out,
+                                                 size_t *len_out,
+                                                 CXLCCI *cci)
+{
+    CXLGAEGetVCSVectorsIn *in = (void *)payload_in;
+    CXLGAE *gae = cxl_gae_of_vcs(cci, in->vcs_id);
+
+    if (!gae) {
+        return CXL_MBOX_INVALID_INPUT;
+    }
+
+    return cxl_gae_get_vector(gae->access, sizeof(gae->access),
+                              ldl_le_p(&in->start), ldl_le_p(&in->num),
+                              payload_out, len_out, cci->payload_max);
+}
+
+/* CXL r4.0 Section 7.7.15.3, Table 7-186 */
+typedef struct CXLGAEConfigurePIDAccessIn {
+    uint8_t vcs_id;
+    uint8_t rsvd;
+    uint16_t pid_op;
+    uint64_t lat_base;
+    uint16_t lat;
+    uint64_t bw_base;
+    uint16_t bw;
+} QEMU_PACKED CXLGAEConfigurePIDAccessIn;
+QEMU_BUILD_BUG_ON(sizeof(CXLGAEConfigurePIDAccessIn) != 0x18);
+
+/* Operation, bits 14:12 of the PID field of Table 7-186 */
+enum {
+    CXL_GAE_GMV_ENABLE = 0x0,
+    CXL_GAE_GMV_DISABLE = 0x1,
+    CXL_GAE_VTV_ENABLE = 0x2,
+    CXL_GAE_VTV_DISABLE = 0x3,
+    CXL_GAE_UPDATE_LAT_BW = 0x4,
+};
+
+/* The path to @pid, enabled in the GMV or the VTV, NULL if none */
+static CXLGAEPath *cxl_gae_path(CXLGAE *gae, uint16_t pid)
+{
+    int i;
+
+    for (i = 0; i < gae->max_pids; i++) {
+        if (gae->paths[i].pid == pid) {
+            return &gae->paths[i];
+        }
+    }
+
+    return NULL;
+}
+
+/* Set the bit of @pid in the GMV, or in the VTV if @vtv, to @on */
+static void cxl_gae_set_pid(CXLGAE *gae, bool vtv, uint16_t pid, bool on)
+{
+    uint8_t *vec = gae->access + (vtv ? CXL_GAE_VECTOR_BYTES : 0);
+
+    if (on) {
+        vec[pid / 8] |= BIT(pid % 8);
+    } else {
+        vec[pid / 8] &= ~BIT(pid % 8);
+    }
+}
+
+/*
+ * CXL r4.0 Section 7.7.15.3: Configure VCS PID Access (Opcode 5902h)
+ *
+ * Enabling a PID records the latency and bandwidth of the path to it,
+ * which Update Latency/BW changes for a PID that is enabled. At most
+ * Total Number of Supported Enabled PIDs (Table 7-159) may be enabled,
+ * in the GMV or the VTV; the spec does not say what enabling more
+ * returns: Invalid Input. PID FFFh is reserved (Section 7.7.6.5), and
+ * Invalid Input. The GMV or VTV change notification that the GAE sends
+ * the host (Section 7.7.12.6.2) is not defined, and not modeled.
+ */
+static CXLRetCode cmd_gae_configure_vcs_pid_access(const struct cxl_cmd *cmd,
+                                                   uint8_t *payload_in,
+                                                   size_t len_in,
+                                                   uint8_t *payload_out,
+                                                   size_t *len_out,
+                                                   CXLCCI *cci)
+{
+    CXLGAEConfigurePIDAccessIn *in = (void *)payload_in;
+    CXLGAE *gae = cxl_gae_of_vcs(cci, in->vcs_id);
+    uint16_t pid_op = lduw_le_p(&in->pid_op);
+    uint16_t pid = pid_op & CXL_PBR_PID_MASK;
+    uint8_t op = (pid_op >> 12) & 0x7;
+    CXLGAEPath *path;
+    bool vtv;
+
+    if (!gae || pid == CXL_PBR_PID_NONE) {
+        return CXL_MBOX_INVALID_INPUT;
+    }
+    path = cxl_gae_path(gae, pid);
+
+    switch (op) {
+    case CXL_GAE_GMV_ENABLE:
+    case CXL_GAE_VTV_ENABLE:
+        if (!path) {
+            path = cxl_gae_path(gae, CXL_PBR_PID_NONE);
+            if (!path) {
+                return CXL_MBOX_INVALID_INPUT;
+            }
+            path->pid = pid;
+        }
+        cxl_gae_set_pid(gae, op == CXL_GAE_VTV_ENABLE, pid, true);
+        break;
+    case CXL_GAE_GMV_DISABLE:
+    case CXL_GAE_VTV_DISABLE:
+        /* The HMAT fields are reserved */
+        vtv = op == CXL_GAE_VTV_DISABLE;
+        cxl_gae_set_pid(gae, vtv, pid, false);
+        if (path && !cxl_gae_pid_enabled(gae, !vtv, pid)) {
+            *path = (CXLGAEPath) { .pid = CXL_PBR_PID_NONE };
+        }
+        *len_out = 0;
+        return CXL_MBOX_SUCCESS;
+    case CXL_GAE_UPDATE_LAT_BW:
+        if (!path) {
+            return CXL_MBOX_INVALID_INPUT;
+        }
+        break;
+    default:
+        return CXL_MBOX_INVALID_INPUT;
+    }
+
+    path->lat_base = ldq_le_p(&in->lat_base);
+    path->lat = lduw_le_p(&in->lat);
+    path->bw_base = ldq_le_p(&in->bw_base);
+    path->bw = lduw_le_p(&in->bw);
+
+    *len_out = 0;
+    return CXL_MBOX_SUCCESS;
+}
+
+/*
+ * CXL r4.0 Section 7.7.15.4: Get VendPrefixL0 State (Opcode 5903h), of
+ * the VCS of a GAE: VendPrefixL0 is configured per host (Table 7-159),
+ * and a host has a VCS with a GAE (Section 7.7.2.6). No VendPrefixL0 TLP
+ * prefix is modeled, but the setting is kept.
+ */
+static CXLRetCode cmd_gae_get_vendprefixl0_state(const struct cxl_cmd *cmd,
+                                                 uint8_t *payload_in,
+                                                 size_t len_in,
+                                                 uint8_t *payload_out,
+                                                 size_t *len_out,
+                                                 CXLCCI *cci)
+{
+    CXLGAE *gae = cxl_gae_of_vcs(cci, payload_in[0]);
+
+    if (!gae) {
+        return CXL_MBOX_INVALID_INPUT;
+    }
+
+    payload_out[0] = gae->vp_l0_fm;
+    *len_out = 1;
+    return CXL_MBOX_SUCCESS;
+}
+
+/*
+ * CXL r4.0 Section 7.7.15.5: Set VendPrefixL0 State (Opcode 5904h), Table
+ * 7-189. The host may enable no more than the FM allows (Section
+ * 7.7.14.5), so what the FM disables the host loses. Bits[7:2] are
+ * reserved, and ignored as in Set FAST/IDT Configuration.
+ */
+static CXLRetCode cmd_gae_set_vendprefixl0_state(const struct cxl_cmd *cmd,
+                                                 uint8_t *payload_in,
+                                                 size_t len_in,
+                                                 uint8_t *payload_out,
+                                                 size_t *len_out,
+                                                 CXLCCI *cci)
+{
+    CXLGAE *gae = cxl_gae_of_vcs(cci, payload_in[0]);
+    uint8_t state = payload_in[2] & CXL_GAE_VP_L0_MASK;
+
+    if (!gae) {
+        return CXL_MBOX_INVALID_INPUT;
+    }
+    gae->vp_l0_fm = state;
+    gae->vp_l0_host &= state;
+
+    *len_out = 0;
+    return CXL_MBOX_SUCCESS;
+}
+
 /* CXL r3.1 Section 8.2.9.9.1.1: Identify Memory Device (Opcode 4000h) */
 static CXLRetCode cmd_identify_memory_device(const struct cxl_cmd *cmd,
                                              uint8_t *payload_in,
@@ -9190,6 +9535,27 @@ static const struct cxl_cmd cxl_cmd_set_pbr_switch_rgt[256][256] = {
 };
 
 /*
+ * GAE Management Command Set, mandatory (5900h to 5902h) or optional
+ * (5903h, 5904h) on the MCTP-based CCI of a PBR switch with GAEs, and
+ * prohibited on a Switch Host Mailbox (CXL r4.0 Section 7.7.15, Table
+ * 8-397). The spec lists no command effects for any of them.
+ */
+static const struct cxl_cmd cxl_cmd_set_gae_mgmt[256][256] = {
+    [GAE_MGMT][IDENTIFY_VCS_GAE] = { "GAE_MGMT_IDENTIFY_VCS_GAE",
+                                     cmd_gae_identify_vcs_gae, 3, 0 },
+    [GAE_MGMT][GET_VCS_PID_ACCESS_VECTORS] = {
+        "GAE_MGMT_GET_VCS_PID_ACCESS_VECTORS",
+        cmd_gae_get_vcs_access_vectors, 0xc, 0 },
+    [GAE_MGMT][CONFIGURE_VCS_PID_ACCESS] = {
+        "GAE_MGMT_CONFIGURE_VCS_PID_ACCESS",
+        cmd_gae_configure_vcs_pid_access, 0x18, 0 },
+    [GAE_MGMT][GET_VENDPREFIXL0_STATE] = { "GAE_MGMT_GET_VENDPREFIXL0_STATE",
+        cmd_gae_get_vendprefixl0_state, 1, 0 },
+    [GAE_MGMT][SET_VENDPREFIXL0_STATE] = { "GAE_MGMT_SET_VENDPREFIXL0_STATE",
+        cmd_gae_set_vendprefixl0_state, 3, 0 },
+};
+
+/*
  * The Generic Component and Physical Switch commands of the MCTP-based CCI
  * of a PBR switch, the Switch MCTP column of CXL r4.0 Tables 8-215 and
  * 8-397, but for those of the PBR Component and PBR Switch Command Sets:
@@ -9622,6 +9988,9 @@ void cxl_initialize_mailbox_swcci(CXLCCI *cci, DeviceState *intf,
         if (pbr->num_rgts) {
             cxl_copy_cci_commands(cci, cxl_cmd_set_pbr_switch_rgt);
         }
+        if (pbr->gaes) {
+            cxl_copy_cci_commands(cci, cxl_cmd_set_gae_mgmt);
+        }
     }
     cxl_init_cci(cci, payload_max);
 }
@@ -9630,8 +9999,9 @@ void cxl_initialize_mailbox_swcci(CXLCCI *cci, DeviceState *intf,
  * The MCTP-based CCI of the PBR switch @d, hosted by the switch: the
  * Generic Component, Physical Switch, PBR Component and PBR Switch
  * Command Sets, as CXL r4.0 Tables 8-215 and 8-397 require on the Switch
- * MCTP CCI of a PBR switch, and the Virtual Switch Command Set, which
- * Section 7.6.7.2 requires of a switch with more than one VCS.
+ * MCTP CCI of a PBR switch, the GAE Management Command Set, if the switch
+ * supports GAEs, and the Virtual Switch Command Set, which Section
+ * 7.6.7.2 requires of a switch with more than one VCS.
  */
 void cxl_initialize_pbr_switch_fm_cci(CXLCCI *cci, DeviceState *d,
                                       size_t payload_max)
@@ -9644,6 +10014,9 @@ void cxl_initialize_pbr_switch_fm_cci(CXLCCI *cci, DeviceState *d,
     cxl_copy_cci_commands(cci, cxl_cmd_set_pbr_switch_vcs);
     if (pbr->num_rgts) {
         cxl_copy_cci_commands(cci, cxl_cmd_set_pbr_switch_rgt);
+    }
+    if (pbr->gaes) {
+        cxl_copy_cci_commands(cci, cxl_cmd_set_gae_mgmt);
     }
     cci->d = d;
     cci->intf = d;
