@@ -80,6 +80,8 @@ enum {
         #define SET_INTERRUPT_POLICY   0x3
         #define GET_MCTP_EVENT_INTERRUPT_POLICY 0x4
         #define SET_MCTP_EVENT_INTERRUPT_POLICY 0x5
+        #define GET_GAM_BUFFER 0x9
+        #define SET_GAM_BUFFER 0xA
     FIRMWARE_UPDATE = 0x02,
         #define GET_INFO      0x0
         #define TRANSFER      0x1
@@ -5356,6 +5358,79 @@ static CXLRetCode cmd_gae_set_idt_entries(const struct cxl_cmd *cmd,
     return CXL_MBOX_SUCCESS;
 }
 
+/*
+ * CXL r4.0 Section 8.2.10.2.11: Get GAM Buffer (Opcode 0109h), Table
+ * 8-242: Valid, Buffer Overflow and the address of the GAM Buffer, and
+ * the Head Index, where the GAE logs the next GFD Async Message
+ */
+static CXLRetCode cmd_gae_get_gam_buffer(const struct cxl_cmd *cmd,
+                                         uint8_t *payload_in, size_t len_in,
+                                         uint8_t *payload_out,
+                                         size_t *len_out, CXLCCI *cci)
+{
+    CXLGAE *gae = cxl_gae_from_cci(cci);
+
+    if (!gae) {
+        return CXL_MBOX_UNSUPPORTED;
+    }
+
+    stq_le_p(payload_out, gae->gam_buf |
+             (uint64_t)gae->gam_head << CXL_GAE_GAM_INDEX_SHIFT);
+    *len_out = 8;
+    return CXL_MBOX_SUCCESS;
+}
+
+/* Clear Overflow, Table 8-243 */
+#define CXL_GAE_GAM_CLEAR_OVERFLOW BIT_ULL(1)
+
+/*
+ * CXL r4.0 Section 8.2.10.2.12: Set GAM Buffer (Opcode 010Ah), Table 8-243
+ *
+ * The spec gives the GAM Buffer no size (Section 7.7.2.7): it has
+ * x-gae-gam-entries entries, 256 by default, all that the 8-bit Head and
+ * Tail Index address, and a Tail Index past its end is Invalid Input.
+ * Nor does it say what happens to Head when the buffer moves: a buffer
+ * that becomes valid, or valid at another address, starts empty, with
+ * Head at Tail. Otherwise Tail says how far the host has read, and
+ * Valid 0 stops the GAE logging. Clear Overflow clears Buffer Overflow,
+ * which nothing else does.
+ */
+static CXLRetCode cmd_gae_set_gam_buffer(const struct cxl_cmd *cmd,
+                                         uint8_t *payload_in, size_t len_in,
+                                         uint8_t *payload_out,
+                                         size_t *len_out, CXLCCI *cci)
+{
+    CXLGAE *gae = cxl_gae_from_cci(cci);
+    uint64_t in = ldq_le_p(payload_in);
+    uint64_t addr = in & CXL_GAE_GAM_ADDR_MASK;
+    uint8_t tail = in >> CXL_GAE_GAM_INDEX_SHIFT;
+    uint64_t buf;
+
+    if (!gae) {
+        return CXL_MBOX_UNSUPPORTED;
+    }
+    if (tail >= gae->gam_entries) {
+        return CXL_MBOX_INVALID_INPUT;
+    }
+
+    buf = gae->gam_buf;
+    if (in & CXL_GAE_GAM_CLEAR_OVERFLOW) {
+        buf &= ~CXL_GAE_GAM_OVERFLOW;
+    }
+    if ((in & CXL_GAE_GAM_VALID) &&
+        (!(buf & CXL_GAE_GAM_VALID) ||
+         (buf & CXL_GAE_GAM_ADDR_MASK) != addr)) {
+        gae->gam_head = tail;
+    }
+    /* Bits[4:2] and Bits[55:52] are reserved */
+    gae->gam_buf = (in & CXL_GAE_GAM_VALID) | addr |
+        (buf & CXL_GAE_GAM_OVERFLOW);
+    gae->gam_tail = tail;
+
+    *len_out = 0;
+    return CXL_MBOX_SUCCESS;
+}
+
 /* CXL r4.0 Section 7.7.15.1, Table 7-184 */
 typedef struct CXLGAEIdentifyVCSIn {
     uint8_t vcs_id;
@@ -10045,10 +10120,15 @@ static const struct cxl_cmd cxl_cmd_set_pbr_switch_rgt[256][256] = {
 
 /*
  * The commands of a GAE (CXL r4.0 Section 7.7.2.6), on a CCI of the
- * upstream port of its VCS: the GAE Command Set, mandatory for a GAE on a
- * Switch Host Mailbox (Section 7.7.14, Table 8-397).
+ * upstream port of its VCS: Get and Set GAM Buffer, mandatory for a GAE
+ * on a switch (Table 8-215), and the GAE Command Set, mandatory for a GAE
+ * on a Switch Host Mailbox (Section 7.7.14, Table 8-397).
  */
 static const struct cxl_cmd cxl_cmd_set_gae[256][256] = {
+    [EVENTS][GET_GAM_BUFFER] = { "EVENTS_GET_GAM_BUFFER",
+                                 cmd_gae_get_gam_buffer, 0, 0 },
+    [EVENTS][SET_GAM_BUFFER] = { "EVENTS_SET_GAM_BUFFER",
+                                 cmd_gae_set_gam_buffer, 8, 0 },
     [GAE][IDENTIFY_GAE] = { "GAE_IDENTIFY_GAE", cmd_gae_identify_gae, 2, 0 },
     [GAE][GET_PID_INTERRUPT_VECTOR] = { "GAE_GET_PID_INTERRUPT_VECTOR",
         cmd_gae_get_pid_int_vector, 9, 0 },
