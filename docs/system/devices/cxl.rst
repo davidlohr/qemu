@@ -493,8 +493,8 @@ Section 8.2.10.8) as well as the commands of any switch:
   PID of the switch, and promotes the secondary FM.
 * Read CDAT returns, for Target PID FFFh or the PID of the switch, the
   CDAT of the upstream port that the CCI is a function of, as the host
-  reads it over DOE. No GAE is modeled, so any other Target PID is
-  Invalid Input.
+  reads it over DOE. The routing path CDAT that a GAE produces for
+  G-FAM is not modeled, so any other Target PID is Invalid Input.
 
 The PID and the FM registrations belong to the switch, and apply to all
 its CCIs (CXL r4.0 Section 8.2.10.8.2). Type 3 devices are not PBR
@@ -580,8 +580,9 @@ For instance::
 
 The commands implemented are:
 
-* Identify PBR Switch reports the numbers of DRTs and RGTs, no GAE, and,
-  if the switch has RGTs, the Random dynamic routing mode as supported.
+* Identify PBR Switch reports the numbers of DRTs and RGTs, the VCSs
+  with a GAE, as described under Global Memory Access Endpoints, and, if
+  the switch has RGTs, the Random dynamic routing mode as supported.
 * Get PID Target List lists the targets to which the FM may assign
   PIDs: the edge ports of the switch, in ascending physical port order,
   with their Target ID. Each upstream port connected to a root port is
@@ -711,8 +712,10 @@ of its upstream port. It carries the commands that Tables 8-215 and
 Background Operation Status, Get and Set Response Message Limit, Get
 Supported Logs, Get Log, the PBR Component Command Set, Identify Switch
 Device, Get Physical Port State and the PBR Switch Command Set, with no
-need for ``x-mailbox-fmapi``, and Get Virtual CXL Switch Info, described
-under Downstream Edge Switches. It is gated for FMs other than the primary
+need for ``x-mailbox-fmapi``, Get Virtual CXL Switch Info, described
+under Downstream Edge Switches, and, with ``gaes=on``, the GAE
+Management Command Set, described under Global Memory Access Endpoints.
+It is gated for FMs other than the primary
 FM as the Switch Mailbox CCI is. Its maximum message payload is 1024
 bytes, the most that Identify can report. On it, Identify reports the
 PCIe IDs of the ``vid``, ``did``, ``ssvid`` and ``ssid`` properties of
@@ -1067,11 +1070,135 @@ the spec leaves room:
 The host interface of a GFD, which a host reaches through its GAE, and
 its GDT, are not modeled.
 
+Global Memory Access Endpoints
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+A host manages its access to G-FAM through the Global Memory Access
+Endpoint (GAE) of its VCS (CXL r4.0 Section 7.7.2.6), a Mailbox CCI
+presented to the host as a PCIe endpoint in the upstream port of the
+VCS: a Switch Mailbox CCI function with ``gae=on``. Its switch must
+have ``gaes=on``, which says that it supports GAEs, and gives its
+MCTP-based CCI the GAE Management Command Set, which the FM uses. For
+instance, for pbr0 above::
+
+  -device cxl-pbr-switch,id=pbr0,sn=0x5000,gaes=on \
+  ...
+  -device cxl-switch-mailbox-cci,bus=root_port0,addr=0.1,target=us0,gae=on
+
+The GAE of a Downstream ES VCS, in its vUSP, which configures the FAST
+and LDST of its Edge DSPs, is not modeled: ``gae=on`` on a function
+whose target is a vUSP fails to realize, as it does on a switch without
+``gaes=on`` and on an HBR switch. The resources of the GAE are
+properties of the function:
+
+* ``gae-threads``, 1 to 256, by default 4: its proxy threads, which
+  Identify GAE reports, all free, as proxying is not modeled yet.
+* ``gae-max-pids``, 1 to 4095, by default 64: the PIDs that the FM may
+  enable at once in the GFD Mapping Vector (GMV) and VendPrefixL0
+  Target Vector (VTV).
+* ``gae-fast-segments``, a power of 2 up to 16384, by default 16, and
+  ``gae-idt-entries``, 1 to 16384, by default 64: the entries of the
+  FAST and IDT of the upstream port. The spec recommends 4K to 16K
+  (CXL r4.0 Section 7.7.2.4); smaller tables are read in one response,
+  and nothing decodes addresses through them.
+* ``x-gae-gam-entries``, for testing, 2 to 256, by default 256: the
+  entries of the GAM Buffer, whose size the spec does not give. Its
+  8-bit Head and Tail Index address 256.
+
+The FM sees the GAE in the GAE Support Map of Identify PBR Switch, and
+in the GAE Support bit of the upstream port in Get Physical Port State,
+bit 4 of its Current Port Configuration State. On the MCTP-based CCI of
+a switch with ``gaes=on``, and, with ``x-mailbox-fmapi=on``, on its
+Switch Mailbox CCIs, against CXL r4.0 Table 8-397, the FM has the GAE
+Management Command Set (opcodes 59xxh, Section 7.7.15):
+
+* Identify VCS GAE reports the GAE of a VCS as Identify GAE does to the
+  host.
+* Get VCS PID Access Vectors reads the GMV and VTV.
+* Configure VCS PID Access enables and disables PIDs in them, and keeps
+  the latency and bandwidth of the path to each PID enabled in either.
+  Enabling more PIDs than ``gae-max-pids`` is Invalid Input, a code
+  the spec does not give, as are PID FFFh, a reserved operation, and
+  Update Latency/BW for a PID that is not enabled. The change
+  notification that the GAE sends the host is not defined, and not
+  modeled.
+* Get and Set VendPrefixL0 State keep the VendPrefixL0 setting of the
+  VCS. Reserved bits are ignored, and what the FM disables the host
+  loses. A switch has them with ``gaes=on``, which the spec takes to
+  mean that it supports VendPrefixL0 (CXL r4.0 Section 7.7.15.5), but
+  no VendPrefixL0 TLP prefix is modeled: the setting is only kept and
+  reported.
+
+A VCS that does not exist, or has no GAE, is Invalid Input.
+
+On the Switch Mailbox CCI of the GAE, the host has Get and Set GAM
+Buffer and the GAE Command Set (opcodes 58xxh, Section 7.7.14), but for
+the proxy commands, 5809h to 580Bh, which are not supported yet:
+
+* Identify GAE reports ``gae-max-pids``, the VendPrefixL0 support that
+  the FM allows, that the GIM bit of FAST entries is configurable, the
+  threads, and, for vPPB 0, the upstream port, ``gae-fast-segments``
+  segments. The downstream ports report none, as their peer FASTs are
+  not modeled.
+* Get PID Access Vectors reads the GMV and VTV, with Number of Bytes at
+  4h: CXL r4.0 Table 7-164 prints 1h, inside Start Byte.
+* Get PID Interrupt Vector reads the PIDs that GAMs came from, which
+  none does yet. Clear on Read clears the whole vector, as Table 7-161
+  says, not just the bytes read. As "no interrupts" may be "lost"
+  between the read and the clear, Clear on Read of more bytes than the
+  response can hold is Invalid Input, and clears nothing. The spec
+  names no error for a range past the end of the vector: Invalid Input,
+  as for Get PID Access Vectors.
+* Get FAST/IDT Capabilities reports, for vPPB 0, the FAST and IDT as
+  the host configured them, and the PIDs of the Host Edge Port; for a
+  downstream port, no FAST or IDT, and the PID of its Downstream Edge
+  Port, or none for a vDSP.
+* Set FAST/IDT Configuration configures vPPB 0 only. FabricBase and
+  FabricLimit are aligned to the segment size, Limit above Base, unless
+  either is 0, which disables the FAST, and the FAST has a segment for
+  each segment between them. The spec has the FAST hit "between
+  FabricBase and FabricLimit inclusive" (Section 7.7.2.4), but its
+  example, and the alignment of Limit, make Limit the end of the range:
+  QEMU takes it to be exclusive. The host may enable VendPrefixL0 only
+  as far as the FM allows it.
+* Set FAST Segment Entries checks that Interleave Mode and Granularity
+  are not reserved, that a direct segment names a PID enabled in the
+  GMV, or in the VTV for a GIM segment, and that an interleaved one
+  names an interleave set that lies in the IDT. Set IDT DPID Entries
+  checks that each DPID is enabled in the GMV or the VTV, which the
+  spec does not say. A PID that the FM disables later stays in the
+  tables. Both check every entry before they set any, and do not keep
+  reserved fields, or the fields of an entry that is not valid.
+* Get FAST Segment Entries and Get IDT DPID Entries return as many
+  entries as fit the response, and say how many.
+* Set GAM Buffer starts a buffer that becomes valid, or valid at another
+  address, empty, with Head at Tail; the spec does not say. Otherwise it
+  moves Tail. A Tail Index past the end of the buffer is Invalid Input.
+  Valid 0 stops logging. Clear Overflow clears Buffer Overflow.
+
+A count of 0, entries past the end of a table, a vPPB that does not
+exist or has no FAST, and anything else the spec does not allow are
+Invalid Input.
+
+The commands of the GAE come from the host, not from an FM, so the
+restriction of the switch to its primary FM (CXL r4.0 Section
+7.7.12.2) does not apply to them: when an FM claims the switch through
+another mailbox, the host keeps using its GAE, and the Command Effects
+Log of the mailbox of the GAE lists the commands of the GAE with the
+five commands that any FM may send. Every other command, the GAE
+Management Command Set included, stays gated there.
+
+The state of the GAE belongs to the switch: it is cleared when the
+machine is reset, and it is in the migration stream of the function.
+The rest of the function, its PCI configuration and its mailbox, is not
+migrated, as it was not before: after a migration, the guest finds the
+function unconfigured.
+
 Not modeled yet:
 
-* GAEs, the memory of GFDs as hosts access it, the host interface and
-  GDT of GFDs, and GFD Async Messages; routing by the DRTs and RGTs of
-  anything but Fabric Crawl Out, and dynamic routing.
+* The proxying of GFD management commands and GFD Async Messages, the
+  memory of GFDs as hosts access it, and the host interface and GDT of
+  GFDs; routing by the DRTs and RGTs of anything but Fabric Crawl Out,
+  and dynamic routing.
 * Link Partner Info messages and the events of links going up or down.
 * The Hot Reset of a vDSP and a vUSP when they are bound (CXL r4.0
   Section 7.7.11.3.4), unbinding them, and VCSs added at runtime.
