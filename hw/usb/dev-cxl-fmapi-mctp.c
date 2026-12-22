@@ -108,6 +108,7 @@ typedef struct USBCXLMCTPState {
     CXLCCI *cci;
     enum cxl_dev_type type;
     uint8_t my_eid;
+    bool x_gae;
     /* The request message being reassembled, from SOM to EOM */
     bool building_input;
     bool rx_too_big;
@@ -703,6 +704,11 @@ static void usb_cxl_mctp_realize(USBDevice *dev, Error **errp)
 {
     USBCXLMCTPState *s = USB_CXL_MCTP(dev);
 
+    if (s->x_gae && !object_dynamic_cast(OBJECT(s->target), TYPE_CXL_USP)) {
+        error_setg(errp, "x-gae needs a cxl-upstream target");
+        return;
+    }
+
     s->pack = g_malloc0(sizeof(*s->pack) + MCTP_USB_RX_MAX);
     s->tx = g_byte_array_new();
     usb_desc_create_serial(dev);
@@ -728,8 +734,19 @@ static void usb_cxl_mctp_realize(USBDevice *dev, Error **errp)
         s->type = cxl_switch;
         s->cci = &usp->mctpcci;
 
-        cxl_initialize_usp_mctpcci(s->cci, s->target, DEVICE(dev),
-                                   MCTP_CXL_MAILBOX_BYTES);
+        /*
+         * As the GAE of its VCS, the CCI takes the 1024 bytes of Message
+         * Payload the transport reassembles (CXL r4.0 Table 8-216), so
+         * that the vectors and tables of the GAE commands fit in one call.
+         */
+        if (!cxl_initialize_usp_mctpcci(s->cci, s->target, DEVICE(dev),
+                                        s->x_gae ? MCTP_CXL_MAX_PAYLOAD :
+                                        MCTP_CXL_MAILBOX_BYTES,
+                                        s->x_gae, errp)) {
+            g_clear_pointer(&s->tx, g_byte_array_unref);
+            g_clear_pointer(&s->pack, g_free);
+            return;
+        }
         if (usp->pbr &&
             !cxl_pbr_ingress_add(cxl_pbr_get_state(OBJECT(usp->pbr)), s->cci,
                                  CXL_PBR_PID_NONE, errp)) {
@@ -765,6 +782,8 @@ static void usb_cxl_mctp_unrealize(USBDevice *dev)
 static const Property usb_cxl_mctp_properties[] = {
     DEFINE_PROP_LINK("target", USBCXLMCTPState, target, TYPE_DEVICE,
                      DeviceState *),
+    /* Test-only: the MCTP CCI of the upstream port operates as its GAE */
+    DEFINE_PROP_BOOL("x-gae", USBCXLMCTPState, x_gae, false),
 };
 
 static void usb_cxl_mctp_class_initfn(ObjectClass *klass, const void *data)

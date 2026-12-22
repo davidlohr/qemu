@@ -371,8 +371,8 @@ void cxl_initialize_t3_fm_owned_ld_mctpcci(CXLCCI *cci, DeviceState *d,
 void cxl_initialize_t3_ld_cci(CXLCCI *cci, DeviceState *d,
                               DeviceState *intf, size_t payload_max);
 
-void cxl_initialize_usp_mctpcci(CXLCCI *cci, DeviceState *d, DeviceState *intf,
-                                size_t payload_max);
+bool cxl_initialize_usp_mctpcci(CXLCCI *cci, DeviceState *d, DeviceState *intf,
+                                size_t payload_max, bool gae, Error **errp);
 
 #define cxl_device_cap_init(dstate, reg, cap_id, ver)                      \
     do {                                                                   \

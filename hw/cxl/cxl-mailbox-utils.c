@@ -11622,16 +11622,35 @@ static const struct cxl_cmd cxl_cmd_set_usp_mctp[256][256] = {
                                      cmd_tunnel_management_cmd, ~0, 0 },
 };
 
-void cxl_initialize_usp_mctpcci(CXLCCI *cci, DeviceState *d, DeviceState *intf,
-                                size_t payload_max)
+/*
+ * With @gae, test-only, the CCI also operates as the GAE of the VCS of
+ * upstream port @d, as "A Mailbox CCI configured for FM use is permitted
+ * to" do, with the GAE commands that "may optionally be supported" then
+ * (CXL r4.0 Table 8-397 footnote 4, Switch MCTP column of 5800h-580Bh).
+ * The GAE stays that of the Switch Mailbox CCI with gae=on, which must be
+ * realized first: its function does the DMA of the GAE.
+ */
+bool cxl_initialize_usp_mctpcci(CXLCCI *cci, DeviceState *d, DeviceState *intf,
+                                size_t payload_max, bool gae, Error **errp)
 {
     CXLPBRSwitch *pbr;
 
-    cxl_copy_cci_commands(cci, cxl_cmd_set_usp_mctp);
     cci->d = d;
     cci->intf = intf;
+    if (gae && !cxl_gae_from_cci(cci)) {
+        error_setg(errp, "x-gae needs the upstream port of a PBR switch "
+                   "whose VCS has a GAE, a cxl-switch-mailbox-cci with "
+                   "gae=on realized before");
+        cci->d = NULL;
+        cci->intf = NULL;
+        return false;
+    }
+    cxl_copy_cci_commands(cci, cxl_cmd_set_usp_mctp);
     if (cxl_pbr_state_from_cci(cci)) {
         cxl_copy_cci_commands(cci, cxl_cmd_set_pbr_component);
+    }
+    if (gae) {
+        cxl_copy_cci_commands(cci, cxl_cmd_set_gae);
     }
     /*
      * The PBR Switch Command Set is required on the MCTP-based CCIs of a
@@ -11645,4 +11664,6 @@ void cxl_initialize_usp_mctpcci(CXLCCI *cci, DeviceState *d, DeviceState *intf,
         }
     }
     cxl_init_cci(cci, payload_max);
+
+    return true;
 }
