@@ -215,6 +215,30 @@ CXLRetCode cxl_event_clear_records(CXLDeviceState *cxlds,
     log = &cxlds->event_logs[log_type];
 
     QEMU_LOCK_GUARD(&log->lock);
+
+    /*
+     * "Clear All Events - When set, the device shall clear all events that
+     * it currently has stored internally for the requested Event Log. Clear
+     * All Events is only allowed when the Event Log has overflowed;
+     * otherwise, the device shall return Invalid Input."
+     * Number of Event Record Handles: "If Clear All Events is set, this
+     * shall be 0."
+     *   -- CXL r4.0 Section 8.2.10.2.3, Table 8-233
+     *
+     * The log has overflowed while Get Event Records reports it so, that is
+     * while the overflow error count is not 0.
+     */
+    if (pl->clear_flags & CXL_CLEAR_EVENT_FLAG_ALL) {
+        if (pl->nr_recs || !log->overflow_err_count) {
+            return CXL_MBOX_INVALID_INPUT;
+        }
+        while (!cxl_event_empty(log)) {
+            cxl_event_delete_head(cxlds, log_type, log);
+        }
+        reset_overflow(log);
+        return CXL_MBOX_SUCCESS;
+    }
+
     /*
      * Must iterate the queue twice.
      * "The device shall verify the event record handles specified in the input
@@ -222,23 +246,27 @@ CXLRetCode cxl_event_clear_records(CXLDeviceState *cxlds,
      * record that will not be cleared when Clear Event Records is executed,
      * the device shall return the Invalid Handle return code and shall not
      * clear any of the specified event records."
-     *   -- CXL r3.1 Section 8.2.9.2.3: Clear Event Records (0101h)
+     * "All event record handles shall be nonzero value. A value of 0 shall be
+     * treated by the device as an invalid handle."
+     *   -- CXL r4.0 Section 8.2.10.2.3: Clear Event Records (0101h)
+     *
+     * The records are cleared oldest first, so the handles must be those of
+     * the oldest records, in order: any other handle, or one past the last
+     * record, leaves an older record behind or names none.
      */
     entry = cxl_event_get_head(log);
-    for (nr = 0; entry && nr < pl->nr_recs; nr++) {
+    for (nr = 0; nr < pl->nr_recs; nr++) {
         uint16_t handle = pl->handle[nr];
 
         /* NOTE: Both handles are little endian. */
-        if (handle == 0 || entry->data.hdr.handle != handle) {
-            return CXL_MBOX_INVALID_INPUT;
+        if (!entry || handle == 0 || entry->data.hdr.handle != handle) {
+            return CXL_MBOX_INVALID_HANDLE;
         }
         entry = cxl_event_get_next(entry);
     }
 
-    entry = cxl_event_get_head(log);
-    for (nr = 0; entry && nr < pl->nr_recs; nr++) {
+    for (nr = 0; nr < pl->nr_recs; nr++) {
         cxl_event_delete_head(cxlds, log_type, log);
-        entry = cxl_event_get_head(log);
     }
 
     return CXL_MBOX_SUCCESS;

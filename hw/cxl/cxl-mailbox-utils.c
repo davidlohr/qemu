@@ -533,8 +533,9 @@ static CXLRetCode cmd_events_clear_records(const struct cxl_cmd *cmd,
 
     pl = (CXLClearEventPayload *)payload_in;
 
+    /* CXL r4.0 Table 8-233: 6 bytes and the Event Record Handles */
     if (len_in < sizeof(*pl) ||
-        len_in < sizeof(*pl) + sizeof(*pl->handle) * pl->nr_recs) {
+        len_in != sizeof(*pl) + sizeof(*pl->handle) * pl->nr_recs) {
         return CXL_MBOX_INVALID_PAYLOAD_LENGTH;
     }
 
