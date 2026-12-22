@@ -49,7 +49,7 @@
     "-device cxl-pbr-switch,id=pbr0,sn=" stringify(PBR0_SN) \
     ",x-mailbox-fmapi=on "
 
-#define QEMU_HOST \
+#define QEMU_HOST_PORTS \
     "-machine q35,cxl=on " \
     "-object memory-backend-ram,id=vmem0,size=256M " \
     "-device pxb-cxl,id=cxl.1,bus=pcie.0,bus_nr=12 " \
@@ -59,9 +59,14 @@
     "-device cxl-downstream,id=dsp0,bus=us0,port=" stringify(PBR0_DSP) \
     ",chassis=0,slot=4 " \
     "-device cxl-type3,id=t3a,bus=dsp0,volatile-memdev=vmem0,sn=0x3 " \
-    "-device cxl-switch-mailbox-cci,id=swcci0,bus=pcie.0,addr=0x5," \
-    "target=us0 " \
     "-M cxl-fmw.0.targets.0=cxl.1,cxl-fmw.0.size=4G "
+
+/* The Switch Mailbox CCI of us0, with @props added to its options */
+#define QEMU_SWCCI0(props) \
+    "-device cxl-switch-mailbox-cci,id=swcci0,bus=pcie.0,addr=0x5," \
+    "target=us0" props " "
+
+#define QEMU_HOST QEMU_HOST_PORTS QEMU_SWCCI0("")
 
 #define QEMU_GFD(id, sw, port, sn) \
     "-device cxl-gfd,id=" id ",pbr-switch=" sw ",pbr-port=" \
@@ -82,6 +87,40 @@
     "-device cxl-pbr-link,id=isl0,a=pbr0,a-port=" stringify(PBR0_FPORT) \
     ",b=pbr1,b-port=" stringify(PBR1_FPORT) " " \
     QEMU_GFD("gfd2", "pbr1", PBR1_GFD2, GFD2_SN)
+
+/*
+ * As GFAM_BASE, but pbr0 supports GAEs, and the Switch Mailbox CCI of us0
+ * is the GAE of VCS 0, with 2 proxy threads and a GAM Buffer of 4 entries
+ */
+#define SWCCI0_DEVFN        QPCI_DEVFN(0x5, 0)
+#define SWCCI1_DEVFN        QPCI_DEVFN(0x6, 0)
+#define GAE_THREADS         2
+#define GAE_GAM_ENTRIES     4
+#define GAE_PROPS \
+    ",gae=on,gae-threads=" stringify(GAE_THREADS) \
+    ",x-gae-gam-entries=" stringify(GAE_GAM_ENTRIES)
+#define QEMU_PBR0_GAES \
+    "-device cxl-pbr-switch,id=pbr0,sn=" stringify(PBR0_SN) \
+    ",x-mailbox-fmapi=on,gaes=on "
+#define GAE_BASE_PROPS(props) \
+    QEMU_PBR0_GAES QEMU_HOST_PORTS QEMU_SWCCI0(props) \
+    QEMU_GFD("gfd0", "pbr0", PBR0_GFD0, GFD0_SN) \
+    QEMU_GFD("gfd1", "pbr0", PBR0_GFD1, GFD1_SN)
+#define GAE_BASE GAE_BASE_PROPS(GAE_PROPS)
+
+/*
+ * Plus a second VCS of pbr0, VCS 1, whose upstream port us1, physical
+ * port 3, is below another root port, with a Switch Mailbox CCI that is
+ * no GAE
+ */
+#define PBR0_USP1           3
+#define GAE_TWO_VCS \
+    GAE_BASE \
+    "-device cxl-rp,id=rp1,bus=cxl.1,port=1,chassis=0,slot=3 " \
+    "-device cxl-upstream,id=us1,bus=rp1,port=" stringify(PBR0_USP1) \
+    ",sn=0x1235,pbr-switch=pbr0,vcs-id=1 " \
+    "-device cxl-switch-mailbox-cci,id=swcci1,bus=pcie.0,addr=0x6," \
+    "target=us1 "
 
 /* CXL r4.0 Table 8-215 and Table 8-397 */
 #define CXL_OP_IDENTIFY                 0x0001
@@ -130,6 +169,24 @@
 #define CXL_OP_GET_PBR_LINK_PARTNER     0x5702
 #define CXL_OP_GET_PID_TARGET_LIST      0x5703
 #define CXL_OP_SET_DRT                  0x5709
+#define CXL_OP_IDENTIFY_PBR_SWITCH      0x5700
+#define CXL_OP_CONFIGURE_PID_ASSIGNMENT 0x5704
+#define CXL_OP_GET_GAM_BUFFER           0x0109
+#define CXL_OP_SET_GAM_BUFFER           0x010a
+#define CXL_OP_IDENTIFY_GAE             0x5800
+#define CXL_OP_GET_PID_INT_VECTOR       0x5801
+#define CXL_OP_GET_PID_ACCESS_VECTORS   0x5802
+#define CXL_OP_GET_FAST_IDT_CAPS        0x5803
+#define CXL_OP_SET_FAST_IDT_CONFIG      0x5804
+#define CXL_OP_GET_FAST_ENTRIES         0x5805
+#define CXL_OP_SET_FAST_ENTRIES         0x5806
+#define CXL_OP_GET_IDT_ENTRIES          0x5807
+#define CXL_OP_SET_IDT_ENTRIES          0x5808
+#define CXL_OP_IDENTIFY_VCS_GAE         0x5900
+#define CXL_OP_GET_VCS_ACCESS_VECTORS   0x5901
+#define CXL_OP_CONFIGURE_VCS_PID_ACCESS 0x5902
+#define CXL_OP_GET_VENDPREFIXL0_STATE   0x5903
+#define CXL_OP_SET_VENDPREFIXL0_STATE   0x5904
 
 /* CXL r4.0 Table 8-208: Command Return Codes not in libqos/cxl-mbox.h */
 #define CXL_MBOX_RC_INVALID_HANDLE      0x000e
@@ -397,6 +454,46 @@ static const BadConfig bad_configs[] = {
         "dmp-block-size-mask=0x20000000",
         "*GFD 'gfd0': dmp-block-size-mask must have bits 5:0 and 63:52 "
         "clear, and bit 28 set: 256 MiB blocks*",
+    }, {
+        /* CXL r4.0 Section 7.7.2.6: a GAE is in the USP of a PBR switch */
+        "gae-hbr",
+        "-machine q35,cxl=on "
+        "-device pxb-cxl,id=cxl.1,bus=pcie.0,bus_nr=12 "
+        "-device cxl-rp,id=rp0,bus=cxl.1,port=0,chassis=0,slot=2 "
+        "-device cxl-upstream,id=us0,bus=rp0,port=2,sn=0x1234 "
+        QEMU_SWCCI0(",gae=on"),
+        "*gae=on needs a target that is an upstream port of a PBR switch*",
+    }, {
+        /* The GAE Management Command Set of pbr0 needs gaes=on */
+        "gae-no-gaes",
+        QEMU_PBR0 QEMU_HOST_PORTS QEMU_SWCCI0(",gae=on"),
+        "*gae=on needs PBR switch 'pbr0' with gaes=on*",
+    }, {
+        /* The GAE of a vUSP would configure peer FASTs and the LDST */
+        "gae-vusp",
+        GAE_BASE
+        "-device cxl-pbr-switch,id=pbr2,sn=0x5002,gaes=on "
+        "-device cxl-downstream,id=dsp1,bus=us0,port=1,chassis=0,slot=5 "
+        "-device cxl-upstream,id=vus0,bus=dsp1,port=0,pbr-switch=pbr2 "
+        "-device cxl-switch-mailbox-cci,id=swcci2,bus=pcie.0,addr=0x7,"
+        "target=vus0,gae=on",
+        "*gae=on: 'vus0' is the vUSP of a Downstream ES VCS, whose GAE is "
+        "not modeled*",
+    }, {
+        /* Table 7-168: "0 or a power of 2" */
+        "gae-fast-segments",
+        GAE_BASE_PROPS(",gae=on,gae-fast-segments=12"),
+        "*gae-fast-segments must be a power of 2 up to 16384*",
+    }, {
+        /* Table 7-159: 12 bits, and PID FFFh is reserved */
+        "gae-max-pids",
+        GAE_BASE_PROPS(",gae=on,gae-max-pids=4096"),
+        "*gae-max-pids must be 1 to 4095*",
+    }, {
+        /* Tables 8-242 and 8-243: 8-bit Head and Tail Index */
+        "x-gae-gam-entries",
+        GAE_BASE_PROPS(",gae=on,x-gae-gam-entries=257"),
+        "*x-gae-gam-entries must be 2 to 256*",
     }, {
         "max-extents",
         QEMU_PBR0 "-device cxl-gfd,id=gfd0,pbr-switch=pbr0,sn=1,"
@@ -2521,6 +2618,1140 @@ static void test_gfd_dc_migrate(void)
     unlink(path);
 }
 
+/*
+ * The GAE of VCS 0 of pbr0, the Switch Mailbox CCI of us0, which the host
+ * uses (CXL r4.0 Section 7.7.14), and which the FM uses for the GAE
+ * Management Command Set as well (Section 7.7.15), with x-mailbox-fmapi
+ */
+
+/* The PIDs used as those of GFDs, which need not exist */
+#define GAE_PID_A                       0x200
+#define GAE_PID_B                       0x201
+#define HOST_PID                        0x010
+#define DSP0_PID                        0x020
+
+/* The targets of pbr0, by Target ID (Get PID Target List) */
+#define PBR0_TARGET_DSP0                0
+#define PBR0_TARGET_USP                 1
+
+/* The GAE defaults, CXL r4.0 Tables 7-159 and 7-168 */
+#define GAE_MAX_PIDS                    64
+#define GAE_FAST_SEGS                   16
+#define GAE_IDT_ENTRIES                 64
+/* vPPBs of VCS 0: us0 and dsp0 */
+#define GAE_VCS0_VPPBS                  2
+
+/* Configure VCS PID Access operations, CXL r4.0 Table 7-186 */
+#define GMV_ENABLE                      0x0
+#define GMV_DISABLE                     0x1
+#define VTV_ENABLE                      0x2
+#define VTV_DISABLE                     0x3
+#define UPDATE_LAT_BW                   0x4
+
+/* The Fabric Segment Size of FSegSz 0, CXL r4.0 Table 7-83 */
+#define SEG_64G                         (64 * GiB)
+
+static void gae_boot(GFamState *s, const char *cmdline)
+{
+    s->qs = qtest_pc_boot("%s", cmdline);
+    cxl_mbox_init_at(&s->mb, s->qs->pcibus, SWCCI0_DEVFN, SWCCI_BAR);
+    claim_pbr0(s);
+}
+
+/*
+ * CXL r4.0 Section 7.7.15.3: Configure VCS PID Access (Opcode 5902h),
+ * Table 7-186, on VCS @vcs. Returns the return code.
+ */
+static uint16_t pid_access(GFamState *s, uint8_t vcs, uint16_t pid,
+                           uint8_t op, uint16_t lat, uint16_t bw)
+{
+    uint8_t in[0x18] = { 0 };
+
+    in[0x0] = vcs;
+    stw_le_p(in + 0x2, pid | op << 12);
+    stq_le_p(in + 0x4, 1000);
+    stw_le_p(in + 0xc, lat);
+    stq_le_p(in + 0xe, 1024);
+    stw_le_p(in + 0x16, bw);
+
+    return cxl_mbox_cmd(&s->mb, CXL_OP_CONFIGURE_VCS_PID_ACCESS, in,
+                        sizeof(in), NULL, NULL);
+}
+
+/*
+ * The byte of the PID Access Vector (CXL r4.0 Table 7-166) that holds the
+ * bit of @pid in the GMV, or in the VTV if @vtv, as Get VCS PID Access
+ * Vectors (Opcode 5901h) on VCS 0, and Get PID Access Vectors (Opcode
+ * 5802h) from the host, return it. Both must agree.
+ */
+static uint8_t access_byte(GFamState *s, bool vtv, uint16_t pid)
+{
+    uint32_t start = (vtv ? 0x200 : 0) + pid / 8;
+    uint8_t vcs_in[0xc] = { 0 }, in[8], out[4 + 1], out2[4 + 1];
+    size_t outlen = sizeof(out), outlen2 = sizeof(out2);
+
+    stl_le_p(vcs_in + 0x4, start);
+    stl_le_p(vcs_in + 0x8, 1);
+    g_assert_cmphex(cxl_mbox_cmd(&s->mb, CXL_OP_GET_VCS_ACCESS_VECTORS,
+                                 vcs_in, sizeof(vcs_in), out, &outlen),
+                    ==, CXL_MBOX_RC_SUCCESS);
+    g_assert_cmpuint(outlen, ==, sizeof(out));
+    g_assert_cmpuint(ldl_le_p(out), ==, 1);
+
+    /* Number of Bytes at 4h, not at 1h as Table 7-164 prints it */
+    stl_le_p(in + 0x0, start);
+    stl_le_p(in + 0x4, 1);
+    g_assert_cmphex(cxl_mbox_cmd(&s->mb, CXL_OP_GET_PID_ACCESS_VECTORS,
+                                 in, sizeof(in), out2, &outlen2),
+                    ==, CXL_MBOX_RC_SUCCESS);
+    g_assert_cmpuint(outlen2, ==, sizeof(out2));
+    g_assert_cmpmem(out2, outlen2, out, outlen);
+
+    return out[4];
+}
+
+/*
+ * CXL r4.0 Section 7.7.13.5: Configure PID Assignment (Opcode 5704h),
+ * Table 7-123: assign @pid to instance 0 of target @target of pbr0
+ */
+static void assign_pid(GFamState *s, uint16_t target, uint16_t pid)
+{
+    uint8_t in[4 + 5] = { 0 };
+
+    stw_le_p(in + 0x2, 1);
+    stw_le_p(in + 0x4, pid);
+    stw_le_p(in + 0x6, target);
+    g_assert_cmphex(cxl_mbox_cmd(&s->mb, CXL_OP_CONFIGURE_PID_ASSIGNMENT,
+                                 in, sizeof(in), NULL, NULL),
+                    ==, CXL_MBOX_RC_SUCCESS);
+}
+
+/*
+ * Check the Identify GAE response (CXL r4.0 Table 7-159) @out of @outlen
+ * bytes: the defaults, with @threads threads, VendPrefixL0 support
+ * @vp_l0, and the FAST segments of the @num vPPBs from @start, 16 for the
+ * upstream port, vPPB 0, and none for the others
+ */
+static void check_identify_gae(const uint8_t *out, size_t outlen,
+                               uint16_t threads, uint8_t vp_l0,
+                               uint8_t start, uint8_t num)
+{
+    int i;
+
+    g_assert_cmpuint(outlen, ==, 8 + 4 * num);
+    g_assert_cmphex(lduw_le_p(out + 0x0), ==,
+                    GAE_MAX_PIDS | vp_l0 << 12 | BIT(14));
+    g_assert_cmpuint(lduw_le_p(out + 0x2), ==, threads);
+    g_assert_cmpuint(lduw_le_p(out + 0x4), ==, threads);
+    g_assert_cmpuint(out[0x6], ==, start);
+    g_assert_cmpuint(out[0x7], ==, num);
+    for (i = 0; i < num; i++) {
+        g_assert_cmpuint(lduw_le_p(out + 8 + 4 * i), ==,
+                         start + i ? 0 : GAE_FAST_SEGS);
+        g_assert_cmpuint(lduw_le_p(out + 8 + 4 * i + 2), ==, 0);
+    }
+}
+
+/*
+ * The FM sees the GAE: Identify PBR Switch (Opcode 5700h) reports it in
+ * the GAE Support Map (CXL r4.0 Table 7-114), and Get Physical Port State
+ * (Opcode 5101h) in the GAE Support bit of the USP (Table 7-21). Without
+ * gae=on, neither does.
+ */
+static void check_gae_support(const char *cmdline, bool gae)
+{
+    uint8_t in[2] = { 1, PBR0_USP }, out[4 + 0x10], id[0xc];
+    size_t outlen = sizeof(out), idlen = sizeof(id);
+    GFamState s;
+
+    gae_boot(&s, cmdline);
+    g_assert_cmphex(cxl_mbox_cmd(&s.mb, CXL_OP_IDENTIFY_PBR_SWITCH, NULL, 0,
+                                 id, &idlen), ==, CXL_MBOX_RC_SUCCESS);
+    g_assert_cmpuint(idlen, ==, sizeof(id));
+    g_assert_cmphex(ldq_le_p(id), ==, gae ? BIT(0) : 0);
+
+    g_assert_cmphex(cxl_mbox_cmd(&s.mb, CXL_OP_GET_PHYSICAL_PORT_STATE,
+                                 in, sizeof(in), out, &outlen),
+                    ==, CXL_MBOX_RC_SUCCESS);
+    g_assert_cmpuint(outlen, ==, sizeof(out));
+    /* Current Port Configuration State 4h, USP, and bit 4, GAE Support */
+    g_assert_cmpuint(out[4 + 0x0], ==, PBR0_USP);
+    g_assert_cmphex(out[4 + 0x1], ==, 0x4 | (gae ? BIT(4) : 0));
+
+    gfam_shutdown(&s);
+}
+
+static void test_gae_support(void)
+{
+    check_gae_support(GAE_BASE, true);
+    check_gae_support(GFAM_BASE, false);
+}
+
+/*
+ * CXL r4.0 Sections 7.7.15.1 and 7.7.14.1: Identify VCS GAE (Opcode 5900h)
+ * for the FM, and Identify GAE (Opcode 5800h) for the host, report the
+ * same: 64 PIDs, the GIM bit configurable, 2 threads, all free, and the
+ * FAST of the upstream port only. vPPBs and VCSs that do not exist, or
+ * have no GAE, are Invalid Input. Without gaes=on, the switch has no GAE
+ * Management Command Set; without gae=on, the host no GAE Command Set.
+ */
+static void test_gae_identify(void)
+{
+    uint8_t vcs_in[3] = { 0, 0, GAE_VCS0_VPPBS };
+    uint8_t in[2] = { 0, GAE_VCS0_VPPBS };
+    uint8_t out[8 + 4 * 4];
+    size_t outlen = sizeof(out);
+    GFamState s;
+
+    gae_boot(&s, GAE_BASE);
+    g_assert_cmphex(cxl_mbox_cmd(&s.mb, CXL_OP_IDENTIFY_VCS_GAE, vcs_in,
+                                 sizeof(vcs_in), out, &outlen),
+                    ==, CXL_MBOX_RC_SUCCESS);
+    check_identify_gae(out, outlen, GAE_THREADS, 0, 0, GAE_VCS0_VPPBS);
+
+    outlen = sizeof(out);
+    g_assert_cmphex(cxl_mbox_cmd(&s.mb, CXL_OP_IDENTIFY_GAE, in, sizeof(in),
+                                 out, &outlen), ==, CXL_MBOX_RC_SUCCESS);
+    check_identify_gae(out, outlen, GAE_THREADS, 0, 0, GAE_VCS0_VPPBS);
+
+    in[0] = 1;
+    in[1] = 1;
+    outlen = sizeof(out);
+    g_assert_cmphex(cxl_mbox_cmd(&s.mb, CXL_OP_IDENTIFY_GAE, in, sizeof(in),
+                                 out, &outlen), ==, CXL_MBOX_RC_SUCCESS);
+    check_identify_gae(out, outlen, GAE_THREADS, 0, 1, 1);
+
+    /* No vPPB 2, no VCS 1 */
+    in[1] = 2;
+    g_assert_cmphex(cxl_mbox_cmd(&s.mb, CXL_OP_IDENTIFY_GAE, in, sizeof(in),
+                                 NULL, NULL), ==, CXL_MBOX_RC_INVALID_INPUT);
+    vcs_in[2] = GAE_VCS0_VPPBS + 1;
+    g_assert_cmphex(cxl_mbox_cmd(&s.mb, CXL_OP_IDENTIFY_VCS_GAE, vcs_in,
+                                 sizeof(vcs_in), NULL, NULL),
+                    ==, CXL_MBOX_RC_INVALID_INPUT);
+    vcs_in[0] = 1;
+    vcs_in[2] = 1;
+    g_assert_cmphex(cxl_mbox_cmd(&s.mb, CXL_OP_IDENTIFY_VCS_GAE, vcs_in,
+                                 sizeof(vcs_in), NULL, NULL),
+                    ==, CXL_MBOX_RC_INVALID_INPUT);
+    vcs_in[0] = 0xff;
+    g_assert_cmphex(cxl_mbox_cmd(&s.mb, CXL_OP_IDENTIFY_VCS_GAE, vcs_in,
+                                 sizeof(vcs_in), NULL, NULL),
+                    ==, CXL_MBOX_RC_INVALID_INPUT);
+    gfam_shutdown(&s);
+
+    gae_boot(&s, GFAM_BASE);
+    vcs_in[0] = 0;
+    g_assert_cmphex(cxl_mbox_cmd(&s.mb, CXL_OP_IDENTIFY_VCS_GAE, vcs_in,
+                                 sizeof(vcs_in), NULL, NULL),
+                    ==, CXL_MBOX_RC_UNSUPPORTED);
+    in[0] = 0;
+    g_assert_cmphex(cxl_mbox_cmd(&s.mb, CXL_OP_IDENTIFY_GAE, in, sizeof(in),
+                                 NULL, NULL), ==, CXL_MBOX_RC_UNSUPPORTED);
+    gfam_shutdown(&s);
+}
+
+/*
+ * CXL r4.0 Section 7.7.15.3: Configure VCS PID Access (Opcode 5902h)
+ * enables and disables PIDs in the GMV and the VTV, which the FM reads
+ * with Get VCS PID Access Vectors (Opcode 5901h) and the host with Get
+ * PID Access Vectors (Opcode 5802h), up to 64 PIDs at once
+ */
+static void test_gae_access(void)
+{
+    uint8_t vcs_in[0xc] = { 0 }, in[8];
+    uint8_t out[4 + 0x400];
+    size_t outlen = sizeof(out);
+    GFamState s;
+    int i;
+
+    gae_boot(&s, GAE_BASE);
+    g_assert_cmphex(access_byte(&s, false, GAE_PID_A), ==, 0);
+
+    g_assert_cmphex(pid_access(&s, 0, GAE_PID_A, GMV_ENABLE, 100, 10),
+                    ==, CXL_MBOX_RC_SUCCESS);
+    /* PID 200h is bit 0 of byte 40h of the GMV */
+    g_assert_cmphex(access_byte(&s, false, GAE_PID_A), ==, 0x01);
+    g_assert_cmphex(access_byte(&s, true, GAE_PID_A), ==, 0);
+    g_assert_cmphex(pid_access(&s, 0, GAE_PID_B, VTV_ENABLE, 100, 10),
+                    ==, CXL_MBOX_RC_SUCCESS);
+    g_assert_cmphex(access_byte(&s, false, GAE_PID_B), ==, 0x01);
+    g_assert_cmphex(access_byte(&s, true, GAE_PID_B), ==, 0x02);
+
+    /* Update Latency/BW of an enabled PID only */
+    g_assert_cmphex(pid_access(&s, 0, GAE_PID_A, UPDATE_LAT_BW, 200, 20),
+                    ==, CXL_MBOX_RC_SUCCESS);
+    g_assert_cmphex(pid_access(&s, 0, 0x300, UPDATE_LAT_BW, 200, 20),
+                    ==, CXL_MBOX_RC_INVALID_INPUT);
+    /* Operation 5h is reserved, as is PID FFFh; VCS 1 has no GAE */
+    g_assert_cmphex(pid_access(&s, 0, GAE_PID_A, 0x5, 0, 0),
+                    ==, CXL_MBOX_RC_INVALID_INPUT);
+    g_assert_cmphex(pid_access(&s, 0, CXL_PBR_PID_NONE, GMV_ENABLE, 0, 0),
+                    ==, CXL_MBOX_RC_INVALID_INPUT);
+    g_assert_cmphex(pid_access(&s, 1, GAE_PID_A, GMV_ENABLE, 0, 0),
+                    ==, CXL_MBOX_RC_INVALID_INPUT);
+
+    g_assert_cmphex(pid_access(&s, 0, GAE_PID_A, GMV_DISABLE, 0, 0),
+                    ==, CXL_MBOX_RC_SUCCESS);
+    g_assert_cmphex(access_byte(&s, false, GAE_PID_A), ==, 0);
+    g_assert_cmphex(pid_access(&s, 0, GAE_PID_A, UPDATE_LAT_BW, 0, 0),
+                    ==, CXL_MBOX_RC_INVALID_INPUT);
+    g_assert_cmphex(pid_access(&s, 0, GAE_PID_B, VTV_DISABLE, 0, 0),
+                    ==, CXL_MBOX_RC_SUCCESS);
+    g_assert_cmphex(access_byte(&s, true, GAE_PID_B), ==, 0);
+
+    /*
+     * 64 PIDs may be enabled at once, in the GMV or the VTV: PID 201h, in
+     * the VTV, and 63 more
+     */
+    g_assert_cmphex(pid_access(&s, 0, GAE_PID_B, VTV_ENABLE, 1, 1),
+                    ==, CXL_MBOX_RC_SUCCESS);
+    for (i = 0; i < GAE_MAX_PIDS - 1; i++) {
+        g_assert_cmphex(pid_access(&s, 0, 0x400 + i, GMV_ENABLE, 1, 1),
+                        ==, CXL_MBOX_RC_SUCCESS);
+    }
+    g_assert_cmphex(pid_access(&s, 0, 0x400 + i, GMV_ENABLE, 1, 1),
+                    ==, CXL_MBOX_RC_INVALID_INPUT);
+    /* Enabling one of them in the VTV takes no more */
+    g_assert_cmphex(pid_access(&s, 0, 0x400, VTV_ENABLE, 1, 1),
+                    ==, CXL_MBOX_RC_SUCCESS);
+    g_assert_cmphex(pid_access(&s, 0, GAE_PID_B, GMV_DISABLE, 0, 0),
+                    ==, CXL_MBOX_RC_SUCCESS);
+    g_assert_cmphex(pid_access(&s, 0, 0x400 + i, GMV_ENABLE, 1, 1),
+                    ==, CXL_MBOX_RC_INVALID_INPUT);
+    g_assert_cmphex(pid_access(&s, 0, GAE_PID_B, VTV_DISABLE, 0, 0),
+                    ==, CXL_MBOX_RC_SUCCESS);
+    g_assert_cmphex(pid_access(&s, 0, 0x400 + i, GMV_ENABLE, 1, 1),
+                    ==, CXL_MBOX_RC_SUCCESS);
+
+    /* The whole PID Access Vector, 400h bytes */
+    stl_le_p(vcs_in + 0x4, 0);
+    stl_le_p(vcs_in + 0x8, 0x400);
+    g_assert_cmphex(cxl_mbox_cmd(&s.mb, CXL_OP_GET_VCS_ACCESS_VECTORS,
+                                 vcs_in, sizeof(vcs_in), out, &outlen),
+                    ==, CXL_MBOX_RC_SUCCESS);
+    g_assert_cmpuint(outlen, ==, 4 + 0x400);
+    g_assert_cmpuint(ldl_le_p(out), ==, 0x400);
+    /* PIDs 400h to 43Fh, bytes 80h to 87h of the GMV; 400h in the VTV */
+    for (i = 0; i < 0x200; i++) {
+        g_assert_cmphex(out[4 + i], ==, i >= 0x80 && i < 0x88 ? 0xff : 0);
+    }
+    for (i = 0x200; i < 0x400; i++) {
+        g_assert_cmphex(out[4 + i], ==, i == 0x280 ? 0x01 : 0);
+    }
+
+    /* Past the end of the vector */
+    stl_le_p(vcs_in + 0x4, 0x3ff);
+    stl_le_p(vcs_in + 0x8, 2);
+    g_assert_cmphex(cxl_mbox_cmd(&s.mb, CXL_OP_GET_VCS_ACCESS_VECTORS,
+                                 vcs_in, sizeof(vcs_in), NULL, NULL),
+                    ==, CXL_MBOX_RC_INVALID_INPUT);
+    stl_le_p(vcs_in + 0x4, 0xffffffff);
+    stl_le_p(vcs_in + 0x8, 2);
+    g_assert_cmphex(cxl_mbox_cmd(&s.mb, CXL_OP_GET_VCS_ACCESS_VECTORS,
+                                 vcs_in, sizeof(vcs_in), NULL, NULL),
+                    ==, CXL_MBOX_RC_INVALID_INPUT);
+    stl_le_p(in + 0x0, 0x3ff);
+    stl_le_p(in + 0x4, 2);
+    g_assert_cmphex(cxl_mbox_cmd(&s.mb, CXL_OP_GET_PID_ACCESS_VECTORS,
+                                 in, sizeof(in), NULL, NULL),
+                    ==, CXL_MBOX_RC_INVALID_INPUT);
+    stl_le_p(in + 0x0, 1);
+    stl_le_p(in + 0x4, 0xffffffff);
+    g_assert_cmphex(cxl_mbox_cmd(&s.mb, CXL_OP_GET_PID_ACCESS_VECTORS,
+                                 in, sizeof(in), NULL, NULL),
+                    ==, CXL_MBOX_RC_INVALID_INPUT);
+    vcs_in[0] = 1;
+    stl_le_p(vcs_in + 0x4, 0);
+    stl_le_p(vcs_in + 0x8, 1);
+    g_assert_cmphex(cxl_mbox_cmd(&s.mb, CXL_OP_GET_VCS_ACCESS_VECTORS,
+                                 vcs_in, sizeof(vcs_in), NULL, NULL),
+                    ==, CXL_MBOX_RC_INVALID_INPUT);
+
+    gfam_shutdown(&s);
+}
+
+/*
+ * CXL r4.0 Section 7.7.14.2: Get PID Interrupt Vector (Opcode 5801h): no
+ * GAM is received, so it is clear. A range past its 200h bytes is
+ * Invalid Input.
+ */
+static void test_gae_pid_int_vector(void)
+{
+    uint8_t in[9] = { 0 }, out[4 + 0x200], zero[0x200] = { 0 };
+    size_t outlen = sizeof(out);
+    GFamState s;
+
+    gae_boot(&s, GAE_BASE);
+    stl_le_p(in + 0x4, 0x200);
+    in[0x8] = BIT(0);
+    g_assert_cmphex(cxl_mbox_cmd(&s.mb, CXL_OP_GET_PID_INT_VECTOR, in,
+                                 sizeof(in), out, &outlen),
+                    ==, CXL_MBOX_RC_SUCCESS);
+    g_assert_cmpuint(outlen, ==, sizeof(out));
+    g_assert_cmpuint(ldl_le_p(out), ==, 0x200);
+    g_assert_cmpmem(out + 4, 0x200, zero, sizeof(zero));
+
+    stl_le_p(in + 0x0, 0x100);
+    stl_le_p(in + 0x4, 0x101);
+    g_assert_cmphex(cxl_mbox_cmd(&s.mb, CXL_OP_GET_PID_INT_VECTOR, in,
+                                 sizeof(in), NULL, NULL),
+                    ==, CXL_MBOX_RC_INVALID_INPUT);
+    gfam_shutdown(&s);
+}
+
+/*
+ * CXL r4.0 Sections 7.7.15.4 and 7.7.15.5: Get and Set VendPrefixL0
+ * State (Opcodes 5903h, 5904h). Identify GAE reports what the FM set,
+ * and the host may enable no more with Set FAST/IDT Configuration
+ * (Opcode 5804h), which Get FAST/IDT Capabilities (Opcode 5803h) reports.
+ */
+static uint8_t get_vp_l0(GFamState *s)
+{
+    uint8_t in[1] = { 0 }, out[1];
+    size_t outlen = sizeof(out);
+
+    g_assert_cmphex(cxl_mbox_cmd(&s->mb, CXL_OP_GET_VENDPREFIXL0_STATE, in,
+                                 sizeof(in), out, &outlen),
+                    ==, CXL_MBOX_RC_SUCCESS);
+    g_assert_cmpuint(outlen, ==, 1);
+
+    return out[0];
+}
+
+static uint16_t set_vp_l0(GFamState *s, uint8_t vcs, uint8_t state)
+{
+    uint8_t in[3] = { vcs, 0, state };
+
+    return cxl_mbox_cmd(&s->mb, CXL_OP_SET_VENDPREFIXL0_STATE, in,
+                        sizeof(in), NULL, NULL);
+}
+
+/*
+ * CXL r4.0 Section 7.7.14.5: Set FAST/IDT Configuration (Opcode 5804h),
+ * Table 7-170
+ */
+static uint16_t set_fast_config(GFamState *s, uint8_t vppb, uint8_t fsegsz,
+                                uint8_t vp_l0, uint64_t base,
+                                uint64_t limit)
+{
+    uint8_t in[0x14] = { vppb, fsegsz, vp_l0 };
+
+    stq_le_p(in + 0x4, base);
+    stq_le_p(in + 0xc, limit);
+
+    return cxl_mbox_cmd(&s->mb, CXL_OP_SET_FAST_IDT_CONFIG, in, sizeof(in),
+                        NULL, NULL);
+}
+
+/*
+ * CXL r4.0 Section 7.7.14.4: Get FAST/IDT Capabilities (Opcode 5803h),
+ * Table 7-168, of vPPB @vppb, into @out of 1Ah + 16 bytes. Returns its
+ * length.
+ */
+static size_t get_fast_caps(GFamState *s, uint8_t vppb, uint8_t *out)
+{
+    uint8_t in[4] = { vppb };
+    size_t outlen = 0x1a + 16;
+
+    g_assert_cmphex(cxl_mbox_cmd(&s->mb, CXL_OP_GET_FAST_IDT_CAPS, in,
+                                 sizeof(in), out, &outlen),
+                    ==, CXL_MBOX_RC_SUCCESS);
+    g_assert_cmpuint(out[0x0], ==, vppb);
+
+    return outlen;
+}
+
+static void test_gae_vendprefixl0(void)
+{
+    uint8_t in[2] = { 0, 1 }, out[0x1a + 16];
+    size_t outlen = sizeof(out);
+    GFamState s;
+
+    gae_boot(&s, GAE_BASE);
+    g_assert_cmphex(get_vp_l0(&s), ==, 0);
+    g_assert_cmphex(set_fast_config(&s, 0, 0, BIT(0), 0, 0),
+                    ==, CXL_MBOX_RC_INVALID_INPUT);
+
+    g_assert_cmphex(set_vp_l0(&s, 0, 0x3), ==, CXL_MBOX_RC_SUCCESS);
+    g_assert_cmphex(get_vp_l0(&s), ==, 0x3);
+    g_assert_cmphex(cxl_mbox_cmd(&s.mb, CXL_OP_IDENTIFY_GAE, in, sizeof(in),
+                                 out, &outlen), ==, CXL_MBOX_RC_SUCCESS);
+    check_identify_gae(out, outlen, GAE_THREADS, 0x3, 0, 1);
+
+    g_assert_cmphex(set_fast_config(&s, 0, 0, BIT(0), 0, 0),
+                    ==, CXL_MBOX_RC_SUCCESS);
+    get_fast_caps(&s, 0, out);
+    g_assert_cmphex(out[0x7], ==, BIT(0));
+
+    /* What the FM disables, the host loses */
+    g_assert_cmphex(set_vp_l0(&s, 0, BIT(1)), ==, CXL_MBOX_RC_SUCCESS);
+    get_fast_caps(&s, 0, out);
+    g_assert_cmphex(out[0x7], ==, 0);
+    g_assert_cmphex(set_fast_config(&s, 0, 0, BIT(0), 0, 0),
+                    ==, CXL_MBOX_RC_INVALID_INPUT);
+
+    /* Bits[7:2] are reserved, and ignored; VCS 1 has no GAE */
+    g_assert_cmphex(set_vp_l0(&s, 0, 0xfc | BIT(1)), ==, CXL_MBOX_RC_SUCCESS);
+    g_assert_cmphex(set_vp_l0(&s, 1, 0), ==, CXL_MBOX_RC_INVALID_INPUT);
+    g_assert_cmphex(get_vp_l0(&s), ==, BIT(1));
+    gfam_shutdown(&s);
+}
+
+/*
+ * CXL r4.0 Sections 7.7.14.4 and 7.7.14.5: Get FAST/IDT Capabilities and
+ * Set FAST/IDT Configuration (Opcodes 5803h, 5804h). vPPB 0, the upstream
+ * port, has the FAST and the IDT, and the PIDs of its Host Edge Port;
+ * dsp0, vPPB 1, the PID of its DS Edge Port, and no FAST.
+ */
+static void test_gae_fast_config(void)
+{
+    uint8_t out[0x1a + 16], in[4] = { GAE_VCS0_VPPBS };
+    size_t len;
+    GFamState s;
+
+    gae_boot(&s, GAE_BASE);
+    len = get_fast_caps(&s, 0, out);
+    g_assert_cmpuint(len, ==, 0x1a);
+    g_assert_cmpuint(lduw_le_p(out + 0x1), ==, GAE_FAST_SEGS);
+    g_assert_cmpuint(out[0x3], ==, 0);
+    g_assert_cmpuint(lduw_le_p(out + 0x4), ==, GAE_IDT_ENTRIES);
+    g_assert_cmpuint(out[0x6], ==, 0);
+    g_assert_cmphex(ldq_le_p(out + 0xa), ==, 0);
+    g_assert_cmphex(ldq_le_p(out + 0x12), ==, 0);
+
+    assign_pid(&s, PBR0_TARGET_USP, HOST_PID);
+    assign_pid(&s, PBR0_TARGET_DSP0, DSP0_PID);
+    len = get_fast_caps(&s, 0, out);
+    g_assert_cmpuint(len, ==, 0x1a + 2);
+    g_assert_cmpuint(out[0x6], ==, 1);
+    g_assert_cmphex(lduw_le_p(out + 0x1a), ==, HOST_PID);
+    len = get_fast_caps(&s, 1, out);
+    g_assert_cmpuint(len, ==, 0x1a + 2);
+    g_assert_cmpuint(lduw_le_p(out + 0x1), ==, 0);
+    g_assert_cmpuint(lduw_le_p(out + 0x4), ==, 0);
+    g_assert_cmpuint(out[0x6], ==, 1);
+    g_assert_cmphex(lduw_le_p(out + 0x1a), ==, DSP0_PID);
+    g_assert_cmphex(cxl_mbox_cmd(&s.mb, CXL_OP_GET_FAST_IDT_CAPS, in,
+                                 sizeof(in), NULL, NULL),
+                    ==, CXL_MBOX_RC_INVALID_INPUT);
+
+    /* 16 segments of 128 GB from 1 TB */
+    g_assert_cmphex(set_fast_config(&s, 0, 1, 0, 1024 * GiB,
+                                    (1024 + 16 * 128) * GiB),
+                    ==, CXL_MBOX_RC_SUCCESS);
+    get_fast_caps(&s, 0, out);
+    g_assert_cmpuint(out[0x3], ==, 1);
+    g_assert_cmphex(ldq_le_p(out + 0xa), ==, 1024 * GiB);
+    g_assert_cmphex(ldq_le_p(out + 0x12), ==, (1024 + 16 * 128) * GiB);
+
+    /* Not aligned, Limit not above Base, more segments than the FAST has */
+    g_assert_cmphex(set_fast_config(&s, 0, 0, 0, SEG_64G + 4096,
+                                    4 * SEG_64G),
+                    ==, CXL_MBOX_RC_INVALID_INPUT);
+    g_assert_cmphex(set_fast_config(&s, 0, 0, 0, SEG_64G, SEG_64G + 4096),
+                    ==, CXL_MBOX_RC_INVALID_INPUT);
+    g_assert_cmphex(set_fast_config(&s, 0, 0, 0, 4 * SEG_64G, 4 * SEG_64G),
+                    ==, CXL_MBOX_RC_INVALID_INPUT);
+    g_assert_cmphex(set_fast_config(&s, 0, 0, 0, 4 * SEG_64G, 2 * SEG_64G),
+                    ==, CXL_MBOX_RC_INVALID_INPUT);
+    g_assert_cmphex(set_fast_config(&s, 0, 0, 0, SEG_64G, 18 * SEG_64G),
+                    ==, CXL_MBOX_RC_INVALID_INPUT);
+    g_assert_cmphex(set_fast_config(&s, 0, 0, 0, SEG_64G, 17 * SEG_64G),
+                    ==, CXL_MBOX_RC_SUCCESS);
+    /* Only vPPB 0 has a FAST */
+    g_assert_cmphex(set_fast_config(&s, 1, 0, 0, 0, 0),
+                    ==, CXL_MBOX_RC_INVALID_INPUT);
+    /* 0 disables the FAST */
+    g_assert_cmphex(set_fast_config(&s, 0, 7, 0, 0, 0),
+                    ==, CXL_MBOX_RC_SUCCESS);
+    get_fast_caps(&s, 0, out);
+    g_assert_cmpuint(out[0x3], ==, 7);
+    g_assert_cmphex(ldq_le_p(out + 0xa), ==, 0);
+    g_assert_cmphex(ldq_le_p(out + 0x12), ==, 0);
+    gfam_shutdown(&s);
+}
+
+/* A FAST entry, CXL r4.0 Table 7-173 */
+typedef struct FastEntry {
+    uint8_t valid;
+    uint8_t intlv;
+    uint8_t gran;
+    uint16_t dpid;
+} FastEntry;
+
+#define FAST_VALID                      BIT(0)
+#define FAST_GIM                        BIT(1)
+
+/*
+ * CXL r4.0 Section 7.7.14.7: Set FAST Segment Entries (Opcode 5806h),
+ * Table 7-174, of vPPB @vppb, from @start
+ */
+static uint16_t set_fast(GFamState *s, uint8_t vppb, uint16_t start,
+                         const FastEntry *e, uint16_t n)
+{
+    size_t inlen = 6 + 8 * n;
+    g_autofree uint8_t *in = g_malloc0(inlen);
+    int i;
+
+    in[0x0] = vppb;
+    stw_le_p(in + 0x2, n);
+    stw_le_p(in + 0x4, start);
+    for (i = 0; i < n; i++) {
+        uint8_t *f = in + 6 + 8 * i;
+
+        f[0x0] = e[i].valid;
+        f[0x1] = e[i].intlv;
+        f[0x2] = e[i].gran;
+        stw_le_p(f + 0x4, e[i].dpid);
+    }
+
+    return cxl_mbox_cmd(&s->mb, CXL_OP_SET_FAST_ENTRIES, in, inlen,
+                        NULL, NULL);
+}
+
+/*
+ * CXL r4.0 Sections 7.7.14.6 and 7.7.14.8: Get FAST Segment Entries or
+ * Get IDT DPID Entries (@opcode), Tables 7-171 and 7-175, of vPPB @vppb
+ */
+static uint16_t get_entries(GFamState *s, uint16_t opcode, uint8_t vppb,
+                            uint16_t start, uint16_t count, uint8_t *out,
+                            size_t *outlen)
+{
+    uint8_t in[6] = { vppb };
+
+    stw_le_p(in + 0x2, count);
+    stw_le_p(in + 0x4, start);
+
+    return cxl_mbox_cmd(&s->mb, opcode, in, sizeof(in), out, outlen);
+}
+
+/*
+ * The FAST entries of a GAE: a direct segment must name a PID that the FM
+ * enabled, in the GMV, or in the VTV for a GIM segment; an interleaved
+ * one, an interleave set in the IDT. Interleave Mode and Granularity must
+ * not be reserved, nor the entries lie past the FAST. Get FAST Segment
+ * Entries returns them as set, without the fields of the invalid ones.
+ */
+static void test_gae_fast_entries(void)
+{
+    const FastEntry direct[] = { { FAST_VALID, 0, 0, GAE_PID_A } };
+    const FastEntry gim[] = { { FAST_VALID | FAST_GIM, 0, 0, GAE_PID_A } };
+    const FastEntry set[] = {
+        { FAST_VALID, 0, 2, GAE_PID_A },
+        { 0, 3, 3, 0x123 },
+        { FAST_VALID, 2, 6, 60 },
+        { FAST_VALID | FAST_GIM, 0, 0, GAE_PID_B },
+    };
+    const uint8_t expect[4][8] = {
+        { 0x01, 0, 2, 0, 0x00, 0x02 },
+        { 0 },
+        { 0x01, 2, 6, 0, 60, 0 },
+        { 0x03, 0, 0, 0, 0x01, 0x02 },
+    };
+    const uint8_t expect_direct[8] = { 0x01, 0, 0, 0, 0x00, 0x02 };
+    const FastEntry bad[] = {
+        /* Table 7-84: Intlv 9h to Fh are reserved */
+        { FAST_VALID, 9, 0, 0 },
+        /* Table 7-85: Gran 7h to Fh are reserved */
+        { FAST_VALID, 1, 7, 0 },
+        /* An 8-way interleave set from IDT entry 57 is past the IDT */
+        { FAST_VALID, 3, 0, GAE_IDT_ENTRIES - 7 },
+    };
+    uint8_t out[4 + 8 * GAE_FAST_SEGS], in[6 + 8] = { 0 };
+    size_t outlen = sizeof(out);
+    GFamState s;
+    int i;
+
+    gae_boot(&s, GAE_BASE);
+    g_assert_cmphex(set_fast(&s, 0, 0, direct, 1),
+                    ==, CXL_MBOX_RC_INVALID_INPUT);
+    g_assert_cmphex(pid_access(&s, 0, GAE_PID_A, GMV_ENABLE, 1, 1),
+                    ==, CXL_MBOX_RC_SUCCESS);
+    g_assert_cmphex(set_fast(&s, 0, 0, direct, 1), ==, CXL_MBOX_RC_SUCCESS);
+    /* A GIM segment needs the PID in the VTV */
+    g_assert_cmphex(set_fast(&s, 0, 0, gim, 1),
+                    ==, CXL_MBOX_RC_INVALID_INPUT);
+    g_assert_cmphex(pid_access(&s, 0, GAE_PID_B, VTV_ENABLE, 1, 1),
+                    ==, CXL_MBOX_RC_SUCCESS);
+    for (i = 0; i < ARRAY_SIZE(bad); i++) {
+        g_assert_cmphex(set_fast(&s, 0, 4, &bad[i], 1),
+                        ==, CXL_MBOX_RC_INVALID_INPUT);
+    }
+    /* Past the FAST, none, or of another vPPB */
+    g_assert_cmphex(set_fast(&s, 0, GAE_FAST_SEGS - 1, set, 2),
+                    ==, CXL_MBOX_RC_INVALID_INPUT);
+    g_assert_cmphex(set_fast(&s, 0, 0, set, 0),
+                    ==, CXL_MBOX_RC_INVALID_INPUT);
+    g_assert_cmphex(set_fast(&s, 1, 0, set, 1),
+                    ==, CXL_MBOX_RC_INVALID_INPUT);
+    /* One bad entry, and none is set */
+    g_assert_cmphex(set_fast(&s, 0, 4, set, ARRAY_SIZE(set)),
+                    ==, CXL_MBOX_RC_SUCCESS);
+    g_assert_cmphex(set_fast(&s, 0, 8, bad, ARRAY_SIZE(bad)),
+                    ==, CXL_MBOX_RC_INVALID_INPUT);
+
+    /* Count 2 entries, with one in the payload */
+    stw_le_p(in + 0x2, 2);
+    g_assert_cmphex(cxl_mbox_cmd(&s.mb, CXL_OP_SET_FAST_ENTRIES, in,
+                                 sizeof(in), NULL, NULL),
+                    ==, CXL_MBOX_RC_INVALID_PAYLOAD_LEN);
+    g_assert_cmphex(cxl_mbox_cmd(&s.mb, CXL_OP_SET_FAST_ENTRIES, in, 4,
+                                 NULL, NULL),
+                    ==, CXL_MBOX_RC_INVALID_PAYLOAD_LEN);
+
+    g_assert_cmphex(get_entries(&s, CXL_OP_GET_FAST_ENTRIES, 0, 0,
+                                GAE_FAST_SEGS, out, &outlen),
+                    ==, CXL_MBOX_RC_SUCCESS);
+    g_assert_cmpuint(outlen, ==, sizeof(out));
+    g_assert_cmpuint(lduw_le_p(out + 0x0), ==, GAE_FAST_SEGS);
+    g_assert_cmpuint(lduw_le_p(out + 0x2), ==, 0);
+    g_assert_cmpmem(out + 4, 8, expect_direct, 8);
+    for (i = 0; i < 4; i++) {
+        g_assert_cmpmem(out + 4 + 8 * (4 + i), 8, expect[i], 8);
+    }
+    for (i = 1; i < GAE_FAST_SEGS; i++) {
+        if (i < 4 || i >= 8) {
+            g_assert_cmpmem(out + 4 + 8 * i, 8, expect[1], 8);
+        }
+    }
+
+    /* Disabling a PID leaves the segments that name it */
+    g_assert_cmphex(pid_access(&s, 0, GAE_PID_A, GMV_DISABLE, 0, 0),
+                    ==, CXL_MBOX_RC_SUCCESS);
+    outlen = sizeof(out);
+    g_assert_cmphex(get_entries(&s, CXL_OP_GET_FAST_ENTRIES, 0, 4, 1, out,
+                                &outlen), ==, CXL_MBOX_RC_SUCCESS);
+    g_assert_cmpuint(outlen, ==, 4 + 8);
+    g_assert_cmpuint(lduw_le_p(out + 0x2), ==, 4);
+    g_assert_cmpmem(out + 4, 8, expect[0], 8);
+
+    g_assert_cmphex(get_entries(&s, CXL_OP_GET_FAST_ENTRIES, 0, 0, 0, out,
+                                &outlen), ==, CXL_MBOX_RC_INVALID_INPUT);
+    g_assert_cmphex(get_entries(&s, CXL_OP_GET_FAST_ENTRIES, 0, 1,
+                                GAE_FAST_SEGS, out, &outlen),
+                    ==, CXL_MBOX_RC_INVALID_INPUT);
+    g_assert_cmphex(get_entries(&s, CXL_OP_GET_FAST_ENTRIES, 1, 0, 1, out,
+                                &outlen), ==, CXL_MBOX_RC_INVALID_INPUT);
+    gfam_shutdown(&s);
+}
+
+/*
+ * CXL r4.0 Section 7.7.14.9: Set IDT DPID Entries (Opcode 5808h), Table
+ * 7-177, of vPPB @vppb, from @start: the DPIDs are at 8h
+ */
+static uint16_t set_idt(GFamState *s, uint8_t vppb, uint16_t start,
+                        const uint16_t *dpids, uint16_t n)
+{
+    size_t inlen = 8 + 2 * n;
+    g_autofree uint8_t *in = g_malloc0(inlen);
+    int i;
+
+    in[0x0] = vppb;
+    stw_le_p(in + 0x2, n);
+    stw_le_p(in + 0x4, start);
+    for (i = 0; i < n; i++) {
+        stw_le_p(in + 8 + 2 * i, dpids[i]);
+    }
+
+    return cxl_mbox_cmd(&s->mb, CXL_OP_SET_IDT_ENTRIES, in, inlen,
+                        NULL, NULL);
+}
+
+/*
+ * The IDT of a GAE holds the DPIDs of interleaved GFDs, which must be
+ * enabled in the GMV or the VTV, and Get IDT DPID Entries (Opcode 5807h)
+ * returns them, its list at 04h
+ */
+static void test_gae_idt(void)
+{
+    const uint16_t dpids[] = { GAE_PID_A, GAE_PID_B, GAE_PID_A, 0x302 };
+    uint8_t out[4 + 2 * GAE_IDT_ENTRIES], in[8 + 2] = { 0 };
+    size_t outlen = sizeof(out);
+    GFamState s;
+    int i;
+
+    gae_boot(&s, GAE_BASE);
+    g_assert_cmphex(pid_access(&s, 0, GAE_PID_A, GMV_ENABLE, 1, 1),
+                    ==, CXL_MBOX_RC_SUCCESS);
+    g_assert_cmphex(pid_access(&s, 0, GAE_PID_B, VTV_ENABLE, 1, 1),
+                    ==, CXL_MBOX_RC_SUCCESS);
+    /* PID 302h is in neither vector: no entry is set */
+    g_assert_cmphex(set_idt(&s, 0, 8, dpids, 4), ==,
+                    CXL_MBOX_RC_INVALID_INPUT);
+    g_assert_cmphex(set_idt(&s, 0, 8, dpids, 3), ==, CXL_MBOX_RC_SUCCESS);
+    g_assert_cmphex(set_idt(&s, 0, GAE_IDT_ENTRIES - 2, dpids, 3),
+                    ==, CXL_MBOX_RC_INVALID_INPUT);
+    g_assert_cmphex(set_idt(&s, 0, 0, dpids, 0), ==,
+                    CXL_MBOX_RC_INVALID_INPUT);
+    g_assert_cmphex(set_idt(&s, 1, 0, dpids, 1), ==,
+                    CXL_MBOX_RC_INVALID_INPUT);
+
+    /* Count 2 DPIDs, with one in the payload, and no full header */
+    stw_le_p(in + 0x2, 2);
+    stw_le_p(in + 0x8, GAE_PID_A);
+    g_assert_cmphex(cxl_mbox_cmd(&s.mb, CXL_OP_SET_IDT_ENTRIES, in,
+                                 sizeof(in), NULL, NULL),
+                    ==, CXL_MBOX_RC_INVALID_PAYLOAD_LEN);
+    g_assert_cmphex(cxl_mbox_cmd(&s.mb, CXL_OP_SET_IDT_ENTRIES, in, 4,
+                                 NULL, NULL),
+                    ==, CXL_MBOX_RC_INVALID_PAYLOAD_LEN);
+
+    g_assert_cmphex(get_entries(&s, CXL_OP_GET_IDT_ENTRIES, 0, 0,
+                                GAE_IDT_ENTRIES, out, &outlen),
+                    ==, CXL_MBOX_RC_SUCCESS);
+    g_assert_cmpuint(outlen, ==, sizeof(out));
+    g_assert_cmpuint(lduw_le_p(out + 0x0), ==, GAE_IDT_ENTRIES);
+    for (i = 0; i < GAE_IDT_ENTRIES; i++) {
+        g_assert_cmphex(lduw_le_p(out + 4 + 2 * i), ==,
+                        i >= 8 && i < 11 ? dpids[i - 8] : 0);
+    }
+    outlen = sizeof(out);
+    g_assert_cmphex(get_entries(&s, CXL_OP_GET_IDT_ENTRIES, 0, 9, 2, out,
+                                &outlen), ==, CXL_MBOX_RC_SUCCESS);
+    g_assert_cmpuint(outlen, ==, 4 + 2 * 2);
+    g_assert_cmpuint(lduw_le_p(out + 0x0), ==, 2);
+    g_assert_cmpuint(lduw_le_p(out + 0x2), ==, 9);
+    g_assert_cmphex(lduw_le_p(out + 4), ==, GAE_PID_B);
+    g_assert_cmphex(lduw_le_p(out + 6), ==, GAE_PID_A);
+    g_assert_cmphex(get_entries(&s, CXL_OP_GET_IDT_ENTRIES, 0,
+                                GAE_IDT_ENTRIES, 1, out, &outlen),
+                    ==, CXL_MBOX_RC_INVALID_INPUT);
+    gfam_shutdown(&s);
+}
+
+/*
+ * CXL r4.0 Section 8.2.10.2.11: Get GAM Buffer (Opcode 0109h), Table
+ * 8-242: Valid, Buffer Overflow, the address and Head Index
+ */
+static uint64_t get_gam_buffer(GFamState *s)
+{
+    uint8_t out[8];
+    size_t outlen = sizeof(out);
+
+    g_assert_cmphex(cxl_mbox_cmd(&s->mb, CXL_OP_GET_GAM_BUFFER, NULL, 0,
+                                 out, &outlen), ==, CXL_MBOX_RC_SUCCESS);
+    g_assert_cmpuint(outlen, ==, sizeof(out));
+
+    return ldq_le_p(out);
+}
+
+/* CXL r4.0 Section 8.2.10.2.12: Set GAM Buffer (Opcode 010Ah) */
+static uint16_t set_gam_buffer(GFamState *s, uint64_t val)
+{
+    uint8_t in[8];
+
+    stq_le_p(in, val);
+    return cxl_mbox_cmd(&s->mb, CXL_OP_SET_GAM_BUFFER, in, sizeof(in),
+                        NULL, NULL);
+}
+
+#define GAM_VALID                       BIT_ULL(0)
+#define GAM_CLEAR_OVERFLOW              BIT_ULL(1)
+#define GAM_INDEX(i)                    ((uint64_t)(i) << 56)
+#define GAM_ADDR_A                      0x100000ULL
+#define GAM_ADDR_B                      0x200020ULL
+
+/*
+ * The GAM Buffer: a buffer that becomes valid, or moves, starts empty, at
+ * its Tail; Tail then moves alone. Tail Index lies in the buffer, of 4
+ * entries here. Reserved bits are not kept.
+ */
+static void test_gae_gam_buffer(void)
+{
+    GFamState s;
+
+    gae_boot(&s, GAE_BASE);
+    g_assert_cmphex(get_gam_buffer(&s), ==, 0);
+
+    g_assert_cmphex(set_gam_buffer(&s, GAM_VALID | GAM_ADDR_A | GAM_INDEX(2)
+                                   | BIT_ULL(4) | BIT_ULL(52)),
+                    ==, CXL_MBOX_RC_SUCCESS);
+    g_assert_cmphex(get_gam_buffer(&s), ==,
+                    GAM_VALID | GAM_ADDR_A | GAM_INDEX(2));
+    g_assert_cmphex(set_gam_buffer(&s, GAM_VALID | GAM_ADDR_A | GAM_INDEX(3)),
+                    ==, CXL_MBOX_RC_SUCCESS);
+    g_assert_cmphex(get_gam_buffer(&s), ==,
+                    GAM_VALID | GAM_ADDR_A | GAM_INDEX(2));
+    g_assert_cmphex(set_gam_buffer(&s, GAM_VALID | GAM_ADDR_A |
+                                   GAM_INDEX(GAE_GAM_ENTRIES)),
+                    ==, CXL_MBOX_RC_INVALID_INPUT);
+
+    g_assert_cmphex(set_gam_buffer(&s, GAM_VALID | GAM_ADDR_B | GAM_INDEX(1)),
+                    ==, CXL_MBOX_RC_SUCCESS);
+    g_assert_cmphex(get_gam_buffer(&s), ==,
+                    GAM_VALID | GAM_ADDR_B | GAM_INDEX(1));
+
+    /* Valid 0 stops logging; becoming valid again starts empty */
+    g_assert_cmphex(set_gam_buffer(&s, GAM_ADDR_B | GAM_INDEX(0)),
+                    ==, CXL_MBOX_RC_SUCCESS);
+    g_assert_cmphex(get_gam_buffer(&s), ==, GAM_ADDR_B | GAM_INDEX(1));
+    g_assert_cmphex(set_gam_buffer(&s, GAM_VALID | GAM_ADDR_B | GAM_INDEX(3)
+                                   | GAM_CLEAR_OVERFLOW),
+                    ==, CXL_MBOX_RC_SUCCESS);
+    g_assert_cmphex(get_gam_buffer(&s), ==,
+                    GAM_VALID | GAM_ADDR_B | GAM_INDEX(3));
+    gfam_shutdown(&s);
+}
+
+/*
+ * The opcodes of the commands of a GAE, which a host sends: CXL r4.0
+ * Tables 8-215 and 8-397
+ */
+static const uint16_t gae_ops[] = {
+    CXL_OP_GET_GAM_BUFFER, CXL_OP_SET_GAM_BUFFER, CXL_OP_IDENTIFY_GAE,
+    CXL_OP_GET_PID_INT_VECTOR, CXL_OP_GET_PID_ACCESS_VECTORS,
+    CXL_OP_GET_FAST_IDT_CAPS, CXL_OP_SET_FAST_IDT_CONFIG,
+    CXL_OP_GET_FAST_ENTRIES, CXL_OP_SET_FAST_ENTRIES,
+    CXL_OP_GET_IDT_ENTRIES, CXL_OP_SET_IDT_ENTRIES,
+};
+
+/* The five commands that any FM may send (CXL r4.0 Section 7.7.12.2) */
+static const uint16_t unowned_ops[] = {
+    CXL_OP_IDENTIFY, CXL_OP_GET_SUPPORTED_LOGS, CXL_OP_GET_LOG,
+    CXL_OP_IDENTIFY_PBR_COMPONENT, CXL_OP_CLAIM_OWNERSHIP,
+};
+
+/*
+ * The primary FM of pbr0 claims it through the mailbox of us1, while the
+ * host of us0 uses its GAE: the commands of the GAE are accepted on the
+ * mailbox of us0, and listed in its CEL, with the five that any FM may
+ * send (CXL r4.0 Section 7.7.12.2). Every other command is Unsupported
+ * there, the GAE Management Command Set included. The mailbox of us1,
+ * whose VCS has no GAE, lists every command but those of the GAE.
+ */
+static void test_gae_gate(void)
+{
+    g_autoptr(GArray) ops0 = NULL;
+    g_autoptr(GArray) ops1 = NULL;
+    uint8_t in[2] = { 0, 1 }, vcs_in[3] = { 0, 0, 1 };
+    uint8_t out[8 + 4];
+    size_t outlen = sizeof(out);
+    QCXLMbox mb1;
+    GFamState s;
+    int i;
+
+    s.qs = qtest_pc_boot("%s", GAE_TWO_VCS);
+    cxl_mbox_init_at(&s.mb, s.qs->pcibus, SWCCI1_DEVFN, SWCCI_BAR);
+    claim_pbr0(&s);
+    mb1 = s.mb;
+    cxl_mbox_init_at(&s.mb, s.qs->pcibus, SWCCI0_DEVFN, SWCCI_BAR);
+
+    g_assert_cmphex(cxl_mbox_cmd(&s.mb, CXL_OP_IDENTIFY_GAE, in, sizeof(in),
+                                 out, &outlen), ==, CXL_MBOX_RC_SUCCESS);
+    check_identify_gae(out, outlen, GAE_THREADS, 0, 0, 1);
+    g_assert_cmphex(get_gam_buffer(&s), ==, 0);
+    g_assert_cmphex(set_gam_buffer(&s, GAM_VALID | GAM_ADDR_A), ==,
+                    CXL_MBOX_RC_SUCCESS);
+    g_assert_cmphex(cxl_mbox_cmd(&s.mb, CXL_OP_IDENTIFY_SWITCH_DEVICE, NULL,
+                                 0, NULL, NULL), ==, CXL_MBOX_RC_UNSUPPORTED);
+    g_assert_cmphex(cxl_mbox_cmd(&s.mb, CXL_OP_IDENTIFY_VCS_GAE, vcs_in,
+                                 sizeof(vcs_in), NULL, NULL),
+                    ==, CXL_MBOX_RC_UNSUPPORTED);
+
+    ops0 = get_cel(&s, NULL, 0);
+    g_assert_cmpuint(ops0->len, ==,
+                     ARRAY_SIZE(unowned_ops) + ARRAY_SIZE(gae_ops));
+    for (i = 0; i < ARRAY_SIZE(unowned_ops); i++) {
+        g_assert_true(cel_has(ops0, unowned_ops[i]));
+    }
+    for (i = 0; i < ARRAY_SIZE(gae_ops); i++) {
+        g_assert_true(cel_has(ops0, gae_ops[i]));
+    }
+
+    cxl_mbox_uninit(&s.mb);
+    s.mb = mb1;
+    ops1 = get_cel(&s, NULL, 0);
+    g_assert_true(cel_has(ops1, CXL_OP_IDENTIFY_SWITCH_DEVICE));
+    g_assert_true(cel_has(ops1, CXL_OP_IDENTIFY_VCS_GAE));
+    for (i = 0; i < ARRAY_SIZE(gae_ops); i++) {
+        g_assert_false(cel_has(ops1, gae_ops[i]));
+    }
+    /* The FM sees the GAE of VCS 0, configured by the host */
+    outlen = sizeof(out);
+    g_assert_cmphex(cxl_mbox_cmd(&s.mb, CXL_OP_IDENTIFY_VCS_GAE, vcs_in,
+                                 sizeof(vcs_in), out, &outlen),
+                    ==, CXL_MBOX_RC_SUCCESS);
+    check_identify_gae(out, outlen, GAE_THREADS, 0, 0, 1);
+    vcs_in[0] = 1;
+    g_assert_cmphex(cxl_mbox_cmd(&s.mb, CXL_OP_IDENTIFY_VCS_GAE, vcs_in,
+                                 sizeof(vcs_in), NULL, NULL),
+                    ==, CXL_MBOX_RC_INVALID_INPUT);
+    g_assert_cmphex(cxl_mbox_cmd(&s.mb, CXL_OP_IDENTIFY_GAE, in, sizeof(in),
+                                 NULL, NULL), ==, CXL_MBOX_RC_UNSUPPORTED);
+
+    gfam_shutdown(&s);
+}
+
+/* The FM reaches the GAE Management Command Set on the MCTP-based CCI */
+static void test_gae_fm_cci(void)
+{
+    const QCXLTunnel to_self[] = { CRAWL(CRAWL_PID, PBR0_PID) };
+    uint8_t vcs_in[3] = { 0, 0, 1 };
+    uint8_t out[8 + 4];
+    size_t outlen = sizeof(out);
+    GFamState s;
+
+    gae_boot(&s, GAE_BASE);
+    g_assert_cmphex(via_cmd(&s, to_self, 1, CXL_OP_IDENTIFY_VCS_GAE, vcs_in,
+                            sizeof(vcs_in), out, &outlen),
+                    ==, CXL_MBOX_RC_SUCCESS);
+    check_identify_gae(out, outlen, GAE_THREADS, 0, 0, 1);
+    gfam_shutdown(&s);
+}
+
+/*
+ * The state of the GAE of VCS 0 that the FM and the host read, as bytes:
+ * the PID Access Vector, VendPrefixL0, the FAST/IDT configuration and
+ * entries, and the GAM Buffer
+ */
+static GByteArray *gae_state(GFamState *s)
+{
+    GByteArray *state = g_byte_array_new();
+    uint8_t vcs_in[0xc] = { 0 };
+    uint8_t out[4 + 0x400];
+    uint64_t gam = get_gam_buffer(s);
+    size_t outlen = sizeof(out);
+    uint8_t vp_l0 = get_vp_l0(s);
+
+    stl_le_p(vcs_in + 0x8, 0x400);
+    g_assert_cmphex(cxl_mbox_cmd(&s->mb, CXL_OP_GET_VCS_ACCESS_VECTORS,
+                                 vcs_in, sizeof(vcs_in), out, &outlen),
+                    ==, CXL_MBOX_RC_SUCCESS);
+    g_byte_array_append(state, out, outlen);
+    outlen = get_fast_caps(s, 0, out);
+    g_byte_array_append(state, out, outlen);
+    outlen = sizeof(out);
+    g_assert_cmphex(get_entries(s, CXL_OP_GET_FAST_ENTRIES, 0, 0,
+                                GAE_FAST_SEGS, out, &outlen),
+                    ==, CXL_MBOX_RC_SUCCESS);
+    g_byte_array_append(state, out, outlen);
+    outlen = sizeof(out);
+    g_assert_cmphex(get_entries(s, CXL_OP_GET_IDT_ENTRIES, 0, 0,
+                                GAE_IDT_ENTRIES, out, &outlen),
+                    ==, CXL_MBOX_RC_SUCCESS);
+    g_byte_array_append(state, out, outlen);
+    g_byte_array_append(state, &vp_l0, 1);
+    g_byte_array_append(state, (uint8_t *)&gam, sizeof(gam));
+
+    return state;
+}
+
+/* Change all the state of the GAE, from its defaults */
+static void gae_change_all(GFamState *s)
+{
+    const FastEntry fast[] = {
+        { FAST_VALID, 0, 1, GAE_PID_A },
+        { FAST_VALID | FAST_GIM, 1, 0, 6 },
+    };
+    const uint16_t idt[] = { GAE_PID_A, GAE_PID_B };
+
+    g_assert_cmphex(pid_access(s, 0, GAE_PID_A, GMV_ENABLE, 1, 1),
+                    ==, CXL_MBOX_RC_SUCCESS);
+    g_assert_cmphex(pid_access(s, 0, GAE_PID_B, VTV_ENABLE, 1, 1),
+                    ==, CXL_MBOX_RC_SUCCESS);
+    g_assert_cmphex(set_vp_l0(s, 0, 0x3), ==, CXL_MBOX_RC_SUCCESS);
+    g_assert_cmphex(set_fast_config(s, 0, 2, 0x2, 4 * SEG_64G,
+                                    4 * SEG_64G + 16 * 4 * SEG_64G),
+                    ==, CXL_MBOX_RC_SUCCESS);
+    g_assert_cmphex(set_fast(s, 0, 3, fast, ARRAY_SIZE(fast)),
+                    ==, CXL_MBOX_RC_SUCCESS);
+    g_assert_cmphex(set_idt(s, 0, 6, idt, ARRAY_SIZE(idt)),
+                    ==, CXL_MBOX_RC_SUCCESS);
+    g_assert_cmphex(set_gam_buffer(s, GAM_VALID | GAM_ADDR_A | GAM_INDEX(3)),
+                    ==, CXL_MBOX_RC_SUCCESS);
+}
+
+/* The GAE is reset with the machine, back to its defaults */
+static void test_gae_reset(void)
+{
+    g_autoptr(GByteArray) defaults = NULL;
+    g_autoptr(GByteArray) changed = NULL;
+    g_autoptr(GByteArray) after = NULL;
+    GFamState s;
+
+    gae_boot(&s, GAE_BASE);
+    defaults = gae_state(&s);
+    gae_change_all(&s);
+    changed = gae_state(&s);
+    g_assert_cmpint(memcmp(changed->data, defaults->data, defaults->len),
+                    !=, 0);
+
+    cxl_mbox_uninit(&s.mb);
+    qtest_system_reset(s.qs->qts);
+    cxl_mbox_init_at(&s.mb, s.qs->pcibus, SWCCI0_DEVFN, SWCCI_BAR);
+    claim_pbr0(&s);
+    after = gae_state(&s);
+    g_assert_cmpmem(after->data, after->len, defaults->data, defaults->len);
+
+    gfam_shutdown(&s);
+}
+
+/*
+ * Migrate a VM with its GAE configured to a destination started with
+ * @dst_cmdline, which completes the migration, or fails it, as @status
+ * says. Returns the state of the GAE on the source.
+ */
+static GByteArray *gae_migrate(GFamState *dst, const char *dst_cmdline,
+                               const char *status)
+{
+    g_autofree char *path = NULL;
+    g_autofree char *uri = NULL;
+    GByteArray *state;
+    GFamState src;
+    int fd;
+
+    fd = g_file_open_tmp("cxl-gfam-test-XXXXXX", &path, NULL);
+    g_assert(fd >= 0);
+    close(fd);
+    uri = g_strdup_printf("file:%s", path);
+
+    gae_boot(&src, GAE_BASE);
+    gae_change_all(&src);
+    state = gae_state(&src);
+    qtest_qmp_assert_success(src.qs->qts, "{ 'execute': 'migrate', "
+                             "'arguments': { 'uri': %s } }", uri);
+    wait_migration(src.qs->qts, "completed");
+    gfam_shutdown(&src);
+
+    dst->qs = qtest_pc_boot("%s -incoming defer", dst_cmdline);
+    qtest_qmp_assert_success(dst->qs->qts, "{ 'execute': 'migrate-incoming', "
+                             "'arguments': { 'uri': %s, "
+                             "'exit-on-error': false } }", uri);
+    wait_migration(dst->qs->qts, status);
+    unlink(path);
+
+    return state;
+}
+
+/*
+ * The GAE is migrated: the destination's host and FM find it as they
+ * left it. A destination whose GAE has other resources, or that has no
+ * GAE, refuses it.
+ */
+static void test_gae_migrate(void)
+{
+    g_autoptr(GByteArray) src_state = NULL;
+    g_autoptr(GByteArray) dst_state = NULL;
+    GByteArray *state;
+    GFamState dst;
+
+    src_state = gae_migrate(&dst, GAE_BASE, "completed");
+    cxl_mbox_init_at(&dst.mb, dst.qs->pcibus, SWCCI0_DEVFN, SWCCI_BAR);
+    dst_state = gae_state(&dst);
+    g_assert_cmpmem(dst_state->data, dst_state->len, src_state->data,
+                    src_state->len);
+    gfam_shutdown(&dst);
+
+    state = gae_migrate(&dst, GAE_BASE_PROPS(GAE_PROPS ",gae-max-pids=32"),
+                        "failed");
+    g_byte_array_unref(state);
+    qtest_shutdown(dst.qs);
+    state = gae_migrate(&dst, GFAM_BASE, "failed");
+    g_byte_array_unref(state);
+    qtest_shutdown(dst.qs);
+}
+
 /* The DMP sizes that Identify GFD is checked with */
 static const uint64_t dmp_size_default = GFD_DMP_SIZE;
 static const uint64_t dmp_size_2g = 2 * GiB;
@@ -2566,6 +3797,19 @@ int main(int argc, char **argv)
     qtest_add_func("/cxl/gfam/dc/memdev-events", test_gfd_memdev_events);
     qtest_add_func("/cxl/gfam/dc/reset", test_gfd_dc_reset);
     qtest_add_func("/cxl/gfam/dc/migrate", test_gfd_dc_migrate);
+    qtest_add_func("/cxl/gfam/gae/support", test_gae_support);
+    qtest_add_func("/cxl/gfam/gae/identify", test_gae_identify);
+    qtest_add_func("/cxl/gfam/gae/access", test_gae_access);
+    qtest_add_func("/cxl/gfam/gae/pid-int-vector", test_gae_pid_int_vector);
+    qtest_add_func("/cxl/gfam/gae/vendprefixl0", test_gae_vendprefixl0);
+    qtest_add_func("/cxl/gfam/gae/fast-config", test_gae_fast_config);
+    qtest_add_func("/cxl/gfam/gae/fast-entries", test_gae_fast_entries);
+    qtest_add_func("/cxl/gfam/gae/idt", test_gae_idt);
+    qtest_add_func("/cxl/gfam/gae/gam-buffer", test_gae_gam_buffer);
+    qtest_add_func("/cxl/gfam/gae/gate", test_gae_gate);
+    qtest_add_func("/cxl/gfam/gae/fm-cci", test_gae_fm_cci);
+    qtest_add_func("/cxl/gfam/gae/reset", test_gae_reset);
+    qtest_add_func("/cxl/gfam/gae/migrate", test_gae_migrate);
 
     return g_test_run();
 }
