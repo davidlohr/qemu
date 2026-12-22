@@ -498,6 +498,17 @@ static const BadConfig bad_configs[] = {
         GAE_BASE_PROPS(",gae=on,x-gae-gam-entries=257"),
         "*x-gae-gam-entries must be 2 to 256*",
     }, {
+        /* CXL r4.0 Section 7.7.2.4: "up to 8 decoders per RPID" */
+        "gdt-per-rpid",
+        QEMU_PBR0 "-device cxl-gfd,id=gfd0,pbr-switch=pbr0,sn=1,"
+        "gdt-per-rpid=9",
+        "*GFD 'gfd0': gdt-per-rpid must be 1 to 8*",
+    }, {
+        "gdt-rpids",
+        QEMU_PBR0 "-device cxl-gfd,id=gfd0,pbr-switch=pbr0,sn=1,"
+        "gdt-rpids=0",
+        "*GFD 'gfd0': gdt-rpids must be 1 to 4095*",
+    }, {
         "max-extents",
         QEMU_PBR0 "-device cxl-gfd,id=gfd0,pbr-switch=pbr0,sn=1,"
         "max-extents=0",
@@ -3756,6 +3767,1214 @@ static void test_gae_migrate(void)
     qtest_shutdown(dst.qs);
 }
 
+/*
+ * Proxy GFD Management (CXL r4.0 Section 7.7.14.10) and GFD Async
+ * Messages (Section 3.1.11.6), on the GAE of VCS 0 of pbr0. The FM claims
+ * pbr0 through the GAE's own mailbox, so that the GAE Management Command
+ * Set is reached there, and claims gfd0 and gfd1 by Fabric Crawl Out.
+ * The Host Edge Port, us0, has HOST_PID. A proxied request completes
+ * PROXY_DELAY_MS after it is issued.
+ */
+#define PROXY_DELAY_MS                  10
+#define PROXY_DELAY_NS                  (PROXY_DELAY_MS * 1000000LL)
+#define PROXY_PROPS \
+    GAE_PROPS ",x-gae-proxy-delay-ms=" stringify(PROXY_DELAY_MS)
+#define PROXY_BASE GAE_BASE_PROPS(PROXY_PROPS)
+/* Plus pbr1, linked to pbr0, with gfd2 */
+#define PROXY_MULTI_HOP \
+    PROXY_BASE \
+    "-device cxl-pbr-switch,id=pbr1,sn=" stringify(PBR1_SN) " " \
+    "-device cxl-pbr-link,id=isl0,a=pbr0,a-port=" stringify(PBR0_FPORT) \
+    ",b=pbr1,b-port=" stringify(PBR1_FPORT) " " \
+    QEMU_GFD("gfd2", "pbr1", PBR1_GFD2, GFD2_SN)
+
+#define GFD1_PID                        0x201
+/* A PID in the GMV that no component has, and no DRT routes */
+#define UNROUTED_PID                    0x2ff
+/* A PID that no Host Edge Port has */
+#define OTHER_PID                       0x011
+
+static const QCXLTunnel to_gfd1_pid[] = { CRAWL(CRAWL_PID, GFD1_PID) };
+
+/* CXL r4.0 Table 7-16 */
+#define CCI_CAT_RSP                     1
+/* What the tests fill host memory with, to see what the GAE writes */
+#define SENTINEL                        0xa5
+/* A request of 1024 bytes, and a response of 1024 bytes of payload */
+#define PROXY_REQ_MAX                   1024
+#define PROXY_RSP_MAX                   (CXL_CCI_MSG_HDR_LEN + 1024)
+#define PROXY_SLOTS                     3
+
+typedef struct ProxyState {
+    GFamState s;
+    QTestState *qts;
+    /* Host memory for the requests and responses, a pair per slot */
+    uint64_t req[PROXY_SLOTS];
+    uint64_t rsp[PROXY_SLOTS];
+    uint8_t tag;
+} ProxyState;
+
+/* Take host memory for the requests and responses of @p */
+static void proxy_alloc(ProxyState *p)
+{
+    int i;
+
+    p->qts = p->s.qs->qts;
+    for (i = 0; i < PROXY_SLOTS; i++) {
+        p->req[i] = guest_alloc(&p->s.qs->alloc, PROXY_REQ_MAX);
+        p->rsp[i] = guest_alloc(&p->s.qs->alloc, PROXY_RSP_MAX);
+    }
+}
+
+/*
+ * Set the fabric up for proxying, the FM having claimed pbr0 through the
+ * GAE's mailbox: it assigns HOST_PID to us0 if @host_pid,
+ * claims gfd0 and gfd1, routes their PIDs and HOST_PID, and enables
+ * them and UNROUTED_PID in the GMV
+ */
+static void proxy_setup(ProxyState *p, bool host_pid)
+{
+    static const uint16_t gmv[] = { GFD0_PID, GFD1_PID, UNROUTED_PID };
+    int i;
+
+    if (host_pid) {
+        assign_pid(&p->s, PBR0_TARGET_USP, HOST_PID);
+    }
+    g_assert_cmphex(claim(&p->s, to_gfd0_port, 1, GFD0_PID),
+                    ==, CXL_MBOX_RC_SUCCESS);
+    g_assert_cmphex(claim(&p->s, to_gfd1_port, 1, GFD1_PID),
+                    ==, CXL_MBOX_RC_SUCCESS);
+    set_drt_port(&p->s, NULL, 0, GFD0_PID, PBR0_GFD0);
+    set_drt_port(&p->s, NULL, 0, GFD1_PID, PBR0_GFD1);
+    /*
+     * GAMs to the host are routed by DRT like any PID-routed VDM: to the
+     * Host Edge Port
+     */
+    set_drt_port(&p->s, NULL, 0, HOST_PID, PBR0_USP);
+    for (i = 0; i < ARRAY_SIZE(gmv); i++) {
+        g_assert_cmphex(pid_access(&p->s, 0, gmv[i], GMV_ENABLE, 10, 20),
+                        ==, CXL_MBOX_RC_SUCCESS);
+    }
+}
+
+static void proxy_boot(ProxyState *p, const char *cmdline, bool host_pid)
+{
+    memset(p, 0, sizeof(*p));
+    gae_boot(&p->s, cmdline);
+    proxy_alloc(p);
+    proxy_setup(p, host_pid);
+}
+
+/*
+ * Put in host memory at @addr the request message (CXL r4.0 Table 7-16)
+ * of @opcode with the @len bytes of @pl, whose Message Payload Length is
+ * @pl_len, and tag @tag. Returns its size.
+ */
+static uint16_t put_req(ProxyState *p, uint64_t addr, uint8_t tag,
+                        uint16_t opcode, const void *pl, size_t len,
+                        size_t pl_len)
+{
+    uint8_t msg[PROXY_REQ_MAX] = { 0 };
+
+    g_assert_cmpuint(CXL_CCI_MSG_HDR_LEN + len, <=, sizeof(msg));
+    msg[0x0] = 0;
+    msg[0x1] = tag;
+    msg[0x3] = opcode & 0xff;
+    msg[0x4] = opcode >> 8;
+    stw_le_p(msg + 0x5, pl_len & 0xffff);
+    msg[0x7] = pl_len >> 16;
+    if (len) {
+        memcpy(msg + CXL_CCI_MSG_HDR_LEN, pl, len);
+    }
+    qtest_memwrite(p->qts, addr, msg, CXL_CCI_MSG_HDR_LEN + len);
+
+    return CXL_CCI_MSG_HDR_LEN + len;
+}
+
+/*
+ * CXL r4.0 Section 7.7.14.10: Proxy GFD Management Command (Opcode 5809h),
+ * Table 7-178: to @pid, the request of @req_size bytes at @req, the
+ * response to @rsp, in at most @rsp_max bytes. Returns its return code,
+ * and on success the Command Sequence Number and the Number of Available
+ * Threads in *@csn and *@avail.
+ */
+static uint16_t proxy_send(ProxyState *p, uint16_t pid, uint64_t req,
+                           uint16_t req_size, uint64_t rsp, uint16_t rsp_max,
+                           uint8_t *csn, uint16_t *avail)
+{
+    uint8_t in[0x16] = { 0 }, out[3];
+    size_t outlen = sizeof(out);
+    uint16_t rc;
+
+    stw_le_p(in + 0x0, pid);
+    stq_le_p(in + 0x2, req);
+    stw_le_p(in + 0xa, req_size);
+    stq_le_p(in + 0xc, rsp);
+    stw_le_p(in + 0x14, rsp_max);
+    rc = cxl_mbox_cmd(&p->s.mb, CXL_OP_PROXY_GFD_MGMT, in, sizeof(in), out,
+                      &outlen);
+    if (rc == CXL_MBOX_RC_SUCCESS) {
+        g_assert_cmpuint(outlen, ==, sizeof(out));
+        /* Table 7-179: Bits[7:3] are reserved */
+        g_assert_cmphex(out[0] & ~0x7, ==, 0);
+        if (csn) {
+            *csn = out[0];
+        }
+        if (avail) {
+            *avail = lduw_le_p(out + 1);
+        }
+    }
+
+    return rc;
+}
+
+/*
+ * CXL r4.0 Section 7.7.14.11: Get Proxy Thread Status (Opcode 580Ah):
+ * whether the thread of @pid with CSN @csn is In Progress. The Number of
+ * Available Threads must be @avail.
+ */
+static bool thread_status(ProxyState *p, uint16_t pid, uint8_t csn,
+                          uint16_t avail)
+{
+    uint8_t in[2], out[4];
+    size_t outlen = sizeof(out);
+
+    stw_le_p(in, pid | csn << 12);
+    g_assert_cmphex(cxl_mbox_cmd(&p->s.mb, CXL_OP_GET_PROXY_THREAD_STATUS,
+                                 in, sizeof(in), out, &outlen),
+                    ==, CXL_MBOX_RC_SUCCESS);
+    g_assert_cmpuint(outlen, ==, sizeof(out));
+    g_assert_cmphex(out[0] & ~1, ==, 0);
+    g_assert_cmpuint(lduw_le_p(out + 2), ==, avail);
+
+    return out[0];
+}
+
+/*
+ * CXL r4.0 Section 7.7.14.12: Cancel Proxy Thread (Opcode 580Bh), of the
+ * thread of @pid with CSN @csn. Returns the Number of Available Threads.
+ */
+static uint16_t cancel_thread(ProxyState *p, uint16_t pid, uint8_t csn)
+{
+    uint8_t in[2], out[2];
+    size_t outlen = sizeof(out);
+
+    stw_le_p(in, pid | csn << 12);
+    g_assert_cmphex(cxl_mbox_cmd(&p->s.mb, CXL_OP_CANCEL_PROXY_THREAD,
+                                 in, sizeof(in), out, &outlen),
+                    ==, CXL_MBOX_RC_SUCCESS);
+    g_assert_cmpuint(outlen, ==, sizeof(out));
+
+    return lduw_le_p(out);
+}
+
+/* Fill the @len bytes of host memory at @addr with SENTINEL */
+static void fill(ProxyState *p, uint64_t addr, size_t len)
+{
+    qtest_memset(p->qts, addr, SENTINEL, len);
+}
+
+/* Whether the @len bytes of host memory at @addr are all SENTINEL */
+static bool untouched(ProxyState *p, uint64_t addr, size_t len)
+{
+    g_autofree uint8_t *b = g_malloc(len);
+    size_t i;
+
+    qtest_memread(p->qts, addr, b, len);
+    for (i = 0; i < len; i++) {
+        if (b[i] != SENTINEL) {
+            return false;
+        }
+    }
+    return true;
+}
+
+/*
+ * Read the response message at @addr to the request of @opcode with tag
+ * @tag: check its header, and put its payload, of no more than *@outlen
+ * bytes, in @out, and its length in *@outlen. Returns its return code.
+ */
+static uint16_t read_rsp(ProxyState *p, uint64_t addr, uint8_t tag,
+                         uint16_t opcode, void *out, size_t *outlen)
+{
+    uint8_t hdr[CXL_CCI_MSG_HDR_LEN];
+    size_t len;
+
+    qtest_memread(p->qts, addr, hdr, sizeof(hdr));
+    g_assert_cmphex(hdr[0x0], ==, CCI_CAT_RSP);
+    g_assert_cmphex(hdr[0x1], ==, tag);
+    g_assert_cmphex(hdr[0x3] | hdr[0x4] << 8, ==, opcode);
+    len = lduw_le_p(hdr + 0x5) | (hdr[0x7] & 0x1f) << 16;
+    if (outlen) {
+        g_assert_cmpuint(len, <=, *outlen);
+        *outlen = len;
+        qtest_memread(p->qts, addr + CXL_CCI_MSG_HDR_LEN, out, len);
+    }
+
+    return lduw_le_p(hdr + 0x8);
+}
+
+/*
+ * Send @opcode with @in to the GFD with @pid through the GAE, and wait for
+ * its response, in slot @slot: the thread is In Progress until the
+ * response is written. Returns the return code of @opcode, whose output
+ * payload is put in @out as read_rsp() does.
+ */
+static uint16_t proxy_cmd(ProxyState *p, int slot, uint16_t pid,
+                          uint16_t opcode, const void *in, size_t inlen,
+                          void *out, size_t *outlen)
+{
+    uint8_t tag = ++p->tag, csn;
+    uint16_t size, avail;
+
+    size = put_req(p, p->req[slot], tag, opcode, in, inlen, inlen);
+    fill(p, p->rsp[slot], PROXY_RSP_MAX);
+    g_assert_cmphex(proxy_send(p, pid, p->req[slot], size, p->rsp[slot],
+                               PROXY_RSP_MAX, &csn, &avail),
+                    ==, CXL_MBOX_RC_SUCCESS);
+    g_assert_true(thread_status(p, pid, csn, avail));
+    g_assert_true(untouched(p, p->rsp[slot], PROXY_RSP_MAX));
+    qtest_clock_step(p->qts, PROXY_DELAY_NS);
+    g_assert_false(thread_status(p, pid, csn, avail + 1));
+
+    return read_rsp(p, p->rsp[slot], tag, opcode, out, outlen);
+}
+
+/* The Identify GFD response that @via gives */
+static size_t identify_gfd(ProxyState *p, const QCXLTunnel *via,
+                           uint8_t *out, size_t len)
+{
+    size_t outlen = len;
+
+    g_assert_cmphex(via_cmd(&p->s, via, 1, CXL_OP_IDENTIFY_GFD, NULL, 0, out,
+                            &outlen), ==, CXL_MBOX_RC_SUCCESS);
+    return outlen;
+}
+
+/*
+ * The GAE forwards a request to a GFD and writes its response after the
+ * delay, while the thread is In Progress. One request may be outstanding
+ * per PID, and as many as there are threads: CXL r4.0 Section 7.7.14.10.
+ * The Command Sequence Number counts the requests to each PID.
+ */
+static void test_proxy_threads(void)
+{
+    uint8_t want0[GFD_PAYLOAD_MAX], want1[GFD_PAYLOAD_MAX];
+    uint8_t got[GFD_PAYLOAD_MAX];
+    size_t len0, len1, outlen;
+    uint8_t csn0, csn1;
+    uint16_t size, avail;
+    ProxyState p;
+
+    proxy_boot(&p, PROXY_BASE, true);
+    len0 = identify_gfd(&p, to_gfd0_pid, want0, sizeof(want0));
+    len1 = identify_gfd(&p, to_gfd1_pid, want1, sizeof(want1));
+
+    size = put_req(&p, p.req[0], 0x11, CXL_OP_IDENTIFY_GFD, NULL, 0, 0);
+    fill(&p, p.rsp[0], PROXY_RSP_MAX);
+    g_assert_cmphex(proxy_send(&p, GFD0_PID, p.req[0], size, p.rsp[0],
+                               PROXY_RSP_MAX, &csn0, &avail),
+                    ==, CXL_MBOX_RC_SUCCESS);
+    g_assert_cmpuint(csn0, ==, 0);
+    g_assert_cmpuint(avail, ==, GAE_THREADS - 1);
+    g_assert_true(thread_status(&p, GFD0_PID, 0, 1));
+    /* Another CSN of the PID is no thread */
+    g_assert_false(thread_status(&p, GFD0_PID, 1, 1));
+    /* "Only one proxy request may be outstanding per target PID" */
+    g_assert_cmphex(proxy_send(&p, GFD0_PID, p.req[1], size, p.rsp[1],
+                               PROXY_RSP_MAX, NULL, NULL),
+                    ==, CXL_MBOX_RC_INVALID_INPUT);
+
+    size = put_req(&p, p.req[1], 0x22, CXL_OP_IDENTIFY_GFD, NULL, 0, 0);
+    fill(&p, p.rsp[1], PROXY_RSP_MAX);
+    g_assert_cmphex(proxy_send(&p, GFD1_PID, p.req[1], size, p.rsp[1],
+                               PROXY_RSP_MAX, &csn1, &avail),
+                    ==, CXL_MBOX_RC_SUCCESS);
+    g_assert_cmpuint(csn1, ==, 0);
+    g_assert_cmpuint(avail, ==, 0);
+    /* No thread left, for a PID in the GMV */
+    g_assert_cmphex(proxy_send(&p, UNROUTED_PID, p.req[2], size, p.rsp[2],
+                               PROXY_RSP_MAX, NULL, NULL),
+                    ==, CXL_MBOX_RC_RESOURCES_EXHAUSTED);
+
+    /* Nothing is written before the delay */
+    qtest_clock_step(p.qts, PROXY_DELAY_NS - 1);
+    g_assert_true(untouched(&p, p.rsp[0], PROXY_RSP_MAX));
+    g_assert_true(untouched(&p, p.rsp[1], PROXY_RSP_MAX));
+    g_assert_true(thread_status(&p, GFD0_PID, 0, 0));
+    qtest_clock_step(p.qts, 1);
+
+    outlen = sizeof(got);
+    g_assert_cmphex(read_rsp(&p, p.rsp[0], 0x11, CXL_OP_IDENTIFY_GFD, got,
+                             &outlen), ==, CXL_MBOX_RC_SUCCESS);
+    g_assert_cmpmem(got, outlen, want0, len0);
+    outlen = sizeof(got);
+    g_assert_cmphex(read_rsp(&p, p.rsp[1], 0x22, CXL_OP_IDENTIFY_GFD, got,
+                             &outlen), ==, CXL_MBOX_RC_SUCCESS);
+    g_assert_cmpmem(got, outlen, want1, len1);
+    /* No more than the response is written */
+    g_assert_true(untouched(&p, p.rsp[0] + CXL_CCI_MSG_HDR_LEN + len0,
+                            PROXY_RSP_MAX - CXL_CCI_MSG_HDR_LEN - len0));
+    g_assert_false(thread_status(&p, GFD0_PID, 0, GAE_THREADS));
+    g_assert_false(thread_status(&p, GFD1_PID, 0, GAE_THREADS));
+
+    /* "The GAE increments and tracks Command Sequence Number" per PID */
+    g_assert_cmphex(proxy_send(&p, GFD0_PID, p.req[0], size, p.rsp[0],
+                               PROXY_RSP_MAX, &csn0, &avail),
+                    ==, CXL_MBOX_RC_SUCCESS);
+    g_assert_cmpuint(csn0, ==, 1);
+    g_assert_cmpuint(avail, ==, 1);
+    g_assert_true(thread_status(&p, GFD0_PID, 1, 1));
+    g_assert_false(thread_status(&p, GFD0_PID, 0, 1));
+
+    gfam_shutdown(&p.s);
+}
+
+/*
+ * What Proxy GFD Management refuses: a PID not in the GMV (CXL r4.0
+ * Section 7.7.14.10), and, where the spec says nothing, sizes that no
+ * CCI message has, and a Host Edge Port with no PID to send from
+ */
+static void test_proxy_admission(void)
+{
+    uint16_t size;
+    ProxyState p;
+
+    proxy_boot(&p, PROXY_BASE, false);
+    size = put_req(&p, p.req[0], 1, CXL_OP_IDENTIFY, NULL, 0, 0);
+    g_assert_cmphex(proxy_send(&p, GFD0_PID, p.req[0], size, p.rsp[0],
+                               PROXY_RSP_MAX, NULL, NULL),
+                    ==, CXL_MBOX_RC_INVALID_INPUT);
+    assign_pid(&p.s, PBR0_TARGET_USP, HOST_PID);
+
+    g_assert_cmphex(proxy_send(&p, GFD2_PID, p.req[0], size, p.rsp[0],
+                               PROXY_RSP_MAX, NULL, NULL),
+                    ==, CXL_MBOX_RC_INVALID_INPUT);
+    g_assert_cmphex(proxy_send(&p, GFD0_PID, p.req[0], PROXY_REQ_MAX + 1,
+                               p.rsp[0], PROXY_RSP_MAX, NULL, NULL),
+                    ==, CXL_MBOX_RC_INVALID_INPUT);
+    g_assert_cmphex(proxy_send(&p, GFD0_PID, p.req[0],
+                               CXL_CCI_MSG_HDR_LEN - 1, p.rsp[0],
+                               PROXY_RSP_MAX, NULL, NULL),
+                    ==, CXL_MBOX_RC_INVALID_INPUT);
+    g_assert_cmphex(proxy_send(&p, GFD0_PID, p.req[0], size, p.rsp[0], 8,
+                               NULL, NULL),
+                    ==, CXL_MBOX_RC_INVALID_INPUT);
+    /* No thread was taken */
+    g_assert_false(thread_status(&p, GFD0_PID, 0, GAE_THREADS));
+
+    /* Bits[15:12] of PBR-ID are reserved */
+    g_assert_cmphex(proxy_send(&p, 0xf000 | GFD0_PID, p.req[0], size,
+                               p.rsp[0], PROXY_RSP_MAX, NULL, NULL),
+                    ==, CXL_MBOX_RC_SUCCESS);
+    g_assert_true(thread_status(&p, GFD0_PID, 0, 1));
+
+    gfam_shutdown(&p.s);
+}
+
+/*
+ * Errors of the proxied command are in the response written to host
+ * memory, the Proxy GFD Management Command having succeeded
+ */
+static void test_proxy_inner_errors(void)
+{
+    uint8_t gdt_in[6] = { 0 };
+    uint8_t csn;
+    uint16_t size;
+    ProxyState p;
+
+    proxy_boot(&p, PROXY_BASE, true);
+
+    /* Identify PBR Component is prohibited on the Host Interface */
+    g_assert_cmphex(proxy_cmd(&p, 0, GFD0_PID, CXL_OP_IDENTIFY_PBR_COMPONENT,
+                              NULL, 0, NULL, NULL),
+                    ==, CXL_MBOX_RC_UNSUPPORTED);
+    /* Set GFD SAT Entry is an FM command */
+    g_assert_cmphex(proxy_cmd(&p, 0, GFD0_PID, CXL_OP_SET_GFD_SAT_ENTRY,
+                              NULL, 0, NULL, NULL),
+                    ==, CXL_MBOX_RC_UNSUPPORTED);
+    /* A host configures the GDT decoders of its own RPID only */
+    stw_le_p(gdt_in, OTHER_PID);
+    g_assert_cmphex(proxy_cmd(&p, 0, GFD0_PID, CXL_OP_GET_GDT_CONFIG,
+                              gdt_in, sizeof(gdt_in), NULL, NULL),
+                    ==, CXL_MBOX_RC_INVALID_INPUT);
+
+    /* Message Payload Length that is not that of the request */
+    size = put_req(&p, p.req[0], 0x33, CXL_OP_GET_GDT_CONFIG, gdt_in,
+                   sizeof(gdt_in), 2);
+    fill(&p, p.rsp[0], PROXY_RSP_MAX);
+    g_assert_cmphex(proxy_send(&p, GFD0_PID, p.req[0], size, p.rsp[0],
+                               PROXY_RSP_MAX, &csn, NULL),
+                    ==, CXL_MBOX_RC_SUCCESS);
+    qtest_clock_step(p.qts, PROXY_DELAY_NS);
+    g_assert_false(thread_status(&p, GFD0_PID, csn, GAE_THREADS));
+    g_assert_cmphex(read_rsp(&p, p.rsp[0], 0x33, CXL_OP_GET_GDT_CONFIG,
+                             NULL, NULL),
+                    ==, CXL_MBOX_RC_INVALID_PAYLOAD_LEN);
+    g_assert_true(untouched(&p, p.rsp[0] + CXL_CCI_MSG_HDR_LEN,
+                            PROXY_RSP_MAX - CXL_CCI_MSG_HDR_LEN));
+
+    /* A response, not a request */
+    size = put_req(&p, p.req[0], 0x44, CXL_OP_IDENTIFY, NULL, 0, 0);
+    qtest_memset(p.qts, p.req[0], CCI_CAT_RSP, 1);
+    fill(&p, p.rsp[0], PROXY_RSP_MAX);
+    g_assert_cmphex(proxy_send(&p, GFD0_PID, p.req[0], size, p.rsp[0],
+                               PROXY_RSP_MAX, &csn, NULL),
+                    ==, CXL_MBOX_RC_SUCCESS);
+    qtest_clock_step(p.qts, PROXY_DELAY_NS);
+    g_assert_cmphex(read_rsp(&p, p.rsp[0], 0x44, CXL_OP_IDENTIFY, NULL,
+                             NULL), ==, CXL_MBOX_RC_INVALID_INPUT);
+
+    /*
+     * A response that does not fit Maximum Response Size: only a header,
+     * with Internal Error
+     */
+    size = put_req(&p, p.req[0], 0x55, CXL_OP_IDENTIFY_GFD, NULL, 0, 0);
+    fill(&p, p.rsp[0], PROXY_RSP_MAX);
+    g_assert_cmphex(proxy_send(&p, GFD0_PID, p.req[0], size, p.rsp[0],
+                               CXL_CCI_MSG_HDR_LEN + 4, &csn, NULL),
+                    ==, CXL_MBOX_RC_SUCCESS);
+    qtest_clock_step(p.qts, PROXY_DELAY_NS);
+    g_assert_false(thread_status(&p, GFD0_PID, csn, GAE_THREADS));
+    g_assert_cmphex(read_rsp(&p, p.rsp[0], 0x55, CXL_OP_IDENTIFY_GFD, NULL,
+                             NULL), ==, CXL_MBOX_RC_INTERNAL_ERROR);
+    g_assert_true(untouched(&p, p.rsp[0] + CXL_CCI_MSG_HDR_LEN,
+                            PROXY_RSP_MAX - CXL_CCI_MSG_HDR_LEN));
+
+    gfam_shutdown(&p.s);
+}
+
+/* A GDT entry, CXL r4.0 Table 8-386 */
+#define GDT_ENTRY_LEN                   0x20
+#define GDT_TOTAL                       8
+#define GDT_HPA                         (16 * GiB)
+
+static void gdt_entry(uint8_t *e, uint8_t index, bool v, bool coh,
+                      uint64_t dpa, uint64_t len, uint8_t intlv,
+                      uint8_t way)
+{
+    memset(e, 0, GDT_ENTRY_LEN);
+    e[0x00] = index;
+    e[0x01] = v;
+    e[0x02] = coh;
+    if (!v) {
+        return;
+    }
+    stq_le_p(e + 0x04, GDT_HPA + dpa);
+    stq_le_p(e + 0x0c, dpa);
+    stq_le_p(e + 0x14, len);
+    e[0x1c] = intlv;
+    e[0x1e] = way;
+}
+
+/*
+ * CXL r4.0 Section 8.2.10.9.10.21: Set GDT Configuration (Opcode 4914h),
+ * Table 8-387, of @rpid through the GAE: the @n entries @e from @start.
+ * Returns its return code.
+ */
+static uint16_t set_gdt(ProxyState *p, uint16_t rpid, uint8_t start,
+                        uint8_t count, const uint8_t *e, int n)
+{
+    uint8_t in[6 + 9 * GDT_ENTRY_LEN] = { 0 };
+
+    g_assert_cmpint(n, <=, 9);
+    stw_le_p(in, rpid);
+    in[0x4] = count;
+    in[0x5] = start;
+    /* The list is at 6h */
+    memcpy(in + 6, e, n * GDT_ENTRY_LEN);
+
+    return proxy_cmd(p, 0, GFD0_PID, CXL_OP_SET_GDT_CONFIG, in,
+                     6 + n * GDT_ENTRY_LEN, NULL, NULL);
+}
+
+/*
+ * CXL r4.0 Section 8.2.10.9.10.20: Get GDT Configuration (Opcode 4913h),
+ * Tables 8-384 and 8-385, of HOST_PID through the GAE: @count entries
+ * from @start, which must be what @want has, @n entries
+ */
+static void check_gdt(ProxyState *p, uint8_t start, uint8_t count,
+                      const uint8_t *want, int n)
+{
+    uint8_t in[6] = { 0 }, out[8 + GDT_TOTAL * GDT_ENTRY_LEN];
+    size_t outlen = sizeof(out);
+
+    stw_le_p(in, HOST_PID);
+    in[0x4] = count;
+    in[0x5] = start;
+    g_assert_cmphex(proxy_cmd(p, 1, GFD0_PID, CXL_OP_GET_GDT_CONFIG, in,
+                              sizeof(in), out, &outlen),
+                    ==, CXL_MBOX_RC_SUCCESS);
+    g_assert_cmpuint(outlen, ==, 8 + n * GDT_ENTRY_LEN);
+    g_assert_cmphex(lduw_le_p(out), ==, HOST_PID);
+    g_assert_cmpuint(out[0x4], ==, start);
+    g_assert_cmpuint(out[0x5], ==, n);
+    g_assert_cmpuint(out[0x6], ==, GDT_TOTAL);
+    /* The list is at 8h */
+    g_assert_cmpmem(out + 8, n * GDT_ENTRY_LEN, want, n * GDT_ENTRY_LEN);
+}
+
+/*
+ * CXL r4.0 Sections 8.2.10.9.10.20 and 8.2.10.9.10.21: Get and Set GDT
+ * Configuration, which only the Host Interface has, for the host's own
+ * RPID, on the default regions of gfd0, of 256 MiB blocks: region 0 is
+ * DPA 0 to 2 GiB, without hardware coherency
+ */
+static void test_proxy_gdt(void)
+{
+    uint8_t e[9 * GDT_ENTRY_LEN], none[GDT_TOTAL * GDT_ENTRY_LEN];
+    uint8_t bad[GDT_ENTRY_LEN];
+    ProxyState p;
+    int i;
+
+    proxy_boot(&p, PROXY_BASE, true);
+    for (i = 0; i < GDT_TOTAL; i++) {
+        gdt_entry(none + i * GDT_ENTRY_LEN, i, false, false, 0, 0, 0, 0);
+    }
+    /* No decoder yet: all invalid. GDT Count 0 returns the total only. */
+    check_gdt(&p, 0, GDT_TOTAL, none, GDT_TOTAL);
+    check_gdt(&p, 3, 0, NULL, 0);
+    /* Fewer than asked for past the end */
+    check_gdt(&p, 6, 4, none + 6 * GDT_ENTRY_LEN, 2);
+
+    gdt_entry(e, 0, true, false, 0, GFD_BLOCK, 0, 0);
+    gdt_entry(e + GDT_ENTRY_LEN, 1, true, false, 2 * GFD_BLOCK, 2 * GFD_BLOCK,
+              1, 1);
+    g_assert_cmphex(set_gdt(&p, HOST_PID, 0, 2, e, 2),
+                    ==, CXL_MBOX_RC_SUCCESS);
+    check_gdt(&p, 0, 2, e, 2);
+    check_gdt(&p, 2, 1, none + 2 * GDT_ENTRY_LEN, 1);
+
+    /* GDT Count "Shall not be greater than 8" */
+    for (i = 0; i < 9; i++) {
+        gdt_entry(e + i * GDT_ENTRY_LEN, i, false, false, 0, 0, 0, 0);
+    }
+    g_assert_cmphex(set_gdt(&p, HOST_PID, 0, 9, e, 9),
+                    ==, CXL_MBOX_RC_INVALID_INPUT);
+    /*
+     * Entries past the decoders of the RPID "exceed the number of GDT
+     * decoders that are available to this host"; a Starting GDT Index
+     * past them names no decoder
+     */
+    g_assert_cmphex(set_gdt(&p, HOST_PID, 7, 2, e, 2),
+                    ==, CXL_MBOX_RC_RESOURCES_EXHAUSTED);
+    g_assert_cmphex(set_gdt(&p, HOST_PID, GDT_TOTAL, 1, e, 1),
+                    ==, CXL_MBOX_RC_INVALID_INPUT);
+    /* Nor 0, nor another length than that of the list */
+    g_assert_cmphex(set_gdt(&p, HOST_PID, 0, 0, e, 0),
+                    ==, CXL_MBOX_RC_INVALID_INPUT);
+    g_assert_cmphex(set_gdt(&p, HOST_PID, 0, 2, e, 1),
+                    ==, CXL_MBOX_RC_INVALID_PAYLOAD_LEN);
+    /* Each entry has its own GDT Index */
+    gdt_entry(bad, 5, true, false, 4 * GFD_BLOCK, GFD_BLOCK, 0, 0);
+    g_assert_cmphex(set_gdt(&p, HOST_PID, 4, 1, bad, 1),
+                    ==, CXL_MBOX_RC_INVALID_INPUT);
+    /* "Overlapping Starting DPA and Lengths for multiple GDT entries" */
+    gdt_entry(bad, 2, true, false, 3 * GFD_BLOCK, GFD_BLOCK, 0, 0);
+    g_assert_cmphex(set_gdt(&p, HOST_PID, 2, 1, bad, 1),
+                    ==, CXL_MBOX_RC_INVALID_INPUT);
+    /* "Starting DPA not aligned to the GDT Block Size" */
+    gdt_entry(bad, 2, true, false, 4 * GFD_BLOCK + 64 * MiB, GFD_BLOCK, 0, 0);
+    g_assert_cmphex(set_gdt(&p, HOST_PID, 2, 1, bad, 1),
+                    ==, CXL_MBOX_RC_INVALID_INPUT);
+    /* "Length not a multiple of the GDT Block Size" */
+    gdt_entry(bad, 2, true, false, 4 * GFD_BLOCK, 64 * MiB, 0, 0);
+    g_assert_cmphex(set_gdt(&p, HOST_PID, 2, 1, bad, 1),
+                    ==, CXL_MBOX_RC_INVALID_INPUT);
+    /* Across regions 0 and 1 */
+    gdt_entry(bad, 2, true, false, 2 * GiB - GFD_BLOCK, 2 * GFD_BLOCK, 0, 0);
+    g_assert_cmphex(set_gdt(&p, HOST_PID, 2, 1, bad, 1),
+                    ==, CXL_MBOX_RC_INVALID_INPUT);
+    /* Intlv 9h is reserved, Table 7-84; a way outside the set */
+    gdt_entry(bad, 2, true, false, 4 * GFD_BLOCK, GFD_BLOCK, 9, 0);
+    g_assert_cmphex(set_gdt(&p, HOST_PID, 2, 1, bad, 1),
+                    ==, CXL_MBOX_RC_INVALID_INPUT);
+    gdt_entry(bad, 2, true, false, 4 * GFD_BLOCK, GFD_BLOCK, 1, 2);
+    g_assert_cmphex(set_gdt(&p, HOST_PID, 2, 1, bad, 1),
+                    ==, CXL_MBOX_RC_INVALID_INPUT);
+    /* Coh on a region without hardware coherency */
+    gdt_entry(bad, 2, true, true, 4 * GFD_BLOCK, GFD_BLOCK, 0, 0);
+    g_assert_cmphex(set_gdt(&p, HOST_PID, 2, 1, bad, 1),
+                    ==, CXL_MBOX_RC_UNSUPPORTED);
+    /* Of another RPID */
+    gdt_entry(bad, 2, true, false, 4 * GFD_BLOCK, GFD_BLOCK, 0, 0);
+    g_assert_cmphex(set_gdt(&p, OTHER_PID, 2, 1, bad, 1),
+                    ==, CXL_MBOX_RC_INVALID_INPUT);
+    /* None of these changed anything */
+    gdt_entry(e, 0, true, false, 0, GFD_BLOCK, 0, 0);
+    gdt_entry(e + GDT_ENTRY_LEN, 1, true, false, 2 * GFD_BLOCK, 2 * GFD_BLOCK,
+              1, 1);
+    memcpy(e + 2 * GDT_ENTRY_LEN, none + 2 * GDT_ENTRY_LEN,
+           6 * GDT_ENTRY_LEN);
+    check_gdt(&p, 0, GDT_TOTAL, e, GDT_TOTAL);
+
+    /* In region 2 */
+    gdt_entry(bad, 2, true, false, GFD_DMP_SIZE, GFD_BLOCK, 0, 0);
+    g_assert_cmphex(set_gdt(&p, HOST_PID, 2, 1, bad, 1),
+                    ==, CXL_MBOX_RC_SUCCESS);
+    check_gdt(&p, 2, 1, bad, 1);
+    /* Invalidating them all frees the decoders */
+    g_assert_cmphex(set_gdt(&p, HOST_PID, 0, GDT_TOTAL, none, GDT_TOTAL),
+                    ==, CXL_MBOX_RC_SUCCESS);
+    check_gdt(&p, 0, GDT_TOTAL, none, GDT_TOTAL);
+
+    gfam_shutdown(&p.s);
+}
+
+/*
+ * "The device shall report Resources Exhausted if the number of GDT
+ * entries submitted exceed the number of GDT decoders that are available
+ * to this host": gfd0 has decoders for one RPID, and the Host Edge Port
+ * gets another PID, from which the requests then come
+ */
+static void test_proxy_gdt_exhausted(void)
+{
+    uint8_t e[GDT_ENTRY_LEN], none[GDT_ENTRY_LEN];
+    ProxyState p;
+
+    proxy_boot(&p, PROXY_BASE "-global cxl-gfd.gdt-rpids=1", true);
+    gdt_entry(e, 0, true, false, 0, GFD_BLOCK, 0, 0);
+    gdt_entry(none, 0, false, false, 0, 0, 0, 0);
+    g_assert_cmphex(set_gdt(&p, HOST_PID, 0, 1, e, 1),
+                    ==, CXL_MBOX_RC_SUCCESS);
+
+    assign_pid(&p.s, PBR0_TARGET_USP, OTHER_PID);
+    g_assert_cmphex(set_gdt(&p, OTHER_PID, 0, 1, e, 1),
+                    ==, CXL_MBOX_RC_RESOURCES_EXHAUSTED);
+    /* Invalid entries need no decoders */
+    g_assert_cmphex(set_gdt(&p, OTHER_PID, 0, 1, none, 1),
+                    ==, CXL_MBOX_RC_SUCCESS);
+
+    /* Once HOST_PID has none valid, OTHER_PID may have them */
+    assign_pid(&p.s, PBR0_TARGET_USP, HOST_PID);
+    g_assert_cmphex(set_gdt(&p, HOST_PID, 0, 1, none, 1),
+                    ==, CXL_MBOX_RC_SUCCESS);
+    assign_pid(&p.s, PBR0_TARGET_USP, OTHER_PID);
+    g_assert_cmphex(set_gdt(&p, OTHER_PID, 0, 1, e, 1),
+                    ==, CXL_MBOX_RC_SUCCESS);
+
+    gfam_shutdown(&p.s);
+}
+
+/*
+ * CXL r4.0 Section 8.2.10.9.10.14: Set GFD SAT Entry (Opcode 490Dh), by
+ * the FM, on the GFD @via leads to: @rpid gets access to the groups of
+ * @vec, Notify RPID included
+ */
+static void set_sat(ProxyState *p, const QCXLTunnel *via, uint16_t rpid,
+                    uint32_t vec)
+{
+    uint8_t in[2 + 6];
+
+    stw_le_p(in + 0x0, 1);
+    stw_le_p(in + 0x2, rpid);
+    stl_le_p(in + 0x4, vec);
+    g_assert_cmphex(via_cmd(&p->s, via, 1, CXL_OP_SET_GFD_SAT_ENTRY, in,
+                            sizeof(in), NULL, NULL), ==, CXL_MBOX_RC_SUCCESS);
+}
+
+/*
+ * CXL r4.0 Section 8.2.10.9.10.5: Get GFD DC Region Extent Lists (Opcode
+ * 4904h) "shall fail with Invalid Input if proxied from a host with no
+ * access rights to the specified Memory Group", that the SAT gives
+ */
+static void test_proxy_sat(void)
+{
+    uint8_t in[0xc] = { 0 }, out[EXT_LIST_HDR];
+    size_t outlen = sizeof(out);
+    ProxyState p;
+
+    proxy_boot(&p, PROXY_BASE, true);
+    stw_le_p(in, 3);
+    g_assert_cmphex(proxy_cmd(&p, 0, GFD0_PID, CXL_OP_GET_GFD_EXTENT_LISTS,
+                              in, sizeof(in), NULL, NULL),
+                    ==, CXL_MBOX_RC_INVALID_INPUT);
+    set_sat(&p, to_gfd0_pid, HOST_PID, BIT(3));
+    g_assert_cmphex(proxy_cmd(&p, 0, GFD0_PID, CXL_OP_GET_GFD_EXTENT_LISTS,
+                              in, sizeof(in), out, &outlen),
+                    ==, CXL_MBOX_RC_SUCCESS);
+    g_assert_cmpuint(outlen, ==, EXT_LIST_HDR);
+    g_assert_cmpuint(lduw_le_p(out), ==, 3);
+    /* Another group is not */
+    stw_le_p(in, 2);
+    g_assert_cmphex(proxy_cmd(&p, 0, GFD0_PID, CXL_OP_GET_GFD_EXTENT_LISTS,
+                              in, sizeof(in), NULL, NULL),
+                    ==, CXL_MBOX_RC_INVALID_INPUT);
+    /* The FM is not restricted */
+    outlen = sizeof(out);
+    g_assert_cmphex(via_cmd(&p.s, to_gfd0_pid, 1,
+                            CXL_OP_GET_GFD_EXTENT_LISTS, in, sizeof(in), out,
+                            &outlen), ==, CXL_MBOX_RC_SUCCESS);
+
+    gfam_shutdown(&p.s);
+}
+
+/*
+ * CXL r4.0 Section 7.7.14.12: Cancel Proxy Thread (Opcode 580Bh): "The
+ * GAE shall discard any transactions associated with threads that are not
+ * being tracked as 'In Progress'". A thread that is not tracked is no
+ * error.
+ */
+static void test_proxy_cancel(void)
+{
+    uint8_t csn;
+    uint16_t size;
+    ProxyState p;
+
+    proxy_boot(&p, PROXY_BASE, true);
+    size = put_req(&p, p.req[0], 1, CXL_OP_IDENTIFY_GFD, NULL, 0, 0);
+    fill(&p, p.rsp[0], PROXY_RSP_MAX);
+    g_assert_cmphex(proxy_send(&p, GFD0_PID, p.req[0], size, p.rsp[0],
+                               PROXY_RSP_MAX, &csn, NULL),
+                    ==, CXL_MBOX_RC_SUCCESS);
+    /* Not that thread */
+    g_assert_cmpuint(cancel_thread(&p, GFD0_PID, csn + 1), ==, 1);
+    g_assert_cmpuint(cancel_thread(&p, GFD1_PID, csn), ==, 1);
+    g_assert_true(thread_status(&p, GFD0_PID, csn, 1));
+
+    g_assert_cmpuint(cancel_thread(&p, GFD0_PID, csn), ==, GAE_THREADS);
+    g_assert_false(thread_status(&p, GFD0_PID, csn, GAE_THREADS));
+    qtest_clock_step(p.qts, 2 * PROXY_DELAY_NS);
+    g_assert_true(untouched(&p, p.rsp[0], PROXY_RSP_MAX));
+    g_assert_cmpuint(cancel_thread(&p, GFD0_PID, csn), ==, GAE_THREADS);
+
+    /* The PID may have another request outstanding, with the next CSN */
+    g_assert_cmphex(proxy_cmd(&p, 0, GFD0_PID, CXL_OP_IDENTIFY_GFD, NULL, 0,
+                              NULL, NULL), ==, CXL_MBOX_RC_SUCCESS);
+
+    gfam_shutdown(&p.s);
+}
+
+/*
+ * "If at any point the GAE disables the GFD access vector, any incoming
+ * UCRsp/UCRsp-Last VDMs from the disabled GFD shall be dropped, and any
+ * UCPull shall be replied to with a DML-Fail VDM" (CXL r4.0 Section
+ * 3.1.11.1). A request to a GFD that the FM disabled in the GMV before it
+ * was pulled never reaches the GFD: a Set GDT Configuration that would
+ * have set decoder 7, which no other test sets, did not, as Get GDT
+ * Configuration shows once the GFD is enabled again. Nothing is written,
+ * and the thread stays In Progress until the host cancels it.
+ */
+static void test_proxy_gmv_disable(void)
+{
+    uint8_t in[6 + GDT_ENTRY_LEN] = { 0 }, none[GDT_ENTRY_LEN];
+    uint8_t csn;
+    uint16_t size;
+    ProxyState p;
+
+    proxy_boot(&p, PROXY_BASE, true);
+    stw_le_p(in, HOST_PID);
+    in[0x4] = 1;
+    in[0x5] = 7;
+    gdt_entry(in + 6, 7, true, false, 4 * GFD_BLOCK, GFD_BLOCK, 0, 0);
+    size = put_req(&p, p.req[0], 7, CXL_OP_SET_GDT_CONFIG, in, sizeof(in),
+                   sizeof(in));
+    fill(&p, p.rsp[0], PROXY_RSP_MAX);
+    g_assert_cmphex(proxy_send(&p, GFD0_PID, p.req[0], size, p.rsp[0],
+                               PROXY_RSP_MAX, &csn, NULL),
+                    ==, CXL_MBOX_RC_SUCCESS);
+    g_assert_cmphex(pid_access(&p.s, 0, GFD0_PID, GMV_DISABLE, 0, 0),
+                    ==, CXL_MBOX_RC_SUCCESS);
+
+    qtest_clock_step(p.qts, 2 * PROXY_DELAY_NS);
+    g_assert_true(untouched(&p, p.rsp[0], PROXY_RSP_MAX));
+    g_assert_true(thread_status(&p, GFD0_PID, csn, 1));
+    /* One request outstanding per PID: cancel it */
+    g_assert_cmpuint(cancel_thread(&p, GFD0_PID, csn), ==, GAE_THREADS);
+
+    g_assert_cmphex(pid_access(&p.s, 0, GFD0_PID, GMV_ENABLE, 10, 20),
+                    ==, CXL_MBOX_RC_SUCCESS);
+    gdt_entry(none, 7, false, false, 0, 0, 0, 0);
+    check_gdt(&p, 7, 1, none, 1);
+
+    gfam_shutdown(&p.s);
+}
+
+/*
+ * A request that no DRT routes to a GFD, to a PID in the GMV that no
+ * component has, is dropped: the thread stays In Progress until the host
+ * cancels it
+ */
+static void test_proxy_unroutable(void)
+{
+    uint8_t csn;
+    uint16_t size;
+    ProxyState p;
+
+    proxy_boot(&p, PROXY_BASE, true);
+    size = put_req(&p, p.req[0], 1, CXL_OP_IDENTIFY_GFD, NULL, 0, 0);
+    fill(&p, p.rsp[0], PROXY_RSP_MAX);
+    g_assert_cmphex(proxy_send(&p, UNROUTED_PID, p.req[0], size, p.rsp[0],
+                               PROXY_RSP_MAX, &csn, NULL),
+                    ==, CXL_MBOX_RC_SUCCESS);
+    qtest_clock_step(p.qts, 2 * PROXY_DELAY_NS);
+    g_assert_true(thread_status(&p, UNROUTED_PID, csn, 1));
+    g_assert_true(untouched(&p, p.rsp[0], PROXY_RSP_MAX));
+
+    /* Routed to gfd1, which has another PID */
+    set_drt_port(&p.s, NULL, 0, UNROUTED_PID, PBR0_GFD1);
+    g_assert_cmpuint(cancel_thread(&p, UNROUTED_PID, csn), ==, GAE_THREADS);
+    g_assert_cmphex(proxy_send(&p, UNROUTED_PID, p.req[0], size, p.rsp[0],
+                               PROXY_RSP_MAX, &csn, NULL),
+                    ==, CXL_MBOX_RC_SUCCESS);
+    qtest_clock_step(p.qts, 2 * PROXY_DELAY_NS);
+    g_assert_true(thread_status(&p, UNROUTED_PID, csn, 1));
+    g_assert_true(untouched(&p, p.rsp[0], PROXY_RSP_MAX));
+    g_assert_cmpuint(cancel_thread(&p, UNROUTED_PID, csn), ==, GAE_THREADS);
+
+    gfam_shutdown(&p.s);
+}
+
+/*
+ * A request to gfd2, below pbr1, is routed through the ISL with the DRTs
+ * of both switches, as in test_gfd_crawl_multi_hop()
+ */
+static void test_proxy_multi_hop(void)
+{
+    uint8_t want[GFD_PAYLOAD_MAX], got[GFD_PAYLOAD_MAX];
+    size_t len, outlen = sizeof(got);
+    ProxyState p;
+
+    proxy_boot(&p, PROXY_MULTI_HOP, true);
+    g_assert_cmphex(claim(&p.s, to_pbr1_port, 1, PBR1_PID),
+                    ==, CXL_MBOX_RC_SUCCESS);
+    set_drt_port(&p.s, NULL, 0, PBR1_PID, PBR0_FPORT);
+    g_assert_cmphex(claim(&p.s, to_gfd2_layers, 2, GFD2_PID),
+                    ==, CXL_MBOX_RC_SUCCESS);
+    set_drt_port(&p.s, NULL, 0, GFD2_PID, PBR0_FPORT);
+    set_drt_port(&p.s, to_pbr1_pid, 1, GFD2_PID, PBR1_GFD2);
+    g_assert_cmphex(pid_access(&p.s, 0, GFD2_PID, GMV_ENABLE, 10, 20),
+                    ==, CXL_MBOX_RC_SUCCESS);
+
+    len = identify_gfd(&p, to_gfd2_pid, want, sizeof(want));
+    g_assert_cmphex(proxy_cmd(&p, 0, GFD2_PID, CXL_OP_IDENTIFY_GFD, NULL, 0,
+                              got, &outlen), ==, CXL_MBOX_RC_SUCCESS);
+    g_assert_cmpmem(got, outlen, want, len);
+    /* Identify reports a GFD, Component Type 04h, Table 8-216 */
+    outlen = sizeof(got);
+    g_assert_cmphex(proxy_cmd(&p, 0, GFD2_PID, CXL_OP_IDENTIFY, NULL, 0,
+                              got, &outlen), ==, CXL_MBOX_RC_SUCCESS);
+    g_assert_cmpuint(outlen, ==, 0x12);
+    g_assert_cmphex(ldq_le_p(got + 0x8), ==, GFD2_SN);
+    g_assert_cmphex(got[0x11], ==, 0x04);
+    /*
+     * A proxied response is 1024 bytes at most, its header included
+     * (CXL r4.0 Section 3.1.11.4), even with the 1036 bytes of room
+     * given here: the largest payload, a power of two, is 512 bytes
+     */
+    g_assert_cmphex(got[0x10], ==, 9);
+
+    gfam_shutdown(&p.s);
+}
+
+/* GAMs, CXL r4.0 Table 3-10 */
+#define GAM_LEN                         32
+#define GAM_OVERFLOW                    BIT_ULL(1)
+#define GAM_HEAD(v)                     ((uint8_t)((v) >> 56))
+#define GAM_NOTIFY                      BIT(31)
+
+/* Check that GAM Buffer entry @i at @buf is a GAM from @pid to @rpid */
+static void check_gam(ProxyState *p, uint64_t buf, int i, uint16_t pid,
+                      uint16_t rpid)
+{
+    uint8_t gam[GAM_LEN], want[GAM_LEN] = { 0 };
+
+    stw_le_p(want + 0x0, pid);
+    /* GFD Extent List Change, Table 8-239 */
+    want[0x2] = 0x0a;
+    /* Bit[1] of Flags is "Hardwire to 1", Table 8-241 */
+    stw_le_p(want + 0x4, 0x0002);
+    stw_le_p(want + 0x6, rpid);
+    qtest_memread(p->qts, buf + i * GAM_LEN, gam, sizeof(gam));
+    g_assert_cmpmem(gam, sizeof(gam), want, sizeof(want));
+}
+
+/*
+ * CXL r4.0 Section 7.7.14.2: Get PID Interrupt Vector (Opcode 5801h):
+ * byte @start, cleared on read if @clear
+ */
+static uint8_t pid_int_byte(ProxyState *p, uint32_t start, bool clear)
+{
+    uint8_t in[9] = { 0 }, out[4 + 1];
+    size_t outlen = sizeof(out);
+
+    stl_le_p(in + 0x0, start);
+    stl_le_p(in + 0x4, 1);
+    in[0x8] = clear;
+    g_assert_cmphex(cxl_mbox_cmd(&p->s.mb, CXL_OP_GET_PID_INT_VECTOR, in,
+                                 sizeof(in), out, &outlen),
+                    ==, CXL_MBOX_RC_SUCCESS);
+    g_assert_cmpuint(outlen, ==, sizeof(out));
+
+    return out[4];
+}
+
+/* The bits of GFD0_PID and GFD1_PID in the PID Interrupt Vector */
+#define PID_INT_BYTE                    (GFD0_PID / 8)
+#define PID_INT_GFD0                    BIT(GFD0_PID % 8)
+#define PID_INT_GFD1                    BIT(GFD1_PID % 8)
+
+/* Boot for GAMs, with a GAM Buffer of GAE_GAM_ENTRIES at *@buf */
+static void gam_boot(ProxyState *p, uint64_t *buf)
+{
+    proxy_boot(p, PROXY_BASE, true);
+    *buf = guest_alloc(&p->s.qs->alloc, GAE_GAM_ENTRIES * GAM_LEN);
+    g_assert_cmphex(*buf % GAM_LEN, ==, 0);
+    fill(p, *buf, GAE_GAM_ENTRIES * GAM_LEN);
+    g_assert_cmphex(set_gam_buffer(&p->s, GAM_VALID | *buf), ==,
+                    CXL_MBOX_RC_SUCCESS);
+}
+
+/*
+ * Set GFD SAT Entry with Notify RPID makes the GFD send a GAM to the host,
+ * which its GAE logs in the GAM Buffer, setting the bit of the GFD in the
+ * PID Interrupt Vector (CXL r4.0 Sections 3.1.11.6, 7.7.2.7). "The buffer
+ * is full when the head index is immediately before the tail index. Old
+ * entries are not overwritten by the GAE ... The GAE will report a buffer
+ * overflow condition if a GAM VDM is received when the buffer is full".
+ */
+static void test_gam_buffer(void)
+{
+    uint8_t in[9] = { 0 }, out[4 + 0x200], zero[0x200] = { 0 };
+    uint8_t ext_in[0xc] = { 3 };
+    size_t outlen = sizeof(out);
+    uint64_t buf;
+    ProxyState p;
+
+    gam_boot(&p, &buf);
+    set_sat(&p, to_gfd0_pid, HOST_PID, GAM_NOTIFY | BIT(3));
+    check_gam(&p, buf, 0, GFD0_PID, HOST_PID);
+    g_assert_cmphex(get_gam_buffer(&p.s), ==, GAM_VALID | buf | GAM_INDEX(1));
+    g_assert_true(untouched(&p, buf + GAM_LEN, 3 * GAM_LEN));
+    /* The SAT entry was set, Notify RPID not kept */
+    g_assert_cmphex(proxy_cmd(&p, 0, GFD0_PID, CXL_OP_GET_GFD_EXTENT_LISTS,
+                              ext_in, sizeof(ext_in), NULL, NULL),
+                    ==, CXL_MBOX_RC_SUCCESS);
+
+    g_assert_cmphex(pid_int_byte(&p, PID_INT_BYTE, false), ==, PID_INT_GFD0);
+    g_assert_cmphex(pid_int_byte(&p, PID_INT_BYTE, true), ==, PID_INT_GFD0);
+    g_assert_cmphex(pid_int_byte(&p, PID_INT_BYTE, false), ==, 0);
+
+    /*
+     * Clear on Read clears the whole vector, not just the bytes read
+     * (Table 7-161)
+     */
+    set_sat(&p, to_gfd0_pid, HOST_PID, GAM_NOTIFY | BIT(3));
+    set_sat(&p, to_gfd1_pid, HOST_PID, GAM_NOTIFY | BIT(3));
+    check_gam(&p, buf, 1, GFD0_PID, HOST_PID);
+    check_gam(&p, buf, 2, GFD1_PID, HOST_PID);
+    g_assert_cmphex(get_gam_buffer(&p.s), ==, GAM_VALID | buf | GAM_INDEX(3));
+    g_assert_cmphex(pid_int_byte(&p, 0, true), ==, 0);
+    stl_le_p(in + 0x4, 0x200);
+    g_assert_cmphex(cxl_mbox_cmd(&p.s.mb, CXL_OP_GET_PID_INT_VECTOR, in,
+                                 sizeof(in), out, &outlen),
+                    ==, CXL_MBOX_RC_SUCCESS);
+    g_assert_cmpmem(out + 4, outlen - 4, zero, sizeof(zero));
+
+    /* Head is just before Tail: full */
+    set_sat(&p, to_gfd0_pid, HOST_PID, GAM_NOTIFY | BIT(3));
+    set_sat(&p, to_gfd1_pid, HOST_PID, GAM_NOTIFY | BIT(3));
+    g_assert_cmphex(get_gam_buffer(&p.s), ==,
+                    GAM_VALID | GAM_OVERFLOW | buf | GAM_INDEX(3));
+    g_assert_true(untouched(&p, buf + 3 * GAM_LEN, GAM_LEN));
+    check_gam(&p, buf, 0, GFD0_PID, HOST_PID);
+    /* Still received: the PID Interrupt Vector says so */
+    g_assert_cmphex(pid_int_byte(&p, PID_INT_BYTE, true),
+                    ==, PID_INT_GFD0 | PID_INT_GFD1);
+
+    /* The host read two entries, and clears Buffer Overflow */
+    g_assert_cmphex(set_gam_buffer(&p.s, GAM_VALID | buf | GAM_INDEX(2) |
+                                   GAM_CLEAR_OVERFLOW), ==,
+                    CXL_MBOX_RC_SUCCESS);
+    g_assert_cmphex(get_gam_buffer(&p.s), ==, GAM_VALID | buf | GAM_INDEX(3));
+    /* Head wraps */
+    set_sat(&p, to_gfd1_pid, HOST_PID, GAM_NOTIFY | BIT(3));
+    set_sat(&p, to_gfd0_pid, HOST_PID, GAM_NOTIFY | BIT(3));
+    check_gam(&p, buf, 3, GFD1_PID, HOST_PID);
+    check_gam(&p, buf, 0, GFD0_PID, HOST_PID);
+    check_gam(&p, buf, 1, GFD0_PID, HOST_PID);
+    g_assert_cmphex(get_gam_buffer(&p.s), ==, GAM_VALID | buf | GAM_INDEX(1));
+    set_sat(&p, to_gfd1_pid, HOST_PID, GAM_NOTIFY | BIT(3));
+    g_assert_cmphex(get_gam_buffer(&p.s), ==,
+                    GAM_VALID | GAM_OVERFLOW | buf | GAM_INDEX(1));
+    check_gam(&p, buf, 1, GFD0_PID, HOST_PID);
+
+    /* No GAM Buffer: the PID Interrupt Vector is set all the same */
+    g_assert_cmphex(set_gam_buffer(&p.s, buf), ==, CXL_MBOX_RC_SUCCESS);
+    pid_int_byte(&p, 0, true);
+    fill(&p, buf, GAE_GAM_ENTRIES * GAM_LEN);
+    set_sat(&p, to_gfd0_pid, HOST_PID, GAM_NOTIFY | BIT(3));
+    g_assert_cmphex(pid_int_byte(&p, PID_INT_BYTE, false), ==, PID_INT_GFD0);
+    g_assert_true(untouched(&p, buf, GAE_GAM_ENTRIES * GAM_LEN));
+
+    gfam_shutdown(&p.s);
+}
+
+/*
+ * "All GAM VDMs that are received by the GAE are logged into the same GAM
+ * Buffer, regardless of their SPID" (CXL r4.0 Section 7.7.2.7): the GMV
+ * filters the responses of proxied requests, not GAMs
+ */
+static void test_gam_gmv(void)
+{
+    uint64_t buf;
+    ProxyState p;
+
+    gam_boot(&p, &buf);
+    g_assert_cmphex(pid_access(&p.s, 0, GFD1_PID, GMV_DISABLE, 0, 0),
+                    ==, CXL_MBOX_RC_SUCCESS);
+    set_sat(&p, to_gfd1_pid, HOST_PID, GAM_NOTIFY | BIT(3));
+    check_gam(&p, buf, 0, GFD1_PID, HOST_PID);
+    g_assert_cmphex(pid_int_byte(&p, PID_INT_BYTE, false), ==, PID_INT_GFD1);
+
+    gfam_shutdown(&p.s);
+}
+
+/*
+ * A GAM that reaches no GAE is dropped: "GAM VDMs are not forwarded to
+ * peer devices and are instead silently dropped by the peer's edge
+ * switch" (CXL r4.0 Section 7.7.2.7), and one that no DRT routes is
+ * dropped too. Set GFD SAT Entry succeeds.
+ */
+static void test_gam_dropped(void)
+{
+    uint64_t buf;
+    ProxyState p;
+
+    gam_boot(&p, &buf);
+    /* To the DS Edge Port of dsp0 */
+    assign_pid(&p.s, PBR0_TARGET_DSP0, DSP0_PID);
+    set_drt_port(&p.s, NULL, 0, DSP0_PID, PBR0_DSP);
+    set_sat(&p, to_gfd0_pid, DSP0_PID, GAM_NOTIFY | BIT(3));
+    /* Unrouted */
+    set_sat(&p, to_gfd0_pid, OTHER_PID, GAM_NOTIFY | BIT(3));
+    /* Routed to the Host Edge Port, which does not have the PID */
+    set_drt_port(&p.s, NULL, 0, OTHER_PID, PBR0_USP);
+    set_sat(&p, to_gfd0_pid, OTHER_PID, GAM_NOTIFY | BIT(3));
+    /* To pbr0 itself */
+    set_sat(&p, to_gfd0_pid, PBR0_PID, GAM_NOTIFY | BIT(3));
+
+    g_assert_cmphex(get_gam_buffer(&p.s), ==, GAM_VALID | buf | GAM_INDEX(0));
+    g_assert_true(untouched(&p, buf, GAE_GAM_ENTRIES * GAM_LEN));
+    g_assert_cmphex(pid_int_byte(&p, PID_INT_BYTE, false), ==, 0);
+
+    /* Without Notify RPID, no GAM is sent */
+    set_sat(&p, to_gfd0_pid, HOST_PID, BIT(3));
+    g_assert_cmphex(get_gam_buffer(&p.s), ==, GAM_VALID | buf | GAM_INDEX(0));
+
+    gfam_shutdown(&p.s);
+}
+
+/*
+ * A proxied request in progress is migrated with its deadline, and its
+ * response written on the destination once it is due, not before; the
+ * GDT of a GFD is migrated. qtest's virtual clock is not migrated: the
+ * destination's is set to the source's first.
+ */
+static void test_proxy_migrate(void)
+{
+    g_autofree char *path = NULL;
+    g_autofree char *uri = NULL;
+    uint8_t want[GFD_PAYLOAD_MAX], got[GFD_PAYLOAD_MAX];
+    uint8_t e[GDT_ENTRY_LEN];
+    size_t len, outlen = sizeof(got);
+    ProxyState src, dst;
+    int64_t now;
+    uint8_t csn;
+    uint16_t size;
+    int fd;
+
+    fd = g_file_open_tmp("cxl-gfam-test-XXXXXX", &path, NULL);
+    g_assert(fd >= 0);
+    close(fd);
+    uri = g_strdup_printf("file:%s", path);
+
+    proxy_boot(&src, PROXY_BASE, true);
+    gdt_entry(e, 0, true, false, 0, GFD_BLOCK, 0, 0);
+    g_assert_cmphex(set_gdt(&src, HOST_PID, 0, 1, e, 1),
+                    ==, CXL_MBOX_RC_SUCCESS);
+    len = identify_gfd(&src, to_gfd0_pid, want, sizeof(want));
+    size = put_req(&src, src.req[2], 0x66, CXL_OP_IDENTIFY_GFD, NULL, 0, 0);
+    fill(&src, src.rsp[2], PROXY_RSP_MAX);
+    g_assert_cmphex(proxy_send(&src, GFD0_PID, src.req[2], size, src.rsp[2],
+                               PROXY_RSP_MAX, &csn, NULL),
+                    ==, CXL_MBOX_RC_SUCCESS);
+    now = qtest_clock_step(src.qts, PROXY_DELAY_NS / 2);
+    qtest_qmp_assert_success(src.qts, "{ 'execute': 'migrate', "
+                             "'arguments': { 'uri': %s } }", uri);
+    wait_migration(src.qts, "completed");
+
+    memset(&dst, 0, sizeof(dst));
+    dst.s.qs = qtest_pc_boot("%s -incoming defer", PROXY_BASE);
+    dst.qts = dst.s.qs->qts;
+    memcpy(dst.req, src.req, sizeof(src.req));
+    memcpy(dst.rsp, src.rsp, sizeof(src.rsp));
+    dst.tag = src.tag;
+    gfam_shutdown(&src.s);
+    qtest_qmp_assert_success(dst.qts, "{ 'execute': 'migrate-incoming', "
+                             "'arguments': { 'uri': %s } }", uri);
+    wait_migration(dst.qts, "completed");
+    unlink(path);
+    cxl_mbox_init_at(&dst.s.mb, dst.s.qs->pcibus, SWCCI0_DEVFN, SWCCI_BAR);
+
+    qtest_clock_set(dst.qts, now);
+    g_assert_true(untouched(&dst, dst.rsp[2], PROXY_RSP_MAX));
+    g_assert_true(thread_status(&dst, GFD0_PID, csn, 1));
+    qtest_clock_step(dst.qts, PROXY_DELAY_NS / 2 - 1);
+    g_assert_true(untouched(&dst, dst.rsp[2], PROXY_RSP_MAX));
+    qtest_clock_step(dst.qts, 1);
+    g_assert_false(thread_status(&dst, GFD0_PID, csn, GAE_THREADS));
+    g_assert_cmphex(read_rsp(&dst, dst.rsp[2], 0x66, CXL_OP_IDENTIFY_GFD,
+                             got, &outlen), ==, CXL_MBOX_RC_SUCCESS);
+    g_assert_cmpmem(got, outlen, want, len);
+
+    check_gdt(&dst, 0, 1, e, 1);
+
+    gfam_shutdown(&dst.s);
+}
+
+/* The GFD and its GDT are reset with the machine, the proxy threads too */
+static void test_proxy_reset(void)
+{
+    uint8_t e[GDT_ENTRY_LEN], none[GDT_ENTRY_LEN];
+    uint8_t csn;
+    uint16_t size;
+    ProxyState p;
+
+    proxy_boot(&p, PROXY_BASE, true);
+    gdt_entry(e, 0, true, false, 0, GFD_BLOCK, 0, 0);
+    gdt_entry(none, 0, false, false, 0, 0, 0, 0);
+    g_assert_cmphex(set_gdt(&p, HOST_PID, 0, 1, e, 1),
+                    ==, CXL_MBOX_RC_SUCCESS);
+    size = put_req(&p, p.req[2], 1, CXL_OP_IDENTIFY_GFD, NULL, 0, 0);
+    fill(&p, p.rsp[2], PROXY_RSP_MAX);
+    g_assert_cmphex(proxy_send(&p, GFD0_PID, p.req[2], size, p.rsp[2],
+                               PROXY_RSP_MAX, &csn, NULL),
+                    ==, CXL_MBOX_RC_SUCCESS);
+    g_assert_cmpuint(csn, ==, 1);
+
+    cxl_mbox_uninit(&p.s.mb);
+    qtest_system_reset(p.qts);
+    cxl_mbox_init_at(&p.s.mb, p.s.qs->pcibus, SWCCI0_DEVFN, SWCCI_BAR);
+    qtest_clock_step(p.qts, 2 * PROXY_DELAY_NS);
+    g_assert_true(untouched(&p, p.rsp[2], PROXY_RSP_MAX));
+
+    claim_pbr0(&p.s);
+    g_assert_false(thread_status(&p, GFD0_PID, csn, GAE_THREADS));
+    proxy_setup(&p, true);
+    /* The Command Sequence Numbers start from 0 again */
+    g_assert_cmphex(proxy_send(&p, GFD0_PID, p.req[2], size, p.rsp[2],
+                               PROXY_RSP_MAX, &csn, NULL),
+                    ==, CXL_MBOX_RC_SUCCESS);
+    g_assert_cmpuint(csn, ==, 0);
+    qtest_clock_step(p.qts, PROXY_DELAY_NS);
+    g_assert_cmphex(read_rsp(&p, p.rsp[2], 1, CXL_OP_IDENTIFY_GFD, NULL,
+                             NULL), ==, CXL_MBOX_RC_SUCCESS);
+    check_gdt(&p, 0, 1, none, 1);
+
+    gfam_shutdown(&p.s);
+}
+
 /* The DMP sizes that Identify GFD is checked with */
 static const uint64_t dmp_size_default = GFD_DMP_SIZE;
 static const uint64_t dmp_size_2g = 2 * GiB;
@@ -3814,6 +5033,22 @@ int main(int argc, char **argv)
     qtest_add_func("/cxl/gfam/gae/fm-cci", test_gae_fm_cci);
     qtest_add_func("/cxl/gfam/gae/reset", test_gae_reset);
     qtest_add_func("/cxl/gfam/gae/migrate", test_gae_migrate);
+    qtest_add_func("/cxl/gfam/proxy/threads", test_proxy_threads);
+    qtest_add_func("/cxl/gfam/proxy/admission", test_proxy_admission);
+    qtest_add_func("/cxl/gfam/proxy/inner-errors", test_proxy_inner_errors);
+    qtest_add_func("/cxl/gfam/proxy/gdt", test_proxy_gdt);
+    qtest_add_func("/cxl/gfam/proxy/gdt-exhausted",
+                   test_proxy_gdt_exhausted);
+    qtest_add_func("/cxl/gfam/proxy/sat", test_proxy_sat);
+    qtest_add_func("/cxl/gfam/proxy/cancel", test_proxy_cancel);
+    qtest_add_func("/cxl/gfam/proxy/gmv-disable", test_proxy_gmv_disable);
+    qtest_add_func("/cxl/gfam/proxy/unroutable", test_proxy_unroutable);
+    qtest_add_func("/cxl/gfam/proxy/multi-hop", test_proxy_multi_hop);
+    qtest_add_func("/cxl/gfam/proxy/reset", test_proxy_reset);
+    qtest_add_func("/cxl/gfam/proxy/migrate", test_proxy_migrate);
+    qtest_add_func("/cxl/gfam/gam/buffer", test_gam_buffer);
+    qtest_add_func("/cxl/gfam/gam/gmv", test_gam_gmv);
+    qtest_add_func("/cxl/gfam/gam/dropped", test_gam_dropped);
 
     return g_test_run();
 }
