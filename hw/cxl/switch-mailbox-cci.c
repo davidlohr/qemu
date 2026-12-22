@@ -45,13 +45,45 @@ CXLGAE *cxl_gae_from_cci(CXLCCI *cci)
 }
 
 /*
+ * Stop tracking the proxy thread @t: the GAE "shall discard any
+ * transactions associated with threads that are not being tracked as 'In
+ * Progress'" (CXL r4.0 Section 7.7.14.12), so nothing is ever written for
+ * it
+ */
+void cxl_gae_thread_free(CXLGAEThread *t)
+{
+    timer_del(t->timer);
+    t->active = false;
+    t->pending = false;
+    t->pid = 0;
+    t->csn = 0;
+    t->spid = 0;
+    t->req_addr = 0;
+    t->req_size = 0;
+    t->rsp_addr = 0;
+    t->rsp_max = 0;
+    t->deadline = 0;
+}
+
+static void cxl_gae_thread_timer(void *opaque)
+{
+    cxl_gae_proxy_complete(opaque);
+}
+
+/*
  * After a machine reset no PID is enabled, the FAST and IDT are
  * uninitialized, VendPrefixL0 is disabled ("By default, VendPrefixL0 usage
- * is disabled", CXL r4.0 Section 7.7.3.3), and there is no GAM Buffer.
+ * is disabled", CXL r4.0 Section 7.7.3.3), there is no GAM Buffer, and no
+ * proxy thread is In Progress: whatever was in flight is dropped.
  */
 void cxl_gae_reset(CXLGAE *gae)
 {
     int i;
+
+    for (i = 0; i < gae->num_threads; i++) {
+        cxl_gae_thread_free(&gae->threads[i]);
+    }
+    memset(gae->csn_next, 0, sizeof(gae->csn_next));
 
     memset(gae->access, 0, sizeof(gae->access));
     memset(gae->pid_int, 0, sizeof(gae->pid_int));
@@ -233,6 +265,7 @@ static void cswmbcci_gae_init(CSWMBCCIDev *cswmb, CXLUpstreamPort *usp)
 {
     CXLGAE *gae = g_new0(CXLGAE, 1);
     int vcs = cxl_pbr_switch_usp_vcs(usp->pbr, PCI_DEVICE(usp));
+    int i;
 
     gae->fn = PCI_DEVICE(cswmb);
     gae->pbr = usp->pbr;
@@ -247,6 +280,14 @@ static void cswmbcci_gae_init(CSWMBCCIDev *cswmb, CXLUpstreamPort *usp)
     gae->fast = g_malloc0(gae->fast_bytes);
     gae->idt_bytes = gae->idt_entries * CXL_GAE_IDT_ENTRY_SIZE;
     gae->idt = g_malloc0(gae->idt_bytes);
+    gae->proxy_delay_ms = cswmb->x_gae_proxy_delay_ms;
+    gae->threads = g_new0(CXLGAEThread, gae->num_threads);
+    for (i = 0; i < gae->num_threads; i++) {
+        gae->threads[i].gae = gae;
+        gae->threads[i].timer = timer_new_ns(QEMU_CLOCK_VIRTUAL,
+                                             cxl_gae_thread_timer,
+                                             &gae->threads[i]);
+    }
     cxl_gae_reset(gae);
 
     cswmb->gae = gae;
@@ -256,11 +297,16 @@ static void cswmbcci_gae_init(CSWMBCCIDev *cswmb, CXLUpstreamPort *usp)
 static void cswmbcci_gae_exit(CSWMBCCIDev *cswmb)
 {
     CXLGAE *gae = cswmb->gae;
+    int i;
 
     if (!gae) {
         return;
     }
     gae->pbr->vcs[gae->vcs_id].gae = NULL;
+    for (i = 0; i < gae->num_threads; i++) {
+        timer_free(gae->threads[i].timer);
+    }
+    g_free(gae->threads);
     g_free(gae->paths);
     g_free(gae->fast);
     g_free(gae->idt);
@@ -365,6 +411,68 @@ static void cswmbcci_exit(PCIDevice *pci_dev)
     cswmbcci_gae_exit(cswmb);
 }
 
+/* The timer of a proxy thread is armed again in post_load */
+static const VMStateDescription vmstate_cxl_gae_thread = {
+    .name = "cxl-gae-thread",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .fields = (const VMStateField[]) {
+        VMSTATE_BOOL(active, CXLGAEThread),
+        VMSTATE_BOOL(pending, CXLGAEThread),
+        VMSTATE_UINT16(pid, CXLGAEThread),
+        VMSTATE_UINT8(csn, CXLGAEThread),
+        VMSTATE_UINT16(spid, CXLGAEThread),
+        VMSTATE_UINT64(req_addr, CXLGAEThread),
+        VMSTATE_UINT16(req_size, CXLGAEThread),
+        VMSTATE_UINT64(rsp_addr, CXLGAEThread),
+        VMSTATE_UINT16(rsp_max, CXLGAEThread),
+        VMSTATE_INT64(deadline, CXLGAEThread),
+        VMSTATE_END_OF_LIST()
+    },
+};
+
+/*
+ * Whether the proxy threads of @gae, and the Command Sequence Numbers, are
+ * as Proxy GFD Management and the completion of requests leave them: a
+ * free thread all 0, and an active one for a PID other than FFFh, which
+ * no other active thread is for, with a 3-bit CSN, the SPID of a Host
+ * Edge Port, and the sizes that Proxy GFD Management accepts
+ */
+static bool cxl_gae_threads_valid(const CXLGAE *gae)
+{
+    uint32_t i, j;
+
+    for (i = 0; i < ARRAY_SIZE(gae->csn_next); i++) {
+        if (gae->csn_next[i] > 7) {
+            return false;
+        }
+    }
+    for (i = 0; i < gae->num_threads; i++) {
+        const CXLGAEThread *t = &gae->threads[i];
+
+        if (!t->active) {
+            if (t->pending || t->pid || t->csn || t->spid || t->req_addr ||
+                t->req_size || t->rsp_addr || t->rsp_max || t->deadline) {
+                return false;
+            }
+            continue;
+        }
+        if (t->pid >= CXL_PBR_PID_NONE || t->csn > 7 ||
+            t->spid >= CXL_PBR_PID_NONE ||
+            t->req_size < CXL_CCI_MSG_HDR_SIZE ||
+            t->req_size > CXL_GAE_PROXY_MSG_MAX ||
+            t->rsp_max < CXL_CCI_MSG_HDR_SIZE) {
+            return false;
+        }
+        for (j = 0; j < i; j++) {
+            if (gae->threads[j].active && gae->threads[j].pid == t->pid) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
 static const VMStateDescription vmstate_cxl_gae_path = {
     .name = "cxl-gae-path",
     .version_id = 1,
@@ -446,6 +554,22 @@ static int cxl_gae_post_load(void *opaque, int version_id)
         gae->gam_tail >= gae->gam_entries) {
         return -EINVAL;
     }
+    if (!cxl_gae_threads_valid(gae)) {
+        return -EINVAL;
+    }
+
+    /*
+     * A pending request is forwarded when it was due, now that the state
+     * of the device is complete: its deadline is on QEMU_CLOCK_VIRTUAL,
+     * which is migrated
+     */
+    for (i = 0; i < gae->num_threads; i++) {
+        CXLGAEThread *t = &gae->threads[i];
+
+        if (t->active && t->pending) {
+            timer_mod_ns(t->timer, t->deadline);
+        }
+    }
 
     return 0;
 }
@@ -480,6 +604,10 @@ static const VMStateDescription vmstate_cxl_gae = {
         VMSTATE_UINT64(gam_buf, CXLGAE),
         VMSTATE_UINT8(gam_head, CXLGAE),
         VMSTATE_UINT8(gam_tail, CXLGAE),
+        VMSTATE_STRUCT_VARRAY_POINTER_UINT16(threads, CXLGAE, num_threads,
+                                             vmstate_cxl_gae_thread,
+                                             CXLGAEThread),
+        VMSTATE_UINT8_ARRAY(csn_next, CXLGAE, CXL_PBR_PID_NONE + 1),
         VMSTATE_END_OF_LIST()
     },
 };
@@ -543,6 +671,12 @@ static const Property cxl_switch_cci_props[] = {
     DEFINE_PROP_UINT16("gae-idt-entries", CSWMBCCIDev, gae_idt_entries, 64),
     DEFINE_PROP_UINT16("x-gae-gam-entries", CSWMBCCIDev, x_gae_gam_entries,
                        CXL_GAE_GAM_MAX_ENTRIES),
+    /*
+     * Test only: a proxied request takes 3 s to complete, so that a host
+     * sees it In Progress (CXL r4.0 Section 7.7.14.11)
+     */
+    DEFINE_PROP_UINT32("x-gae-proxy-delay-ms", CSWMBCCIDev,
+                       x_gae_proxy_delay_ms, 3000),
 };
 
 static void cswmbcci_class_init(ObjectClass *oc, const void *data)

@@ -8,6 +8,7 @@
 #define CXL_PBR_H
 
 #include "qemu/notify.h"
+#include "qemu/timer.h"
 #include "qemu/uuid.h"
 #include "qom/object.h"
 #include "hw/cxl/cxl_device.h"
@@ -431,6 +432,45 @@ typedef struct CXLGAEPath {
 /* Head and Tail Index are 8-bit, so a GAM Buffer has at most 256 entries */
 #define CXL_GAE_GAM_MAX_ENTRIES     256
 
+/* The header of a CCI message, CXL r4.0 Table 7-16 */
+#define CXL_CCI_MSG_HDR_SIZE        12
+
+/*
+ * The most a proxied request, or its response, may be, its CCI message
+ * header included: "any command of size up to 1024B" (CXL r4.0 Section
+ * 3.1.11.1), and the SeqLen of DPCmd and of DCReq-Last, which gives the
+ * length of the response, "1 to 256 DWORD max" (Sections 3.1.11.2 and
+ * 3.1.11.4)
+ */
+#define CXL_GAE_PROXY_MSG_MAX       1024
+
+/*
+ * A proxy thread of a GAE (CXL r4.0 Section 7.7.14.10): a request that the
+ * host asked the GAE to forward to the GFD with PID pid, with Proxy GFD
+ * Management, and which it tracks as In Progress (active) until the
+ * response is written or the host cancels it. While pending, the request
+ * waits for the timer to be forwarded, at deadline, on QEMU_CLOCK_VIRTUAL;
+ * a request that the GAE could not forward stays In Progress. The thread
+ * has Command Sequence Number csn, and the request comes from spid, the
+ * PID of the Host Edge Port when it was issued. The addresses and sizes
+ * are those the host gave.
+ */
+typedef struct CXLGAEThread {
+    struct CXLGAE *gae;
+    /* Not migrated: post_load arms it again for a pending request */
+    QEMUTimer *timer;
+    bool active;
+    bool pending;
+    uint16_t pid;
+    uint8_t csn;
+    uint16_t spid;
+    uint64_t req_addr;
+    uint16_t req_size;
+    uint64_t rsp_addr;
+    uint16_t rsp_max;
+    int64_t deadline;
+} CXLGAEThread;
+
 /*
  * A Global Memory Access Endpoint (GAE, CXL r4.0 Section 7.7.2.6): the
  * Mailbox CCI through which a host manages its access to G-FAM, in the
@@ -454,6 +494,11 @@ typedef struct CXLGAE {
     uint16_t fast_segs;
     uint16_t idt_entries;
     uint16_t gam_entries;
+    /*
+     * Test only: how long a proxied request takes, in ms, from Proxy GFD
+     * Management to its response
+     */
+    uint32_t proxy_delay_ms;
 
     /*
      * The PID Access Vector, the GMV then the VTV (CXL r4.0 Table 7-166),
@@ -493,6 +538,15 @@ typedef struct CXLGAE {
     uint64_t gam_buf;
     uint8_t gam_head;
     uint8_t gam_tail;
+
+    /*
+     * The proxy threads, num_threads of them, and for each PID the Command
+     * Sequence Number of the next request to it, which "The GAE increments
+     * and tracks ... on a per-Target PID basis" (CXL r4.0 Section
+     * 7.7.14.10), from 0 after reset
+     */
+    CXLGAEThread *threads;
+    uint8_t csn_next[CXL_PBR_PID_NONE + 1];
 } CXLGAE;
 
 CXLGAE *cxl_gae_from_cci(CXLCCI *cci);
@@ -502,6 +556,9 @@ uint64_t cxl_gae_seg_size(uint8_t fsegsz);
 bool cxl_gae_fast_window_valid(const CXLGAE *gae, uint8_t fsegsz,
                                uint64_t base, uint64_t limit);
 bool cxl_gae_fast_entry_valid(const CXLGAE *gae, const uint8_t *entry);
+void cxl_gae_thread_free(CXLGAEThread *t);
+void cxl_gae_proxy_complete(CXLGAEThread *t);
+uint16_t cxl_pbr_switch_usp_pid(const CXLPBRSwitch *s, uint8_t vcs_id);
 
 CXLPBRSwitch *cxl_pbr_switch_from_cci(CXLCCI *cci);
 bool cxl_pbr_switch_check_usp(CXLPBRSwitch *s, PCIDevice *usp,

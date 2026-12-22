@@ -6,3 +6,7 @@
 cxl_pbr_crawl_out_hop(const char *sw, uint16_t dpid, uint8_t port, const char *peer, uint8_t peer_port) "%s: DPID 0x%03x out port %u to %s port %u"
 cxl_pbr_crawl_out_reached(const char *sw, uint16_t dpid) "%s: DPID 0x%03x reached"
 cxl_pbr_crawl_out_drop(const char *sw, uint16_t dpid, const char *why) "%s: DPID 0x%03x dropped: %s"
+cxl_gae_proxy_start(uint8_t vcs, uint16_t pid, uint8_t csn, uint64_t req, uint16_t req_size, uint64_t rsp, uint16_t rsp_max) "GAE of VCS %u: PID 0x%03x CSN %u request 0x%" PRIx64 " size %u response 0x%" PRIx64 " max %u"
+cxl_gae_proxy_done(uint8_t vcs, uint16_t pid, uint8_t csn, size_t rsp_len) "GAE of VCS %u: PID 0x%03x CSN %u done, %zu bytes written"
+cxl_gae_proxy_drop(uint8_t vcs, uint16_t pid, uint8_t csn, const char *why) "GAE of VCS %u: PID 0x%03x CSN %u dropped: %s"
+cxl_gae_proxy_cancel(uint8_t vcs, uint16_t pid, uint8_t csn) "GAE of VCS %u: PID 0x%03x CSN %u cancelled"

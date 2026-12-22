@@ -330,6 +330,26 @@ bool cxl_pbr_switch_usp_has_pid(const CXLPBRSwitch *s, uint8_t vcs_id,
     return false;
 }
 
+/*
+ * The PID of the Host Edge Port of VCS @vcs_id of the PBR switch @s, that
+ * of instance 0 of its target, CXL_PBR_PID_NONE if it has none: the SPID
+ * of what its GAE sends (CXL r4.0 Section 3.1.11.1)
+ */
+uint16_t cxl_pbr_switch_usp_pid(const CXLPBRSwitch *s, uint8_t vcs_id)
+{
+    int i;
+
+    for (i = 0; i < s->ntargets; i++) {
+        const CXLPBRTarget *t = &s->targets[i];
+
+        if (t->type == CXL_PBR_TARGET_HOST_EDGE_PORT && t->vcs_id == vcs_id) {
+            return t->pid[0];
+        }
+    }
+
+    return CXL_PBR_PID_NONE;
+}
+
 typedef struct CXLPBRVppbFind {
     unsigned int vppb;
     unsigned int seen;

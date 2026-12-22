@@ -868,6 +868,7 @@ struct CSWMBCCIDev {
     uint16_t gae_fast_segs;
     uint16_t gae_idt_entries;
     uint16_t x_gae_gam_entries;
+    uint32_t x_gae_proxy_delay_ms;
     /* The GAE, include/hw/cxl/cxl_pbr.h, NULL if the function is none */
     struct CXLGAE *gae;
 };

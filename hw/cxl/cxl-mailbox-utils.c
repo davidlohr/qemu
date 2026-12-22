@@ -190,6 +190,9 @@ enum {
         #define SET_FAST_SEGMENT_ENTRIES    0x6
         #define GET_IDT_DPID_ENTRIES        0x7
         #define SET_IDT_DPID_ENTRIES        0x8
+        #define PROXY_GFD_MGMT_CMD          0x9
+        #define GET_PROXY_THREAD_STATUS     0xA
+        #define CANCEL_PROXY_THREAD         0xB
     GAE_MGMT = 0x59,
         #define IDENTIFY_VCS_GAE            0x0
         #define GET_VCS_PID_ACCESS_VECTORS  0x1
@@ -199,7 +202,8 @@ enum {
 };
 
 /* CCI Message Format CXL r3.1 Figure 7-19 */
-typedef struct CXLCCIMessage {
+typedef struct CXLCCIMessage CXLCCIMessage;
+struct CXLCCIMessage {
     uint8_t category;
 #define CXL_CCI_CAT_REQ 0
 #define CXL_CCI_CAT_RSP 1
@@ -211,7 +215,8 @@ typedef struct CXLCCIMessage {
     uint16_t rc;
     uint16_t vendor_specific;
     uint8_t payload[];
-} QEMU_PACKED CXLCCIMessage;
+} QEMU_PACKED;
+QEMU_BUILD_BUG_ON(sizeof(CXLCCIMessage) != CXL_CCI_MSG_HDR_SIZE);
 
 /* Message Payload Length of CCI message @msg, CXL r4.0 Table 7-16 */
 static size_t cxl_cci_msg_pl_length(const CXLCCIMessage *msg)
@@ -263,14 +268,13 @@ static bool cxl_cci_tunnel_too_deep(const CXLCCI *cci)
 #define CXL_CCI_MIN_RSP_LIMIT 256
 
 /*
- * Process the request @req, of @req_len bytes, that a tunnelling command
- * on @cci carries, checked with cxl_cci_tunnel_check(), on the CCI
+ * Process the request @req, of @req_len bytes, that a tunnelling command,
+ * or a proxy, carries, checked with cxl_cci_tunnel_check(), on the CCI
  * @target, and put the response message in @rsp, in at most @rsp_max
- * bytes, its length in *@rsp_len. The return code of the tunnelled
+ * bytes, its length in *@rsp_len. The return code of the carried
  * command is in the response; that returned is for the tunnelling
- * command. @target sees the request as carried by one more layer of
- * tunnelling than @cci saw the tunnelling command, and as sent by the FM
- * that sent that command (see cxl_pbr_requester()).
+ * command. @target sees the request as carried by @layers layers of
+ * tunnelling, and as sent by @spid (see cxl_pbr_requester()).
  *
  * @req and @rsp may be in the same buffer, at different offsets, so the
  * request is copied first, and the response put in place last.
@@ -287,10 +291,11 @@ static bool cxl_cci_tunnel_too_deep(const CXLCCI *cci)
  * maximum size advertised" by Identify (Table 8-216). Such a request is
  * not processed, and the tunnelling command succeeds with that response.
  */
-static CXLRetCode cxl_cci_tunnel_exec(CXLCCI *cci, CXLCCI *target,
-                                      const uint8_t *req, size_t req_len,
-                                      uint8_t *rsp, size_t rsp_max,
-                                      size_t *rsp_len)
+static CXLRetCode cxl_cci_forward_exec(CXLCCI *target, uint8_t layers,
+                                       uint16_t spid,
+                                       const uint8_t *req, size_t req_len,
+                                       uint8_t *rsp, size_t rsp_max,
+                                       size_t *rsp_len)
 {
     g_autofree CXLCCIMessage *msg = g_memdup2(req, req_len);
     g_autofree uint8_t *pl_out = NULL;
@@ -299,7 +304,6 @@ static CXLRetCode cxl_cci_tunnel_exec(CXLCCI *cci, CXLCCI *target,
     uint8_t tunnel_layers = target->tunnel_layers;
     bool pbr_forwarded = target->pbr_forwarded;
     uint16_t pbr_spid = target->pbr_spid;
-    uint16_t requester = cxl_pbr_cci_requester(cci);
     size_t room, length_out;
     bool bg_started;
     int rc;
@@ -313,10 +317,9 @@ static CXLRetCode cxl_cci_tunnel_exec(CXLCCI *cci, CXLCCI *target,
     pl_out = g_malloc0(MAX(payload_max, CXL_MAILBOX_MAX_PAYLOAD_SIZE));
     target->payload_max = MIN(payload_max,
                               MAX(pow2floor(room), CXL_CCI_MIN_RSP_LIMIT));
-    /* @target may be @cci itself */
-    target->tunnel_layers = cci->tunnel_layers + 1;
+    target->tunnel_layers = layers;
     target->pbr_forwarded = true;
-    target->pbr_spid = requester;
+    target->pbr_spid = spid;
     if (cxl_cci_msg_pl_length(msg) > target->payload_max) {
         rc = CXL_MBOX_INVALID_PAYLOAD_LENGTH;
         length_out = 0;
@@ -349,6 +352,23 @@ static CXLRetCode cxl_cci_tunnel_exec(CXLCCI *cci, CXLCCI *target,
     *rsp_len = sizeof(*out) + length_out;
 
     return CXL_MBOX_SUCCESS;
+}
+
+/*
+ * Process the request @req that a tunnelling command on @cci carries, as
+ * cxl_cci_forward_exec() does: @target sees it as carried by one more
+ * layer of tunnelling than @cci saw the tunnelling command, and as sent
+ * by the FM that sent that command.
+ */
+static CXLRetCode cxl_cci_tunnel_exec(CXLCCI *cci, CXLCCI *target,
+                                      const uint8_t *req, size_t req_len,
+                                      uint8_t *rsp, size_t rsp_max,
+                                      size_t *rsp_len)
+{
+    /* @target may be @cci itself: what @cci saw is read first */
+    return cxl_cci_forward_exec(target, cci->tunnel_layers + 1,
+                                cxl_pbr_cci_requester(cci), req, req_len,
+                                rsp, rsp_max, rsp_len);
 }
 
 /*
@@ -4786,13 +4806,16 @@ QEMU_BUILD_BUG_ON(sizeof(CXLGAEIdentifyOut) != 0x08);
 /* VendPrefixL0 bits of Tables 7-170, 7-188 and 7-189 */
 #define CXL_GAE_VP_L0_MASK              0x3
 
-/*
- * Proxy threads that the GAE has free. Proxy GFD Management Command is
- * not supported yet, so all are.
- */
+/* Proxy threads that the GAE has free, that are not In Progress */
 static uint16_t cxl_gae_avail_threads(const CXLGAE *gae)
 {
-    return gae->num_threads;
+    uint16_t i, n = 0;
+
+    for (i = 0; i < gae->num_threads; i++) {
+        n += !gae->threads[i].active;
+    }
+
+    return n;
 }
 
 /*
@@ -5357,6 +5380,343 @@ static CXLRetCode cmd_gae_set_idt_entries(const struct cxl_cmd *cmd,
     }
 
     *len_out = 0;
+    return CXL_MBOX_SUCCESS;
+}
+
+/* CXL r4.0 Section 7.7.14.10, Table 7-178 */
+typedef struct CXLGAEProxyIn {
+    uint16_t pid;
+    uint64_t req_addr;
+    uint16_t req_size;
+    uint64_t rsp_addr;
+    uint16_t rsp_max;
+} QEMU_PACKED CXLGAEProxyIn;
+QEMU_BUILD_BUG_ON(sizeof(CXLGAEProxyIn) != 0x16);
+
+/* CXL r4.0 Section 7.7.14.10, Table 7-179 */
+typedef struct CXLGAEProxyOut {
+    uint8_t csn;
+    uint16_t avail_threads;
+} QEMU_PACKED CXLGAEProxyOut;
+QEMU_BUILD_BUG_ON(sizeof(CXLGAEProxyOut) != 0x3);
+
+/* The Command Sequence Number is 3-bit, Tables 7-179 and 7-180 */
+#define CXL_GAE_CSN_MASK                0x7
+#define CXL_GAE_THREAD_CSN_SHIFT        12
+
+/* The active proxy thread of @gae for PID @pid, NULL if none */
+static CXLGAEThread *cxl_gae_thread(CXLGAE *gae, uint16_t pid)
+{
+    int i;
+
+    for (i = 0; i < gae->num_threads; i++) {
+        if (gae->threads[i].active && gae->threads[i].pid == pid) {
+            return &gae->threads[i];
+        }
+    }
+    return NULL;
+}
+
+/*
+ * CXL r4.0 Section 7.7.14.10: Proxy GFD Management Command (Opcode 5809h)
+ *
+ * The GAE takes a proxy thread to forward the request in host memory to
+ * the GFD with PID PBR-ID, and returns at once with its Command Sequence
+ * Number, which, with the PID, the host follows the thread by with Get
+ * Proxy Thread Status. That is the only reading under which the Command
+ * Sequence Number, Number of Available Threads and Get Proxy Thread
+ * Status mean anything, and "Each GAE has an array of active messages,
+ * such that a host can communicate with multiple GFDs in parallel"
+ * (Section 3.1.11.1). The request is forwarded, and the response written,
+ * after x-gae-proxy-delay-ms, by cxl_gae_proxy_complete().
+ *
+ * The command is refused, in this order:
+ * - "with an Invalid Input status if the requester is not authorized to
+ *   access the specified ID, as advertised by the GMV";
+ * - "A proxy request that targets a PID with an existing outstanding
+ *   proxy request shall fail with Invalid Input";
+ * - "with Resources Exhausted if there are no available proxy operation
+ *   threads";
+ * - with Invalid Input for a request that is no CCI message, shorter than
+ *   its header, or larger than "any command of size up to 1024B"
+ *   (Section 3.1.11.1), or a Maximum Response Size too small for the
+ *   header of the response, which the spec leaves open;
+ * - with Invalid Input if the Host Edge Port has no PID, which the
+ *   request would come from (Section 3.1.11.1), which the spec does not
+ *   say either.
+ * "The GAE increments and tracks Command Sequence Number on a per-Target
+ * PID basis": from 0 after reset, then by 1, modulo 8.
+ */
+static CXLRetCode cmd_gae_proxy_gfd_mgmt_cmd(const struct cxl_cmd *cmd,
+                                             uint8_t *payload_in,
+                                             size_t len_in,
+                                             uint8_t *payload_out,
+                                             size_t *len_out, CXLCCI *cci)
+{
+    CXLGAEProxyIn *in = (void *)payload_in;
+    CXLGAEProxyOut *out = (void *)payload_out;
+    CXLGAE *gae = cxl_gae_from_cci(cci);
+    /* Bits[15:12] are reserved */
+    uint16_t pid = lduw_le_p(&in->pid) & CXL_PBR_PID_MASK;
+    uint16_t req_size = lduw_le_p(&in->req_size);
+    uint16_t rsp_max = lduw_le_p(&in->rsp_max);
+    CXLGAEThread *t = NULL;
+    uint16_t spid;
+    int i;
+
+    if (!gae) {
+        return CXL_MBOX_UNSUPPORTED;
+    }
+    if (!cxl_gae_pid_enabled(gae, false, pid) || cxl_gae_thread(gae, pid)) {
+        return CXL_MBOX_INVALID_INPUT;
+    }
+    for (i = 0; i < gae->num_threads && !t; i++) {
+        if (!gae->threads[i].active) {
+            t = &gae->threads[i];
+        }
+    }
+    if (!t) {
+        return CXL_MBOX_RESOURCES_EXHAUSTED;
+    }
+    if (req_size < CXL_CCI_MSG_HDR_SIZE || req_size > CXL_GAE_PROXY_MSG_MAX ||
+        rsp_max < CXL_CCI_MSG_HDR_SIZE) {
+        return CXL_MBOX_INVALID_INPUT;
+    }
+    spid = cxl_pbr_switch_usp_pid(gae->pbr, gae->vcs_id);
+    if (spid == CXL_PBR_PID_NONE) {
+        return CXL_MBOX_INVALID_INPUT;
+    }
+
+    t->active = true;
+    t->pending = true;
+    t->pid = pid;
+    t->csn = gae->csn_next[pid];
+    gae->csn_next[pid] = (t->csn + 1) & CXL_GAE_CSN_MASK;
+    t->spid = spid;
+    t->req_addr = ldq_le_p(&in->req_addr);
+    t->req_size = req_size;
+    t->rsp_addr = ldq_le_p(&in->rsp_addr);
+    t->rsp_max = rsp_max;
+    t->deadline = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) +
+        (int64_t)gae->proxy_delay_ms * SCALE_MS;
+    timer_mod_ns(t->timer, t->deadline);
+    trace_cxl_gae_proxy_start(gae->vcs_id, pid, t->csn, t->req_addr,
+                              req_size, t->rsp_addr, rsp_max);
+
+    out->csn = t->csn;
+    stw_le_p(&out->avail_threads, cxl_gae_avail_threads(gae));
+    *len_out = sizeof(*out);
+    return CXL_MBOX_SUCCESS;
+}
+
+/* Why a proxied request is dropped, and its thread left In Progress */
+static void cxl_gae_proxy_drop(CXLGAEThread *t, const char *why)
+{
+    trace_cxl_gae_proxy_drop(t->gae->vcs_id, t->pid, t->csn, why);
+    qemu_log_mask(LOG_GUEST_ERROR, "GAE of VCS %u: request proxied to PID "
+                  "0x%03x, CSN %u, dropped: %s\n", t->gae->vcs_id, t->pid,
+                  t->csn, why);
+}
+
+/*
+ * The response message @rsp that carries only the return code @rc for the
+ * request message @req, its header, which has no payload (CXL r4.0
+ * Table 7-16)
+ */
+static void cxl_cci_rsp_header(CXLCCIMessage *rsp, const CXLCCIMessage *req,
+                               uint16_t rc)
+{
+    memset(rsp, 0, sizeof(*rsp));
+    rsp->category = CXL_CCI_CAT_RSP;
+    rsp->tag = req->tag;
+    rsp->command = req->command;
+    rsp->command_set = req->command_set;
+    stw_le_p(&rsp->rc, rc);
+}
+
+/*
+ * Complete the proxy thread @t, whose request is due: forward it to the
+ * GFD, and write the response, as the exchange of VDMs of CXL r4.0
+ * Section 3.1.11.1 would, all at once.
+ *
+ * "If at any point the GAE disables the GFD access vector, any incoming
+ * UCRsp/UCRsp-Last VDMs from the disabled GFD shall be dropped, and any
+ * UCPull shall be replied to with a DML-Fail VDM". So with the PID of the
+ * GFD no longer enabled in the GMV, the GFD gets no request, and nothing
+ * is written: the GMV is checked before the request is read, and again
+ * before the response is written, as a GAE would at each VDM. In QEMU
+ * nothing between the two can change it, so the second check never
+ * drops a response: it is kept to follow the spec, should the request
+ * ever be processed over time.
+ *
+ * The request is routed from the switch of the GAE with the DRT of its
+ * Host Edge Port, as any PID-routed message (Section 7.7.6.3), and is
+ * dropped if it does not end at the GFD with that PID: no UCPull ever
+ * comes back.
+ *
+ * The spec does not say what becomes of the thread when the request or
+ * the response is dropped: it stays In Progress, until the host cancels
+ * it, as there is nothing to complete it with.
+ *
+ * The request is read with the GAE function, as "GAE converts CXL PBR VDM
+ * 'UCPull' to one or more PCIe MRd TLPs", and the response written with
+ * it ("a series of MWr"). The request a GFD could not pull, as reading it
+ * failed, is not processed, as for DCReq-Fail, and the spec does not say
+ * what the GAE writes then: nothing, and the thread ends.
+ *
+ * The request is checked as a tunnelled one, and processed on the Host
+ * Interface of the GFD as sent by the Host Edge Port PID, the SPID of the
+ * VDMs, and carried by one layer. The response carries its return code.
+ * A response that does not fit Maximum Response Size, or the 1024 bytes
+ * that the SeqLen of DCReq-Last bounds it to, is not written: the spec
+ * does not say what happens then, and the GAE writes only the header of
+ * a response, with Internal Error.
+ *
+ * No interrupt is raised: the GAE mailbox doorbell of Section 3.1.11.1
+ * step 7 is for a command that completes with its response, which this
+ * one does not, and the spec has no other notification.
+ */
+void cxl_gae_proxy_complete(CXLGAEThread *t)
+{
+    CXLGAE *gae = t->gae;
+    CXLPBRSwitch *s = gae->pbr;
+    PCIDevice *usp = s->vcs[gae->vcs_id].usp;
+    g_autofree uint8_t *req = NULL;
+    g_autofree uint8_t *rsp = NULL;
+    size_t rsp_max, rsp_len;
+    CXLPBRRoute r;
+    MemTxResult res;
+    CXLRetCode rc;
+
+    if (!t->active || !t->pending) {
+        return;
+    }
+    t->pending = false;
+
+    if (!cxl_gae_pid_enabled(gae, false, t->pid)) {
+        cxl_gae_proxy_drop(t, "PID disabled in the GMV, request not pulled");
+        return;
+    }
+    cxl_pbr_route_pid(s, cxl_pbr_switch_port_drt(s, PCIE_PORT(usp)->port),
+                      t->pid, &r);
+    if (r.end != CXL_PBR_ROUTE_GFD) {
+        cxl_gae_proxy_drop(t, r.end == CXL_PBR_ROUTE_DROP ? r.why :
+                           "a switch has the PID");
+        return;
+    }
+    if (r.gfd->comp.pid != t->pid) {
+        cxl_gae_proxy_drop(t, "the GFD does not have the PID");
+        return;
+    }
+
+    req = g_malloc(t->req_size);
+    res = pci_dma_read(gae->fn, t->req_addr, req, t->req_size);
+    if (res != MEMTX_OK) {
+        qemu_log_mask(LOG_GUEST_ERROR, "GAE of VCS %u: request proxied to "
+                      "PID 0x%03x, CSN %u, not read at 0x%" PRIx64 "\n",
+                      gae->vcs_id, t->pid, t->csn, t->req_addr);
+        trace_cxl_gae_proxy_done(gae->vcs_id, t->pid, t->csn, 0);
+        cxl_gae_thread_free(t);
+        return;
+    }
+
+    /* No response is larger, whatever room the host gives it */
+    rsp_max = MIN(t->rsp_max, CXL_GAE_PROXY_MSG_MAX);
+    rsp = g_malloc0(rsp_max);
+    rc = cxl_cci_tunnel_check(req, t->req_size);
+    if (rc == CXL_MBOX_SUCCESS) {
+        rc = cxl_cci_forward_exec(&r.gfd->host_cci, 1, t->spid, req,
+                                  t->req_size, rsp, rsp_max, &rsp_len);
+    }
+    if (rc != CXL_MBOX_SUCCESS) {
+        cxl_cci_rsp_header((void *)rsp, (void *)req, rc);
+        rsp_len = CXL_CCI_MSG_HDR_SIZE;
+    }
+
+    /* Never true in QEMU, see above */
+    if (!cxl_gae_pid_enabled(gae, false, t->pid)) {
+        cxl_gae_proxy_drop(t, "PID disabled in the GMV, response dropped");
+        return;
+    }
+    res = pci_dma_write(gae->fn, t->rsp_addr, rsp, rsp_len);
+    if (res != MEMTX_OK) {
+        qemu_log_mask(LOG_GUEST_ERROR, "GAE of VCS %u: response of PID "
+                      "0x%03x, CSN %u, not written at 0x%" PRIx64 "\n",
+                      gae->vcs_id, t->pid, t->csn, t->rsp_addr);
+    }
+    trace_cxl_gae_proxy_done(gae->vcs_id, t->pid, t->csn, rsp_len);
+    cxl_gae_thread_free(t);
+}
+
+/* CXL r4.0 Tables 7-180 and 7-182: the Thread Handle */
+static CXLGAEThread *cxl_gae_thread_of_handle(CXLGAE *gae,
+                                              const uint8_t *payload_in)
+{
+    uint16_t handle = lduw_le_p(payload_in);
+    CXLGAEThread *t = cxl_gae_thread(gae, handle & CXL_PBR_PID_MASK);
+
+    /* Bit[15] is reserved */
+    if (!t || t->csn != ((handle >> CXL_GAE_THREAD_CSN_SHIFT) &
+                         CXL_GAE_CSN_MASK)) {
+        return NULL;
+    }
+    return t;
+}
+
+/*
+ * CXL r4.0 Section 7.7.14.11: Get Proxy Thread Status (Opcode 580Ah),
+ * Table 7-181: whether the GAE "is tracking the specified Thread Handle",
+ * the PID and Command Sequence Number of a proxy thread. One it does not
+ * track, never issued, or completed, is not In Progress: the spec names
+ * no error for it.
+ */
+static CXLRetCode cmd_gae_get_proxy_thread_status(const struct cxl_cmd *cmd,
+                                                  uint8_t *payload_in,
+                                                  size_t len_in,
+                                                  uint8_t *payload_out,
+                                                  size_t *len_out,
+                                                  CXLCCI *cci)
+{
+    CXLGAE *gae = cxl_gae_from_cci(cci);
+
+    if (!gae) {
+        return CXL_MBOX_UNSUPPORTED;
+    }
+
+    payload_out[0] = !!cxl_gae_thread_of_handle(gae, payload_in);
+    payload_out[1] = 0;
+    stw_le_p(payload_out + 2, cxl_gae_avail_threads(gae));
+    *len_out = 4;
+    return CXL_MBOX_SUCCESS;
+}
+
+/*
+ * CXL r4.0 Section 7.7.14.12: Cancel Proxy Thread (Opcode 580Bh), Table
+ * 7-183: "The GAE shall discard any transactions associated with threads
+ * that are not being tracked as 'In Progress'", so nothing is written for
+ * a request cancelled before its response. The spec names no error for a
+ * thread that the GAE does not track: there is nothing to cancel.
+ */
+static CXLRetCode cmd_gae_cancel_proxy_thread(const struct cxl_cmd *cmd,
+                                              uint8_t *payload_in,
+                                              size_t len_in,
+                                              uint8_t *payload_out,
+                                              size_t *len_out, CXLCCI *cci)
+{
+    CXLGAE *gae = cxl_gae_from_cci(cci);
+    CXLGAEThread *t;
+
+    if (!gae) {
+        return CXL_MBOX_UNSUPPORTED;
+    }
+
+    t = cxl_gae_thread_of_handle(gae, payload_in);
+    if (t) {
+        trace_cxl_gae_proxy_cancel(gae->vcs_id, t->pid, t->csn);
+        cxl_gae_thread_free(t);
+    }
+    stw_le_p(payload_out, cxl_gae_avail_threads(gae));
+    *len_out = 2;
     return CXL_MBOX_SUCCESS;
 }
 
@@ -10158,6 +10518,12 @@ static const struct cxl_cmd cxl_cmd_set_gae[256][256] = {
         cmd_gae_get_idt_entries, 6, 0 },
     [GAE][SET_IDT_DPID_ENTRIES] = { "GAE_SET_IDT_DPID_ENTRIES",
         cmd_gae_set_idt_entries, ~0, CXL_MBOX_IMMEDIATE_CONFIG_CHANGE },
+    [GAE][PROXY_GFD_MGMT_CMD] = { "GAE_PROXY_GFD_MANAGEMENT_COMMAND",
+        cmd_gae_proxy_gfd_mgmt_cmd, 0x16, 0 },
+    [GAE][GET_PROXY_THREAD_STATUS] = { "GAE_GET_PROXY_THREAD_STATUS",
+        cmd_gae_get_proxy_thread_status, 2, 0 },
+    [GAE][CANCEL_PROXY_THREAD] = { "GAE_CANCEL_PROXY_THREAD",
+        cmd_gae_cancel_proxy_thread, 2, 0 },
 };
 
 /*
