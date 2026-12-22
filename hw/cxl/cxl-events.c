@@ -113,7 +113,14 @@ bool cxl_event_insert(CXLDeviceState *cxlds, CXLEventLogType log_type,
         if (log->overflow_err_count == 0) {
             log->first_overflow_timestamp = time;
         }
-        log->overflow_err_count++;
+        /*
+         * A count of 0 would read as no overflow at all: "The counter does
+         * not wrap if more errors occur than can be counted."
+         *   -- CXL r4.0 Section 8.2.10.2.2, Table 8-232
+         */
+        if (log->overflow_err_count < UINT16_MAX) {
+            log->overflow_err_count++;
+        }
         log->last_overflow_timestamp = time;
         return false;
     }
