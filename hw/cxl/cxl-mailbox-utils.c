@@ -1986,22 +1986,30 @@ static CXLRetCode cmd_logs_get_log(const struct cxl_cmd *cmd,
                                    size_t *len_out,
                                    CXLCCI *cci)
 {
+    /*
+     * CXL r4.0 Table 8-251. The payload may be at any address: in a CCI
+     * message, tunnelled or over MCTP, it follows a header of 12 bytes.
+     */
     struct {
         QemuUUID uuid;
         uint32_t offset;
         uint32_t length;
-    } QEMU_PACKED QEMU_ALIGNED(16) *get_log;
+    } QEMU_PACKED *get_log = (void *)payload_in;
     g_autofree struct cel_log *restricted = NULL;
     const struct cel_log *cel = cci->cel_log;
     size_t size = 4 * cci->cel_size;
+    uint32_t offset, length;
+    QemuUUID uuid;
 
-    get_log = (void *)payload_in;
+    memcpy(&uuid, &get_log->uuid, sizeof(uuid));
+    offset = ldl_le_p(&get_log->offset);
+    length = ldl_le_p(&get_log->length);
 
-    if (get_log->length > cci->payload_max) {
+    if (length > cci->payload_max) {
         return CXL_MBOX_INVALID_INPUT;
     }
 
-    if (!qemu_uuid_is_equal(&get_log->uuid, &cel_uuid)) {
+    if (!qemu_uuid_is_equal(&uuid, &cel_uuid)) {
         return CXL_MBOX_INVALID_LOG;
     }
 
@@ -2027,15 +2035,14 @@ static CXLRetCode cmd_logs_get_log(const struct cxl_cmd *cmd,
      * For an FM that is not the primary FM of a PBR component, that is
      * the restricted CEL built above.
      */
-    if ((uint64_t)get_log->offset + get_log->length > size) {
+    if ((uint64_t)offset + length > size) {
         return CXL_MBOX_INVALID_INPUT;
     }
 
     /* Store off everything to local variables so we can wipe out the payload */
-    *len_out = get_log->length;
+    *len_out = length;
 
-    memmove(payload_out, (const uint8_t *)cel + get_log->offset,
-            get_log->length);
+    memmove(payload_out, (const uint8_t *)cel + offset, length);
 
     return CXL_MBOX_SUCCESS;
 }
@@ -2128,7 +2135,7 @@ typedef struct CXLSetFeatureInHeader {
         uint16_t offset;
         uint8_t version;
         uint8_t rsvd[9];
-} QEMU_PACKED QEMU_ALIGNED(16) CXLSetFeatureInHeader;
+} QEMU_PACKED CXLSetFeatureInHeader;
 
 /* Set Feature : Payload in flags */
 #define CXL_SET_FEATURE_FLAG_DATA_TRANSFER_MASK   0x7
@@ -2151,7 +2158,7 @@ static const QemuUUID soft_ppr_uuid = {
 typedef struct CXLMemSoftPPRSetFeature {
         CXLSetFeatureInHeader hdr;
         CXLMemSoftPPRWriteAttrs feat_data;
-} QEMU_PACKED QEMU_ALIGNED(16) CXLMemSoftPPRSetFeature;
+} QEMU_PACKED CXLMemSoftPPRSetFeature;
 
 /* CXL r3.2 section 8.2.10.7.2.2: hPPR Feature Discovery and Configuration */
 static const QemuUUID hard_ppr_uuid = {
@@ -2162,7 +2169,7 @@ static const QemuUUID hard_ppr_uuid = {
 typedef struct CXLMemHardPPRSetFeature {
         CXLSetFeatureInHeader hdr;
         CXLMemHardPPRWriteAttrs feat_data;
-} QEMU_PACKED QEMU_ALIGNED(16) CXLMemHardPPRSetFeature;
+} QEMU_PACKED CXLMemHardPPRSetFeature;
 
 /* CXL r3.1 section 8.2.9.9.11.1: Device Patrol Scrub Control Feature */
 static const QemuUUID patrol_scrub_uuid = {
@@ -2173,7 +2180,7 @@ static const QemuUUID patrol_scrub_uuid = {
 typedef struct CXLMemPatrolScrubSetFeature {
         CXLSetFeatureInHeader hdr;
         CXLMemPatrolScrubWriteAttrs feat_data;
-} QEMU_PACKED QEMU_ALIGNED(16) CXLMemPatrolScrubSetFeature;
+} QEMU_PACKED CXLMemPatrolScrubSetFeature;
 
 /*
  * CXL r3.1 section 8.2.9.9.11.2:
@@ -2187,7 +2194,7 @@ static const QemuUUID ecs_uuid = {
 typedef struct CXLMemECSSetFeature {
         CXLSetFeatureInHeader hdr;
         CXLMemECSWriteAttrs feat_data[];
-} QEMU_PACKED QEMU_ALIGNED(16) CXLMemECSSetFeature;
+} QEMU_PACKED CXLMemECSSetFeature;
 
 /*
  * CXL r3.2 section 8.2.10.7.2.3:
@@ -2216,7 +2223,7 @@ static const QemuUUID rank_sparing_uuid = {
 typedef struct CXLMemSparingSetFeature {
         CXLSetFeatureInHeader hdr;
         CXLMemSparingWriteAttrs feat_data;
-} QEMU_PACKED QEMU_ALIGNED(16) CXLMemSparingSetFeature;
+} QEMU_PACKED CXLMemSparingSetFeature;
 
 /* CXL r3.1 section 8.2.9.6.1: Get Supported Features (Opcode 0500h) */
 static CXLRetCode cmd_features_get_supported(const struct cxl_cmd *cmd,
@@ -2226,16 +2233,20 @@ static CXLRetCode cmd_features_get_supported(const struct cxl_cmd *cmd,
                                              size_t *len_out,
                                              CXLCCI *cci)
 {
+    /*
+     * CXL r4.0 Tables 8-274 and 8-275. The payloads may be at any address:
+     * the output payload of a mailbox is only 8-byte aligned.
+     */
     struct {
         uint32_t count;
         uint16_t start_index;
         uint16_t reserved;
-    } QEMU_PACKED QEMU_ALIGNED(16) * get_feats_in = (void *)payload_in;
+    } QEMU_PACKED *get_feats_in = (void *)payload_in;
 
     struct {
         CXLSupportedFeatureHeader hdr;
         CXLSupportedFeatureEntry feat_entries[];
-    } QEMU_PACKED QEMU_ALIGNED(16) * get_feats_out = (void *)payload_out;
+    } QEMU_PACKED *get_feats_out = (void *)payload_out;
     uint16_t index, req_entries;
     uint16_t entry;
 
@@ -2407,10 +2418,11 @@ static CXLRetCode cmd_features_get_feature(const struct cxl_cmd *cmd,
         uint16_t offset;
         uint16_t count;
         uint8_t selection;
-    } QEMU_PACKED QEMU_ALIGNED(16) * get_feature;
+    } QEMU_PACKED *get_feature;
     uint16_t bytes_to_copy = 0;
     CXLType3Dev *ct3d;
     CXLSetFeatureInfo *set_feat_info;
+    QemuUUID uuid;
 
     if (!object_dynamic_cast(OBJECT(cci->d), TYPE_CXL_TYPE3)) {
         return CXL_MBOX_UNSUPPORTED;
@@ -2418,9 +2430,10 @@ static CXLRetCode cmd_features_get_feature(const struct cxl_cmd *cmd,
 
     ct3d = CXL_TYPE3(cci->d);
     get_feature = (void *)payload_in;
+    memcpy(&uuid, &get_feature->uuid, sizeof(uuid));
 
     set_feat_info = &ct3d->set_feat_info;
-    if (qemu_uuid_is_equal(&get_feature->uuid, &set_feat_info->uuid)) {
+    if (qemu_uuid_is_equal(&uuid, &set_feat_info->uuid)) {
         return CXL_MBOX_FEATURE_TRANSFER_IN_PROGRESS;
     }
 
@@ -2431,7 +2444,7 @@ static CXLRetCode cmd_features_get_feature(const struct cxl_cmd *cmd,
         return CXL_MBOX_INVALID_INPUT;
     }
 
-    if (qemu_uuid_is_equal(&get_feature->uuid, &patrol_scrub_uuid)) {
+    if (qemu_uuid_is_equal(&uuid, &patrol_scrub_uuid)) {
         if (get_feature->offset >= sizeof(CXLMemPatrolScrubReadAttrs)) {
             return CXL_MBOX_INVALID_INPUT;
         }
@@ -2441,7 +2454,7 @@ static CXLRetCode cmd_features_get_feature(const struct cxl_cmd *cmd,
         memcpy(payload_out,
                (uint8_t *)&ct3d->patrol_scrub_attrs + get_feature->offset,
                bytes_to_copy);
-    } else if (qemu_uuid_is_equal(&get_feature->uuid, &ecs_uuid)) {
+    } else if (qemu_uuid_is_equal(&uuid, &ecs_uuid)) {
         if (get_feature->offset >= sizeof(CXLMemECSReadAttrs)) {
             return CXL_MBOX_INVALID_INPUT;
         }
@@ -2450,7 +2463,7 @@ static CXLRetCode cmd_features_get_feature(const struct cxl_cmd *cmd,
         memcpy(payload_out,
                (uint8_t *)&ct3d->ecs_attrs + get_feature->offset,
                bytes_to_copy);
-    } else if (qemu_uuid_is_equal(&get_feature->uuid, &soft_ppr_uuid)) {
+    } else if (qemu_uuid_is_equal(&uuid, &soft_ppr_uuid)) {
         if (get_feature->offset >= sizeof(CXLMemSoftPPRReadAttrs)) {
             return CXL_MBOX_INVALID_INPUT;
         }
@@ -2460,7 +2473,7 @@ static CXLRetCode cmd_features_get_feature(const struct cxl_cmd *cmd,
         memcpy(payload_out,
                (uint8_t *)&ct3d->soft_ppr_attrs + get_feature->offset,
                bytes_to_copy);
-    } else if (qemu_uuid_is_equal(&get_feature->uuid, &hard_ppr_uuid)) {
+    } else if (qemu_uuid_is_equal(&uuid, &hard_ppr_uuid)) {
         if (get_feature->offset >= sizeof(CXLMemHardPPRReadAttrs)) {
             return CXL_MBOX_INVALID_INPUT;
         }
@@ -2470,7 +2483,7 @@ static CXLRetCode cmd_features_get_feature(const struct cxl_cmd *cmd,
         memcpy(payload_out,
                (uint8_t *)&ct3d->hard_ppr_attrs + get_feature->offset,
                bytes_to_copy);
-    } else if (qemu_uuid_is_equal(&get_feature->uuid,
+    } else if (qemu_uuid_is_equal(&uuid,
                                   &cacheline_sparing_uuid)) {
         if (get_feature->offset >= sizeof(CXLMemSparingReadAttrs)) {
             return CXL_MBOX_INVALID_INPUT;
@@ -2481,7 +2494,7 @@ static CXLRetCode cmd_features_get_feature(const struct cxl_cmd *cmd,
         memcpy(payload_out,
                (uint8_t *)&ct3d->cacheline_sparing_attrs + get_feature->offset,
                bytes_to_copy);
-    } else if (qemu_uuid_is_equal(&get_feature->uuid, &row_sparing_uuid)) {
+    } else if (qemu_uuid_is_equal(&uuid, &row_sparing_uuid)) {
         if (get_feature->offset >= sizeof(CXLMemSparingReadAttrs)) {
             return CXL_MBOX_INVALID_INPUT;
         }
@@ -2491,7 +2504,7 @@ static CXLRetCode cmd_features_get_feature(const struct cxl_cmd *cmd,
         memcpy(payload_out,
                (uint8_t *)&ct3d->row_sparing_attrs + get_feature->offset,
                bytes_to_copy);
-    } else if (qemu_uuid_is_equal(&get_feature->uuid, &bank_sparing_uuid)) {
+    } else if (qemu_uuid_is_equal(&uuid, &bank_sparing_uuid)) {
         if (get_feature->offset >= sizeof(CXLMemSparingReadAttrs)) {
             return CXL_MBOX_INVALID_INPUT;
         }
@@ -2501,7 +2514,7 @@ static CXLRetCode cmd_features_get_feature(const struct cxl_cmd *cmd,
         memcpy(payload_out,
                (uint8_t *)&ct3d->bank_sparing_attrs + get_feature->offset,
                bytes_to_copy);
-    } else if (qemu_uuid_is_equal(&get_feature->uuid, &rank_sparing_uuid)) {
+    } else if (qemu_uuid_is_equal(&uuid, &rank_sparing_uuid)) {
         if (get_feature->offset >= sizeof(CXLMemSparingReadAttrs)) {
             return CXL_MBOX_INVALID_INPUT;
         }
@@ -2534,10 +2547,12 @@ static CXLRetCode cmd_features_set_feature(const struct cxl_cmd *cmd,
     uint8_t data_transfer_flag;
     CXLType3Dev *ct3d;
     uint16_t count;
+    QemuUUID uuid;
 
     if (len_in < sizeof(*hdr)) {
         return CXL_MBOX_INVALID_PAYLOAD_LENGTH;
     }
+    memcpy(&uuid, &hdr->uuid, sizeof(uuid));
 
     if (!object_dynamic_cast(OBJECT(cci->d), TYPE_CXL_TYPE3)) {
         return CXL_MBOX_UNSUPPORTED;
@@ -2546,7 +2561,7 @@ static CXLRetCode cmd_features_set_feature(const struct cxl_cmd *cmd,
     set_feat_info = &ct3d->set_feat_info;
 
     if (!qemu_uuid_is_null(&set_feat_info->uuid) &&
-        !qemu_uuid_is_equal(&hdr->uuid, &set_feat_info->uuid)) {
+        !qemu_uuid_is_equal(&uuid, &set_feat_info->uuid)) {
         return CXL_MBOX_FEATURE_TRANSFER_IN_PROGRESS;
     }
     if (hdr->flags & CXL_SET_FEAT_DATA_SAVED_ACROSS_RESET) {
@@ -2558,7 +2573,7 @@ static CXLRetCode cmd_features_set_feature(const struct cxl_cmd *cmd,
     data_transfer_flag =
               hdr->flags & CXL_SET_FEATURE_FLAG_DATA_TRANSFER_MASK;
     if (data_transfer_flag == CXL_SET_FEATURE_FLAG_INITIATE_DATA_TRANSFER) {
-        set_feat_info->uuid = hdr->uuid;
+        set_feat_info->uuid = uuid;
         set_feat_info->data_size = 0;
     }
     set_feat_info->data_transfer_flag = data_transfer_flag;
@@ -2569,7 +2584,7 @@ static CXLRetCode cmd_features_set_feature(const struct cxl_cmd *cmd,
         return CXL_MBOX_INVALID_PAYLOAD_LENGTH;
     }
 
-    if (qemu_uuid_is_equal(&hdr->uuid, &patrol_scrub_uuid)) {
+    if (qemu_uuid_is_equal(&uuid, &patrol_scrub_uuid)) {
         CXLMemPatrolScrubSetFeature *ps_set_feature = (void *)payload_in;
         CXLMemPatrolScrubWriteAttrs *ps_write_attrs =
                                 &ps_set_feature->feat_data;
@@ -2596,7 +2611,7 @@ static CXLRetCode cmd_features_set_feature(const struct cxl_cmd *cmd,
             ct3d->patrol_scrub_attrs.scrub_flags |=
                           ct3d->patrol_scrub_wr_attrs.scrub_flags & 0x1;
         }
-    } else if (qemu_uuid_is_equal(&hdr->uuid,
+    } else if (qemu_uuid_is_equal(&uuid,
                                   &ecs_uuid)) {
         CXLMemECSSetFeature *ecs_set_feature = (void *)payload_in;
         CXLMemECSWriteAttrs *ecs_write_attrs = ecs_set_feature->feat_data;
@@ -2622,7 +2637,7 @@ static CXLRetCode cmd_features_set_feature(const struct cxl_cmd *cmd,
                         ct3d->ecs_wr_attrs.fru_attrs[count].ecs_config & 0x1F;
             }
         }
-    } else if (qemu_uuid_is_equal(&hdr->uuid, &soft_ppr_uuid)) {
+    } else if (qemu_uuid_is_equal(&uuid, &soft_ppr_uuid)) {
         CXLMemSoftPPRSetFeature *sppr_set_feature = (void *)payload_in;
         CXLMemSoftPPRWriteAttrs *sppr_write_attrs =
                             &sppr_set_feature->feat_data;
@@ -2645,7 +2660,7 @@ static CXLRetCode cmd_features_set_feature(const struct cxl_cmd *cmd,
             ct3d->soft_ppr_attrs.sppr_op_mode =
                     ct3d->soft_ppr_wr_attrs.sppr_op_mode;
         }
-    } else if (qemu_uuid_is_equal(&hdr->uuid, &hard_ppr_uuid)) {
+    } else if (qemu_uuid_is_equal(&uuid, &hard_ppr_uuid)) {
         CXLMemHardPPRSetFeature *hppr_set_feature = (void *)payload_in;
         CXLMemHardPPRWriteAttrs *hppr_write_attrs =
                             &hppr_set_feature->feat_data;
@@ -2668,7 +2683,7 @@ static CXLRetCode cmd_features_set_feature(const struct cxl_cmd *cmd,
             ct3d->hard_ppr_attrs.hppr_op_mode =
                     ct3d->hard_ppr_wr_attrs.hppr_op_mode;
         }
-    } else if (qemu_uuid_is_equal(&hdr->uuid, &cacheline_sparing_uuid)) {
+    } else if (qemu_uuid_is_equal(&uuid, &cacheline_sparing_uuid)) {
         CXLMemSparingSetFeature *mem_sparing_set_feature = (void *)payload_in;
         CXLMemSparingWriteAttrs *mem_sparing_write_attrs =
                             &mem_sparing_set_feature->feat_data;
@@ -2690,7 +2705,7 @@ static CXLRetCode cmd_features_set_feature(const struct cxl_cmd *cmd,
             ct3d->cacheline_sparing_attrs.op_mode =
                                     ct3d->cacheline_sparing_wr_attrs.op_mode;
         }
-    } else if (qemu_uuid_is_equal(&hdr->uuid, &row_sparing_uuid)) {
+    } else if (qemu_uuid_is_equal(&uuid, &row_sparing_uuid)) {
         CXLMemSparingSetFeature *mem_sparing_set_feature = (void *)payload_in;
         CXLMemSparingWriteAttrs *mem_sparing_write_attrs =
                             &mem_sparing_set_feature->feat_data;
@@ -2712,7 +2727,7 @@ static CXLRetCode cmd_features_set_feature(const struct cxl_cmd *cmd,
             ct3d->row_sparing_attrs.op_mode =
                               ct3d->row_sparing_wr_attrs.op_mode;
         }
-    } else if (qemu_uuid_is_equal(&hdr->uuid, &bank_sparing_uuid)) {
+    } else if (qemu_uuid_is_equal(&uuid, &bank_sparing_uuid)) {
         CXLMemSparingSetFeature *mem_sparing_set_feature = (void *)payload_in;
         CXLMemSparingWriteAttrs *mem_sparing_write_attrs =
                             &mem_sparing_set_feature->feat_data;
@@ -2734,7 +2749,7 @@ static CXLRetCode cmd_features_set_feature(const struct cxl_cmd *cmd,
             ct3d->bank_sparing_attrs.op_mode =
                               ct3d->bank_sparing_wr_attrs.op_mode;
         }
-    } else if (qemu_uuid_is_equal(&hdr->uuid, &rank_sparing_uuid)) {
+    } else if (qemu_uuid_is_equal(&uuid, &rank_sparing_uuid)) {
         CXLMemSparingSetFeature *mem_sparing_set_feature = (void *)payload_in;
         CXLMemSparingWriteAttrs *mem_sparing_write_attrs =
                             &mem_sparing_set_feature->feat_data;
@@ -2764,22 +2779,22 @@ static CXLRetCode cmd_features_set_feature(const struct cxl_cmd *cmd,
         data_transfer_flag ==  CXL_SET_FEATURE_FLAG_FINISH_DATA_TRANSFER ||
         data_transfer_flag ==  CXL_SET_FEATURE_FLAG_ABORT_DATA_TRANSFER) {
         memset(&set_feat_info->uuid, 0, sizeof(QemuUUID));
-        if (qemu_uuid_is_equal(&hdr->uuid, &patrol_scrub_uuid)) {
+        if (qemu_uuid_is_equal(&uuid, &patrol_scrub_uuid)) {
             memset(&ct3d->patrol_scrub_wr_attrs, 0, set_feat_info->data_size);
-        } else if (qemu_uuid_is_equal(&hdr->uuid, &ecs_uuid)) {
+        } else if (qemu_uuid_is_equal(&uuid, &ecs_uuid)) {
             memset(&ct3d->ecs_wr_attrs, 0, set_feat_info->data_size);
-        } else if (qemu_uuid_is_equal(&hdr->uuid, &soft_ppr_uuid)) {
+        } else if (qemu_uuid_is_equal(&uuid, &soft_ppr_uuid)) {
             memset(&ct3d->soft_ppr_wr_attrs, 0, set_feat_info->data_size);
-        } else if (qemu_uuid_is_equal(&hdr->uuid, &hard_ppr_uuid)) {
+        } else if (qemu_uuid_is_equal(&uuid, &hard_ppr_uuid)) {
             memset(&ct3d->hard_ppr_wr_attrs, 0, set_feat_info->data_size);
-        } else if (qemu_uuid_is_equal(&hdr->uuid, &cacheline_sparing_uuid)) {
+        } else if (qemu_uuid_is_equal(&uuid, &cacheline_sparing_uuid)) {
             memset(&ct3d->cacheline_sparing_wr_attrs, 0,
                    set_feat_info->data_size);
-        } else if (qemu_uuid_is_equal(&hdr->uuid, &row_sparing_uuid)) {
+        } else if (qemu_uuid_is_equal(&uuid, &row_sparing_uuid)) {
             memset(&ct3d->row_sparing_wr_attrs, 0, set_feat_info->data_size);
-        } else if (qemu_uuid_is_equal(&hdr->uuid, &bank_sparing_uuid)) {
+        } else if (qemu_uuid_is_equal(&uuid, &bank_sparing_uuid)) {
             memset(&ct3d->bank_sparing_wr_attrs, 0, set_feat_info->data_size);
-        } else if (qemu_uuid_is_equal(&hdr->uuid, &rank_sparing_uuid)) {
+        } else if (qemu_uuid_is_equal(&uuid, &rank_sparing_uuid)) {
             memset(&ct3d->rank_sparing_wr_attrs, 0, set_feat_info->data_size);
         }
         set_feat_info->data_transfer_flag = 0;
