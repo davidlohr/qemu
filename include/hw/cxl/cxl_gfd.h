@@ -48,6 +48,23 @@
 #define CXL_GFD_MAX_EXTENTS     1024
 
 /*
+ * The GFD Decoder Table (GDT) "provides up to 8 decoders per RPID" (CXL
+ * r4.0 Section 7.7.2.4), each a GDT entry (Table 8-386)
+ */
+#define CXL_GFD_GDT_MAX_PER_RPID    8
+#define CXL_GFD_GDT_ENTRY_SIZE      0x20
+
+/*
+ * The GDT decoders of an RPID, as the host sets them with Set GDT
+ * Configuration: the RPID, CXL_PBR_PID_NONE if the slot is free, and the
+ * entries, in the format of CXL r4.0 Table 8-386
+ */
+typedef struct CXLGFDGDTSlot {
+    uint16_t rpid;
+    uint8_t entries[CXL_GFD_GDT_MAX_PER_RPID * CXL_GFD_GDT_ENTRY_SIZE];
+} CXLGFDGDTSlot;
+
+/*
  * A DMP (CXL r4.0 Table 8-363), as the FM configures it: in bytes, its
  * DPA base, decode length and length, and the Dynamic Capacity block size
  * of the regions in it. Its media attributes are those of its media,
@@ -151,6 +168,12 @@ struct CXLGFD {
     uint16_t num_grpids;
     uint32_t max_extents;
     uint32_t max_tags;
+    /*
+     * The GDT: how many RPIDs may hold decoders at once, and how many
+     * decoders each may have
+     */
+    uint16_t gdt_rpids;
+    uint8_t gdt_per_rpid;
 
     CXLPBRComponentState comp;
     /*
@@ -161,6 +184,12 @@ struct CXLGFD {
      */
     CXLCCI fm_cci;
     uint32_t fm_cci_payload_max;
+    /*
+     * The CCI that hosts reach through the GAE of their Host Edge Port
+     * with Proxy GFD Management, its Host Interface (CXL r4.0 Table 8-215,
+     * footnote 2). Its requests come from the PID of that port.
+     */
+    CXLCCI host_cci;
 
     /*
      * The CDAT of the GFD, which reports its own characteristics (CXL r4.0
@@ -197,6 +226,12 @@ struct CXLGFD {
     CXLGFDQoSControl qos_ctl;
     uint8_t qos_limit[CXL_GFD_SAT_ENTRIES];
 
+    /*
+     * The GDT (CXL r4.0 Section 7.7.2.4): gdt_rpids slots, one for each
+     * RPID that holds decoders
+     */
+    CXLGFDGDTSlot *gdt;
+
     /* Set with Set MCTP Event Interrupt Policy (CXL r4.0 Table 8-236) */
     uint16_t mctp_event_int_policy;
 
@@ -212,5 +247,6 @@ uint8_t cxl_gfd_dmp_flags(const CXLGFD *gfd, int dmp);
 uint8_t cxl_gfd_region_flags(const CXLGFD *gfd, int region);
 int cxl_gfd_region_dmp(const CXLGFD *gfd, int region);
 void cxl_gfd_update_cdat(CXLGFD *gfd);
+bool cxl_gfd_gdt_entry_valid(const uint8_t *entry);
 
 #endif /* CXL_GFD_H */

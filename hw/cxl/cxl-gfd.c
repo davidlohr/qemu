@@ -259,6 +259,44 @@ static void cxl_gfd_reset_qos(CXLGFD *gfd)
 }
 
 /*
+ * Whether the GDT entry @entry (CXL r4.0 Table 8-386) is one that Set GDT
+ * Configuration stores, but for the DC Regions, which the FM may
+ * reconfigure afterwards: reserved bits 0, and either invalid, with all
+ * but its GDT Index 0, or valid, with an Intlv and a Gran that are not
+ * reserved (Tables 7-84 and 7-85), a Way in the interleave set, and a
+ * DPA range that is not empty and does not wrap.
+ */
+bool cxl_gfd_gdt_entry_valid(const uint8_t *entry)
+{
+    uint64_t dpa = ldq_le_p(entry + 0x0c), len = ldq_le_p(entry + 0x14);
+    uint8_t intlv = entry[0x1c], gran = entry[0x1d];
+    static const uint8_t zero[CXL_GFD_GDT_ENTRY_SIZE];
+
+    if ((entry[0x01] & ~1) || (entry[0x02] & ~1) || entry[0x03] ||
+        (ldq_le_p(entry + 0x04) & 0x3f) || (dpa & 0x3f) || (len & 0x3f) ||
+        (intlv & 0xf0) || (gran & 0xf0) || entry[0x1f]) {
+        return false;
+    }
+    if (!(entry[0x01] & 1)) {
+        return !memcmp(entry + 1, zero, CXL_GFD_GDT_ENTRY_SIZE - 1);
+    }
+
+    return intlv <= 8 && gran <= 6 && entry[0x1e] < (1U << intlv) &&
+        len && dpa + len > dpa;
+}
+
+/* No RPID holds GDT decoders */
+static void cxl_gfd_reset_gdt(CXLGFD *gfd)
+{
+    int i;
+
+    memset(gfd->gdt, 0, gfd->gdt_rpids * sizeof(*gfd->gdt));
+    for (i = 0; i < gfd->gdt_rpids; i++) {
+        gfd->gdt[i].rpid = CXL_PBR_PID_NONE;
+    }
+}
+
+/*
  * Check the properties that size the Dynamic Capacity of @gfd, named
  * @name, against CXL r4.0 Table 8-353 and Section 7.7.2.3, and against the
  * default layout of its regions (see cxl_gfd_reset_dc())
@@ -302,6 +340,22 @@ static bool cxl_gfd_check_props(CXLGFD *gfd, const char *name, Error **errp)
                    "%d", name, CXL_GFD_MAX_EXTENTS);
         return false;
     }
+    /*
+     * A GDT slot for each of up to gdt-rpids RPIDs, of the 4K the GDT is
+     * indexed by (CXL r4.0 Figure 7-31), PID FFFh being reserved, with "up
+     * to 8 decoders per RPID" (Section 7.7.2.4)
+     */
+    if (gfd->gdt_rpids < 1 || gfd->gdt_rpids > CXL_PBR_PID_NONE) {
+        error_setg(errp, "GFD '%s': gdt-rpids must be 1 to %d", name,
+                   CXL_PBR_PID_NONE);
+        return false;
+    }
+    if (gfd->gdt_per_rpid < 1 ||
+        gfd->gdt_per_rpid > CXL_GFD_GDT_MAX_PER_RPID) {
+        error_setg(errp, "GFD '%s': gdt-per-rpid must be 1 to %d", name,
+                   CXL_GFD_GDT_MAX_PER_RPID);
+        return false;
+    }
 
     return true;
 }
@@ -337,7 +391,9 @@ static void cxl_gfd_realize(DeviceState *dev, Error **errp)
 
     gfd->ext = g_new0(CXLGFDExtent, gfd->max_extents);
     gfd->alloc = g_new0(CXLGFDAlloc, gfd->max_extents);
+    gfd->gdt = g_new0(CXLGFDGDTSlot, gfd->gdt_rpids);
     cxl_gfd_reset_dc(gfd);
+    cxl_gfd_reset_gdt(gfd);
     cxl_gfd_reset_alert_config(gfd);
     cxl_gfd_reset_qos(gfd);
 
@@ -348,6 +404,7 @@ static void cxl_gfd_realize(DeviceState *dev, Error **errp)
         cxl_pbr_switch_del_gfd(gfd->pbr, gfd);
         g_free(gfd->ext);
         g_free(gfd->alloc);
+        g_free(gfd->gdt);
         return;
     }
 
@@ -359,6 +416,12 @@ static void cxl_gfd_realize(DeviceState *dev, Error **errp)
     cxl_initialize_gfd_fm_cci(&gfd->fm_cci, dev, CXL_PBR_FM_CCI_PAYLOAD_MAX);
     cxl_pbr_ingress_add(&gfd->comp, &gfd->fm_cci, CXL_PBR_PID_NONE,
                         &error_abort);
+    /*
+     * The CCI that hosts reach with Proxy GFD Management, its Host
+     * Interface. Its requests come from hosts, not FMs: it is no ingress.
+     */
+    cxl_initialize_gfd_host_cci(&gfd->host_cci, dev,
+                                CXL_PBR_FM_CCI_PAYLOAD_MAX);
 
     /*
      * The GFD is reset with the machine only: no guest sees it. Not being
@@ -375,9 +438,11 @@ static void cxl_gfd_unrealize(DeviceState *dev)
     cxl_pbr_switch_del_gfd(gfd->pbr, gfd);
     cxl_pbr_ingress_del(&gfd->comp, &gfd->fm_cci);
     cxl_destroy_cci(&gfd->fm_cci);
+    cxl_destroy_cci(&gfd->host_cci);
     cxl_cdat_release(&gfd->cdat);
     g_free(gfd->ext);
     g_free(gfd->alloc);
+    g_free(gfd->gdt);
 }
 
 static void cxl_gfd_reset_hold(Object *obj, ResetType type)
@@ -392,6 +457,7 @@ static void cxl_gfd_reset_hold(Object *obj, ResetType type)
     if (memcmp(dmp, gfd->dmp, sizeof(dmp))) {
         cxl_gfd_update_cdat(gfd);
     }
+    cxl_gfd_reset_gdt(gfd);
     cxl_gfd_reset_alert_config(gfd);
     cxl_gfd_reset_qos(gfd);
     gfd->mctp_event_int_policy = 0;
@@ -705,6 +771,107 @@ static const VMStateDescription vmstate_cxl_gfd_events = {
     },
 };
 
+static const VMStateDescription vmstate_cxl_gfd_gdt_slot = {
+    .name = TYPE_CXL_GFD "/gdt-slot",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .fields = (const VMStateField[]) {
+        VMSTATE_UINT16(rpid, CXLGFDGDTSlot),
+        VMSTATE_UINT8_ARRAY(entries, CXLGFDGDTSlot,
+                            CXL_GFD_GDT_MAX_PER_RPID * CXL_GFD_GDT_ENTRY_SIZE),
+        VMSTATE_END_OF_LIST()
+    },
+};
+
+/* Sent only once an RPID holds GDT decoders */
+static bool cxl_gfd_gdt_needed(void *opaque)
+{
+    CXLGFD *gfd = opaque;
+    int i;
+
+    for (i = 0; i < gfd->gdt_rpids; i++) {
+        if (gfd->gdt[i].rpid != CXL_PBR_PID_NONE) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/*
+ * The GDT must be one that Set GDT Configuration leaves: a slot is free,
+ * with all its entries 0, or holds the decoders of one RPID, which no
+ * other slot holds, at least one of them valid, each entry with its own
+ * GDT Index, and as cxl_gfd_gdt_entry_valid() says, and none past
+ * gdt-per-rpid. Their DPA ranges are not checked against the DC Regions,
+ * which the FM may have reconfigured since, but none has Coh set: no DMP
+ * of a GFD has hardware coherency (see cxl_gfd_dmp_flags()), so Set GDT
+ * Configuration never stores it.
+ */
+static int cxl_gfd_gdt_post_load(void *opaque, int version_id)
+{
+    CXLGFD *gfd = opaque;
+    static const uint8_t zero[CXL_GFD_GDT_ENTRY_SIZE];
+    int i, j;
+
+    for (i = 0; i < gfd->gdt_rpids; i++) {
+        const CXLGFDGDTSlot *slot = &gfd->gdt[i];
+        bool valid = false;
+
+        if (slot->rpid == CXL_PBR_PID_NONE) {
+            for (j = 0; j < CXL_GFD_GDT_MAX_PER_RPID; j++) {
+                if (memcmp(slot->entries + j * CXL_GFD_GDT_ENTRY_SIZE, zero,
+                           CXL_GFD_GDT_ENTRY_SIZE)) {
+                    return -EINVAL;
+                }
+            }
+            continue;
+        }
+        if (slot->rpid > CXL_PBR_PID_MASK) {
+            return -EINVAL;
+        }
+        for (j = 0; j < i; j++) {
+            if (gfd->gdt[j].rpid == slot->rpid) {
+                return -EINVAL;
+            }
+        }
+        for (j = 0; j < CXL_GFD_GDT_MAX_PER_RPID; j++) {
+            const uint8_t *e = slot->entries + j * CXL_GFD_GDT_ENTRY_SIZE;
+
+            if (j >= gfd->gdt_per_rpid) {
+                if (memcmp(e, zero, CXL_GFD_GDT_ENTRY_SIZE)) {
+                    return -EINVAL;
+                }
+                continue;
+            }
+            if (e[0] != j || !cxl_gfd_gdt_entry_valid(e) || (e[2] & 1)) {
+                return -EINVAL;
+            }
+            valid |= e[1] & 1;
+        }
+        if (!valid) {
+            return -EINVAL;
+        }
+    }
+
+    return 0;
+}
+
+static const VMStateDescription vmstate_cxl_gfd_gdt = {
+    .name = TYPE_CXL_GFD "/gdt",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .needed = cxl_gfd_gdt_needed,
+    .post_load = cxl_gfd_gdt_post_load,
+    .fields = (const VMStateField[]) {
+        VMSTATE_UINT16_EQUAL(gdt_rpids, CXLGFD),
+        VMSTATE_UINT8_EQUAL(gdt_per_rpid, CXLGFD),
+        VMSTATE_STRUCT_VARRAY_POINTER_UINT16(gdt, CXLGFD, gdt_rpids,
+                                             vmstate_cxl_gfd_gdt_slot,
+                                             CXLGFDGDTSlot),
+        VMSTATE_END_OF_LIST()
+    },
+};
+
 static const VMStateDescription vmstate_cxl_gfd = {
     .name = TYPE_CXL_GFD,
     .version_id = 1,
@@ -720,6 +887,7 @@ static const VMStateDescription vmstate_cxl_gfd = {
         &vmstate_cxl_gfd_health,
         &vmstate_cxl_gfd_qos,
         &vmstate_cxl_gfd_events,
+        &vmstate_cxl_gfd_gdt,
         NULL
     },
 };
@@ -750,6 +918,13 @@ static const Property cxl_gfd_props[] = {
     DEFINE_PROP_UINT16("num-grpids", CXLGFD, num_grpids, CXL_GFD_MAX_GRPIDS),
     DEFINE_PROP_UINT32("max-extents", CXLGFD, max_extents, 64),
     DEFINE_PROP_UINT32("max-tags", CXLGFD, max_tags, 16),
+    /*
+     * The GDT (CXL r4.0 Section 7.7.2.4): GDT decoders for 16 RPIDs at
+     * once, 8 each, all that an RPID may have
+     */
+    DEFINE_PROP_UINT16("gdt-rpids", CXLGFD, gdt_rpids, 16),
+    DEFINE_PROP_UINT8("gdt-per-rpid", CXLGFD, gdt_per_rpid,
+                      CXL_GFD_GDT_MAX_PER_RPID),
 };
 
 static void cxl_gfd_class_init(ObjectClass *oc, const void *data)

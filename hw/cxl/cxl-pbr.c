@@ -271,12 +271,18 @@ bool cxl_pbr_cmd_allowed_restricted(CXLCCI *cci, uint8_t set, uint8_t cmd)
  * Whether requests on @cci come from an FM that is not registered as the
  * primary FM of a PBR component, which then accepts only the commands of
  * cxl_pbr_cmd_allowed_restricted() (CXL r4.0 Section 7.7.12.2). Never for
- * a CCI of a component that is not a PBR component.
+ * a CCI of a component that is not a PBR component, nor for the Host
+ * Interface of a GFD: its requests come from hosts, not FMs, and the spec
+ * does not say that the primary FM restricts them, which would leave the
+ * hosts with no use of the Host Interface.
  */
 bool cxl_pbr_cci_restricted(CXLCCI *cci)
 {
     CXLPBRComponentState *s = cxl_pbr_state_from_cci(cci);
 
+    if (cci->pbr_host_interface) {
+        return false;
+    }
     return s && !cxl_pbr_is_primary(s, cxl_pbr_requester(s, cci));
 }
 

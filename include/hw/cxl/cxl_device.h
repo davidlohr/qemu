@@ -226,6 +226,12 @@ typedef struct CXLCCI {
     uint8_t tunnel_layers;
     bool pbr_forwarded;
     uint16_t pbr_spid;
+    /*
+     * Whether the CCI is the Host Interface of a GFD, which hosts reach
+     * with Proxy GFD Management (CXL r4.0 Section 7.7.14.10), rather than
+     * FMs
+     */
+    bool pbr_host_interface;
 } CXLCCI;
 
 /* CXL r4.0 Section 8.2.10.4: Timestamp */
@@ -348,6 +354,8 @@ void cxl_initialize_pbr_switch_fm_cci(CXLCCI *cci, DeviceState *d,
                                       size_t payload_max);
 void cxl_initialize_gfd_fm_cci(CXLCCI *cci, DeviceState *d,
                                size_t payload_max);
+void cxl_initialize_gfd_host_cci(CXLCCI *cci, DeviceState *d,
+                                 size_t payload_max);
 void cxl_init_cci(CXLCCI *cci, size_t payload_max);
 void cxl_destroy_cci(CXLCCI *cci);
 void cxl_add_cci_commands(CXLCCI *cci, const struct cxl_cmd (*cxl_cmd_set)[256],

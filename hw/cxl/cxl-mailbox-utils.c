@@ -150,6 +150,8 @@ enum {
         #define GET_GFD_QOS_STATUS          0x10
         #define GET_GFD_QOS_BW_LIMIT        0x11
         #define SET_GFD_QOS_BW_LIMIT        0x12
+        #define GET_GDT_CONFIG              0x13
+        #define SET_GDT_CONFIG              0x14
     PHYSICAL_SWITCH = 0x51,
         #define IDENTIFY_SWITCH_DEVICE      0x0
         #define GET_PHYSICAL_PORT_STATE     0x1
@@ -8814,6 +8816,16 @@ static CXLRetCode cmd_gfd_get_dc_region_ext_lists(const struct cxl_cmd *cmd,
         start > cxl_gfd_group_extents(gfd, grpid)) {
         return CXL_MBOX_INVALID_INPUT;
     }
+    /*
+     * "This command shall fail with Invalid Input if proxied from a host
+     * with no access rights to the specified Memory Group": one whose SAT
+     * entry, that of the PID it comes from, does not give it access
+     */
+    if (cci->pbr_host_interface &&
+        !(gfd->sat[cxl_pbr_cci_requester(cci) & CXL_PBR_PID_MASK] &
+          BIT(grpid))) {
+        return CXL_MBOX_INVALID_INPUT;
+    }
 
     cxl_gfd_extent_list(gfd, cci, grpid, start, ldl_le_p(&in->count),
                         (void *)payload_out, len_out);
@@ -10208,6 +10220,349 @@ static const struct cxl_cmd cxl_cmd_set_pbr_switch_vcs[256][256] = {
         cmd_virtual_switch_get_info, ~0, 0 },
 };
 
+/* CXL r4.0 Section 8.2.10.9.10.20, Table 8-384 */
+typedef struct CXLGFDGetGDTIn {
+    uint16_t rpid;
+    uint8_t rsvd[2];
+    uint8_t count;
+    uint8_t start;
+} QEMU_PACKED CXLGFDGetGDTIn;
+QEMU_BUILD_BUG_ON(sizeof(CXLGFDGetGDTIn) != 0x6);
+
+/* CXL r4.0 Section 8.2.10.9.10.20, Table 8-385 */
+typedef struct CXLGFDGetGDTOut {
+    uint16_t rpid;
+    uint8_t rsvd[2];
+    uint8_t start;
+    uint8_t returned;
+    uint8_t total;
+    uint8_t rsvd2;
+    uint8_t entries[];
+} QEMU_PACKED CXLGFDGetGDTOut;
+QEMU_BUILD_BUG_ON(sizeof(CXLGFDGetGDTOut) != 0x8);
+
+/* CXL r4.0 Section 8.2.10.9.10.21, Table 8-387 */
+typedef struct CXLGFDSetGDTIn {
+    uint16_t rpid;
+    uint8_t rsvd[2];
+    uint8_t count;
+    uint8_t start;
+    uint8_t entries[];
+} QEMU_PACKED CXLGFDSetGDTIn;
+QEMU_BUILD_BUG_ON(sizeof(CXLGFDSetGDTIn) != 0x6);
+
+/* GDT Count "Shall not be greater than 8" (Tables 8-384 and 8-387) */
+#define CXL_GFD_GDT_MAX_COUNT   8
+
+/* The GDT slot of @rpid in @gfd, NULL if it holds no decoders */
+static CXLGFDGDTSlot *cxl_gfd_gdt_slot(CXLGFD *gfd, uint16_t rpid)
+{
+    int i;
+
+    for (i = 0; i < gfd->gdt_rpids; i++) {
+        if (gfd->gdt[i].rpid == rpid) {
+            return &gfd->gdt[i];
+        }
+    }
+    return NULL;
+}
+
+/*
+ * Whether the host that a request on the Host Interface @cci of a GFD
+ * comes from may name RPID @rpid. "The Host ID included in the CCI
+ * request and response is the PBR_ID for the SPID that an actual memory
+ * request will contain" (CXL r4.0 Section 8.2.10.9.10.20), but the spec
+ * does not say whether a host may name another RPID than its own, such
+ * as that of one of its devices: QEMU, which models no such device, lets
+ * a host configure only the GDT decoders of the PID its requests come
+ * from, the Host Edge Port PID of its GAE, so that one host does not see
+ * or change the decoders of another.
+ */
+static bool cxl_gfd_gdt_rpid_allowed(CXLCCI *cci, uint16_t rpid)
+{
+    uint16_t spid = cxl_pbr_cci_requester(cci);
+
+    return spid != CXL_PBR_PID_NONE && rpid == spid;
+}
+
+/*
+ * CXL r4.0 Section 8.2.10.9.10.20: Get GDT Configuration (Opcode 4913h),
+ * on the Host Interface only: the GDT entries of RPID from Starting GDT
+ * Index on, GDT Count of them, no more than the RPID may have, all
+ * invalid if it holds no decoders. GDT Count 0 returns Total GDT Count
+ * only. A Starting GDT Index past the end of the entries is Invalid
+ * Input, unless none are asked for.
+ */
+static CXLRetCode cmd_gfd_get_gdt_config(const struct cxl_cmd *cmd,
+                                         uint8_t *payload_in, size_t len_in,
+                                         uint8_t *payload_out,
+                                         size_t *len_out, CXLCCI *cci)
+{
+    CXLGFDGetGDTIn *in = (void *)payload_in;
+    CXLGFDGetGDTOut *out = (void *)payload_out;
+    CXLGFD *gfd = CXL_GFD(cci->d);
+    /* Bits[15:12] are reserved */
+    uint16_t rpid = lduw_le_p(&in->rpid) & CXL_PBR_PID_MASK;
+    uint8_t total = gfd->gdt_per_rpid;
+    CXLGFDGDTSlot *slot;
+    int i, n;
+
+    if (!cxl_gfd_gdt_rpid_allowed(cci, rpid) ||
+        in->count > CXL_GFD_GDT_MAX_COUNT ||
+        (in->count && in->start >= total)) {
+        return CXL_MBOX_INVALID_INPUT;
+    }
+    n = in->count ? MIN(in->count, total - in->start) : 0;
+    slot = cxl_gfd_gdt_slot(gfd, rpid);
+
+    memset(out, 0, sizeof(*out) + n * CXL_GFD_GDT_ENTRY_SIZE);
+    stw_le_p(&out->rpid, rpid);
+    out->start = in->start;
+    out->returned = n;
+    out->total = total;
+    for (i = 0; i < n; i++) {
+        uint8_t *e = out->entries + i * CXL_GFD_GDT_ENTRY_SIZE;
+
+        if (slot) {
+            memcpy(e, slot->entries + (in->start + i) * CXL_GFD_GDT_ENTRY_SIZE,
+                   CXL_GFD_GDT_ENTRY_SIZE);
+        } else {
+            e[0] = in->start + i;
+        }
+    }
+
+    *len_out = sizeof(*out) + n * CXL_GFD_GDT_ENTRY_SIZE;
+    return CXL_MBOX_SUCCESS;
+}
+
+/*
+ * Put in @dst the GDT entry @src (CXL r4.0 Table 8-386) as the GFD keeps
+ * it: its reserved bits 0, and, if it is invalid, all of it 0 but its GDT
+ * Index, as its "Configuration Data in entry is invalid"
+ */
+static void cxl_gfd_gdt_entry_store(uint8_t *dst, const uint8_t *src)
+{
+    memset(dst, 0, CXL_GFD_GDT_ENTRY_SIZE);
+    dst[0x00] = src[0x00];
+    if (!(src[0x01] & 1)) {
+        return;
+    }
+    dst[0x01] = 1;
+    dst[0x02] = src[0x02] & 1;
+    /* Bits[5:0] of HPABase, DPABase and DPALen are reserved */
+    stq_le_p(dst + 0x04, ldq_le_p(src + 0x04) & ~0x3fULL);
+    stq_le_p(dst + 0x0c, ldq_le_p(src + 0x0c) & ~0x3fULL);
+    stq_le_p(dst + 0x14, ldq_le_p(src + 0x14) & ~0x3fULL);
+    dst[0x1c] = src[0x1c] & 0xf;
+    dst[0x1d] = src[0x1d] & 0xf;
+    dst[0x1e] = src[0x1e];
+}
+
+/*
+ * The DC Region of @gfd that the valid GDT entry @e claims: the one whose
+ * usable DPA range, of Region Length bytes, holds that of @e, and whose
+ * block size HPABase, DPABase and DPALen are multiples of ("The HPA base
+ * must be aligned with the block size of the DC Region being claimed by
+ * this decoder entry", Table 8-386, which is the "GDT Block Size" of
+ * Section 8.2.10.9.10.21), or -1 if there is none
+ */
+static int cxl_gfd_gdt_entry_region(const CXLGFD *gfd, const uint8_t *e)
+{
+    uint64_t hpa = ldq_le_p(e + 0x04), dpa = ldq_le_p(e + 0x0c);
+    uint64_t len = ldq_le_p(e + 0x14);
+    int i;
+
+    for (i = 0; i < gfd->num_regions; i++) {
+        const CXLGFDRegion *r = &gfd->region[i];
+
+        if (!r->len || dpa < r->base || dpa - r->base >= r->len ||
+            len > r->len - (dpa - r->base)) {
+            continue;
+        }
+        if (hpa % r->blk_size || dpa % r->blk_size || len % r->blk_size) {
+            return -1;
+        }
+        return i;
+    }
+
+    return -1;
+}
+
+/*
+ * CXL r4.0 Section 8.2.10.9.10.21: Set GDT Configuration (Opcode 4914h),
+ * on the Host Interface only: the GDT entries of RPID from Starting GDT
+ * Index on, GDT Count of them, "greater than 0" and not more than 8, else
+ * Invalid Input, as is a Starting GDT Index past the entries of the RPID.
+ * The list is at 6h.
+ *
+ * The spec does not say how an entry's GDT Index relates to Starting GDT
+ * Index: each entry must have its own index, Starting GDT Index + i.
+ * Every entry is checked before any is set, and an invalid one is
+ * Invalid Input, as are, for a valid entry:
+ * - a reserved Intlv or Gran (Tables 7-84 and 7-85), or a Way past the
+ *   interleave set;
+ * - a DPA range that is empty, that no DC Region holds, or whose HPABase,
+ *   DPABase or DPALen is not a multiple of the block size of the region,
+ *   the GDT Block Size;
+ * - a DPA range that overlaps that of another valid entry of the RPID.
+ * "The device shall report Unsupported if the Coh (hardware coherency
+ * enable) bit is set for a decoder range that is not mapped to a DC
+ * Region that supports hardware coherency", and Resources Exhausted if
+ * the entries "exceed the number of GDT decoders that are available to
+ * this host": those past the gdt-per-rpid decoders of the RPID, or the
+ * decoders of an RPID once gdt-rpids RPIDs hold them; an RPID that has
+ * none valid frees its slot.
+ */
+static CXLRetCode cmd_gfd_set_gdt_config(const struct cxl_cmd *cmd,
+                                         uint8_t *payload_in, size_t len_in,
+                                         uint8_t *payload_out,
+                                         size_t *len_out, CXLCCI *cci)
+{
+    CXLGFDSetGDTIn *in = (void *)payload_in;
+    CXLGFD *gfd = CXL_GFD(cci->d);
+    uint8_t gdt[CXL_GFD_GDT_MAX_PER_RPID * CXL_GFD_GDT_ENTRY_SIZE];
+    CXLGFDGDTSlot *slot;
+    bool coh = false, valid = false;
+    uint16_t rpid;
+    int i, j;
+
+    if (len_in < sizeof(*in)) {
+        return CXL_MBOX_INVALID_PAYLOAD_LENGTH;
+    }
+    if (!in->count || in->count > CXL_GFD_GDT_MAX_COUNT) {
+        return CXL_MBOX_INVALID_INPUT;
+    }
+    if (len_in != sizeof(*in) + in->count * CXL_GFD_GDT_ENTRY_SIZE) {
+        return CXL_MBOX_INVALID_PAYLOAD_LENGTH;
+    }
+    /* Bits[15:12] are reserved */
+    rpid = lduw_le_p(&in->rpid) & CXL_PBR_PID_MASK;
+    if (!cxl_gfd_gdt_rpid_allowed(cci, rpid) ||
+        in->start >= gfd->gdt_per_rpid) {
+        return CXL_MBOX_INVALID_INPUT;
+    }
+    /* Entries past the decoders that the RPID may have */
+    if (in->count > gfd->gdt_per_rpid - in->start) {
+        return CXL_MBOX_RESOURCES_EXHAUSTED;
+    }
+
+    /* The GDT entries of the RPID as they would be */
+    slot = cxl_gfd_gdt_slot(gfd, rpid);
+    if (slot) {
+        memcpy(gdt, slot->entries, sizeof(gdt));
+    } else {
+        memset(gdt, 0, sizeof(gdt));
+        for (i = 0; i < gfd->gdt_per_rpid; i++) {
+            gdt[i * CXL_GFD_GDT_ENTRY_SIZE] = i;
+        }
+    }
+    for (i = 0; i < in->count; i++) {
+        const uint8_t *src = in->entries + i * CXL_GFD_GDT_ENTRY_SIZE;
+        uint8_t *e = gdt + (in->start + i) * CXL_GFD_GDT_ENTRY_SIZE;
+
+        if (src[0x00] != in->start + i) {
+            return CXL_MBOX_INVALID_INPUT;
+        }
+        cxl_gfd_gdt_entry_store(e, src);
+        if (!(e[0x01] & 1)) {
+            continue;
+        }
+        if (!cxl_gfd_gdt_entry_valid(e) ||
+            cxl_gfd_gdt_entry_region(gfd, e) < 0) {
+            return CXL_MBOX_INVALID_INPUT;
+        }
+    }
+    for (i = 0; i < gfd->gdt_per_rpid; i++) {
+        const uint8_t *a = gdt + i * CXL_GFD_GDT_ENTRY_SIZE;
+        uint64_t a_dpa = ldq_le_p(a + 0x0c), a_len = ldq_le_p(a + 0x14);
+
+        if (!(a[0x01] & 1)) {
+            continue;
+        }
+        valid = true;
+        for (j = 0; j < i; j++) {
+            const uint8_t *b = gdt + j * CXL_GFD_GDT_ENTRY_SIZE;
+            uint64_t b_dpa = ldq_le_p(b + 0x0c), b_len = ldq_le_p(b + 0x14);
+
+            if ((b[0x01] & 1) && a_dpa < b_dpa + b_len &&
+                b_dpa < a_dpa + a_len) {
+                return CXL_MBOX_INVALID_INPUT;
+            }
+        }
+    }
+    /* None of the DC Regions of a QEMU GFD supports hardware coherency */
+    for (i = 0; i < in->count; i++) {
+        const uint8_t *e = gdt + (in->start + i) * CXL_GFD_GDT_ENTRY_SIZE;
+        int region;
+
+        /* Coh is 0 in an invalid entry, as it is kept */
+        if (!(e[0x02] & 1)) {
+            continue;
+        }
+        region = cxl_gfd_gdt_entry_region(gfd, e);
+        if (region < 0 ||
+            !(cxl_gfd_region_flags(gfd, region) &
+              BIT(CXL_DSMAS_FLAGS_HW_MANAGED_COHERENCY))) {
+            coh = true;
+        }
+    }
+    if (coh) {
+        return CXL_MBOX_UNSUPPORTED;
+    }
+
+    if (!slot && valid) {
+        slot = cxl_gfd_gdt_slot(gfd, CXL_PBR_PID_NONE);
+        if (!slot) {
+            return CXL_MBOX_RESOURCES_EXHAUSTED;
+        }
+    }
+    if (slot) {
+        if (valid) {
+            slot->rpid = rpid;
+            memcpy(slot->entries, gdt, sizeof(gdt));
+        } else {
+            slot->rpid = CXL_PBR_PID_NONE;
+            memset(slot->entries, 0, sizeof(slot->entries));
+        }
+    }
+
+    *len_out = 0;
+    return CXL_MBOX_SUCCESS;
+}
+
+/*
+ * The Host Interface of a GFD, the CCI that hosts reach with Proxy GFD
+ * Management: the commands that CXL r4.0 Tables 8-215 and 8-308 make
+ * mandatory there. Those that are optional there are not provided: the
+ * spec does not say which host would own the references that one takes,
+ * nor whether one host may see the SAT entries and QoS limits of others.
+ */
+static const struct cxl_cmd cxl_cmd_set_gfd_host[256][256] = {
+    [INFOSTAT][IS_IDENTIFY] = { "IDENTIFY", cmd_infostat_identify, 0, 0 },
+    [INFOSTAT][BACKGROUND_OPERATION_STATUS] = { "BACKGROUND_OPERATION_STATUS",
+        cmd_infostat_bg_op_sts, 0, 0 },
+    [LOGS][GET_SUPPORTED] = { "LOGS_GET_SUPPORTED", cmd_logs_get_supported, 0,
+                              0 },
+    [LOGS][GET_LOG] = { "LOGS_GET_LOG", cmd_logs_get_log, 0x18, 0 },
+    [PBR_COMPONENT][READ_CDAT] = { "PBR_COMPONENT_READ_CDAT",
+                                   cmd_pbr_read_cdat, 0x14, 0 },
+    [IDENTIFY][MEMORY_DEVICE] = { "IDENTIFY_MEMORY_DEVICE",
+        cmd_gfd_identify_memory_device, 0, 0 },
+    [GFD_COMPONENT_MGMT][IDENTIFY_GFD] = { "GFD_IDENTIFY_GFD",
+                                           cmd_gfd_identify, 0, 0 },
+    [GFD_COMPONENT_MGMT][GET_GFD_STATUS] = { "GFD_GET_GFD_STATUS",
+                                             cmd_gfd_get_status, 0, 0 },
+    [GFD_COMPONENT_MGMT][GET_GFD_DC_REGION_CONFIG] = {
+        "GFD_GET_GFD_DC_REGION_CONFIG", cmd_gfd_get_dc_region_config, 4, 0 },
+    [GFD_COMPONENT_MGMT][GET_GFD_DC_REGION_EXT_LISTS] = {
+        "GFD_GET_GFD_DC_REGION_EXT_LISTS", cmd_gfd_get_dc_region_ext_lists,
+        0xc, 0 },
+    [GFD_COMPONENT_MGMT][GET_GDT_CONFIG] = { "GFD_GET_GDT_CONFIG",
+                                             cmd_gfd_get_gdt_config, 6, 0 },
+    [GFD_COMPONENT_MGMT][SET_GDT_CONFIG] = { "GFD_SET_GDT_CONFIG",
+        cmd_gfd_set_gdt_config, ~0, CXL_MBOX_IMMEDIATE_CONFIG_CHANGE },
+};
+
 /*
  * The FM Interface of a GFD, the CCI that FMs reach over its PBR link with
  * Fabric Crawl Out: the Generic Component commands that CXL r4.0 Table
@@ -10650,6 +11005,21 @@ void cxl_initialize_gfd_fm_cci(CXLCCI *cci, DeviceState *d,
     cxl_copy_cci_commands(cci, cxl_cmd_set_gfd_fm);
     cci->d = d;
     cci->intf = d;
+    cxl_init_cci(cci, payload_max);
+}
+
+/*
+ * The Host Interface of the GFD @d, the CCI that hosts reach with Proxy
+ * GFD Management through their GAE (CXL r4.0 Section 7.7.14.10), hosted by
+ * the GFD. Its requests come from the Host Edge Port PIDs of the GAEs.
+ */
+void cxl_initialize_gfd_host_cci(CXLCCI *cci, DeviceState *d,
+                                 size_t payload_max)
+{
+    cxl_copy_cci_commands(cci, cxl_cmd_set_gfd_host);
+    cci->d = d;
+    cci->intf = d;
+    cci->pbr_host_interface = true;
     cxl_init_cci(cci, payload_max);
 }
 
