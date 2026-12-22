@@ -1057,8 +1057,9 @@ the spec leaves room:
   not hold does nothing.
 * The list of Get GFD SAT Entry is at 06h: CXL r4.0 Table 8-375 puts it
   at 05h, inside Starting RPID Index. Set GFD SAT Entry checks every
-  entry before setting any. Notify RPID is accepted, but no GFD Async
-  Message is sent.
+  entry before setting any. Notify RPID is not kept: the GFD sends a
+  GFD Async Message (GAM) to each RPID with it once the entries are
+  set, as described under Global Memory Access Endpoints.
 * The QoS controls and QoS Limit Fractions are kept, but no traffic is
   modeled: Get GFD QoS Status reports no backpressure.
 * The event logs, which Identify Memory Device reports as one record
@@ -1067,8 +1068,48 @@ the spec leaves room:
   8-236 defines an output payload. No Event Notification is ever sent.
 * Lists are cut to what fits the response of the CCI.
 
-The host interface of a GFD, which a host reaches through its GAE, and
-its GDT, are not modeled.
+A host reaches the Host Interface of a GFD (CXL r4.0 Section 7.7.2.5)
+through its GAE, with Proxy GFD Management. The requests come from the
+PID of the host's Host Edge Port, the Requester PID (RPID) of the host.
+The Host Interface has, against Table 8-215, Identify, Background
+Operation Status, Get Supported Logs, Get Log, Read CDAT, Identify
+Memory Device, Identify GFD, Get GFD Status, Get GFD DC Region
+Configuration, Get GFD DC Region Extent Lists, and Get and Set GDT
+Configuration; Identify PBR Component, the FM commands, and anything
+else are Unsupported. Get GFD
+DC Region Extent Lists returns the extents of a Memory Group that the
+SAT gives the RPID access to, and is otherwise Invalid Input. A host
+configures the GFD Decoder Table (GDT) of its own RPID only, which the
+spec leaves open: the RPID of Get and Set GDT Configuration must be
+that of the request, or the command is Invalid Input. The GDT is a
+property of the GFD:
+
+* ``gdt-rpids``, 1 to 4095, by default 16: the RPIDs that may have
+  valid GDT entries at once. Setting a valid entry for one more is
+  Resources Exhausted; an RPID whose entries are all invalid frees its
+  decoders.
+* ``gdt-per-rpid``, 1 to 8, by default 8: the entries of each RPID,
+  which Get GDT Configuration reports as GDT Total Entries. The spec
+  allows up to 8 (CXL r4.0 Section 7.7.2.4). Setting entries past them
+  is Resources Exhausted, as entries that "exceed the number of GDT
+  decoders that are available to this host" are, and a GDT Start Index
+  past them is Invalid Input.
+
+Set GDT Configuration checks every entry before it sets any. Each entry
+must have the GDT Index of its place in the list; a valid entry must
+have an Interleave Ways of 0 to 8 and an Interleave Granularity of 0 to
+6 (CXL r4.0 Table 7-84), a Way within the set, and a nonzero length,
+lie in one DC region, with Starting DPA, Length, and Starting HPA
+aligned to the block size of the region, and overlap no other valid
+entry of the RPID. Any of these is Invalid Input. Coh on a region
+without hardware coherency, which no region of a GFD has, is
+Unsupported. Reserved fields are not kept, nor the fields of an entry
+that is not valid. Get GDT Configuration with a GDT Count of 0 returns
+only the totals; otherwise it returns the entries that exist from GDT
+Start Index, which must be one of them. No access to the memory of the
+GFD decodes through the GDT, as hosts do not access it.
+
+The GDT is reset with the machine, and is migrated.
 
 Global Memory Access Endpoints
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
@@ -1090,8 +1131,10 @@ whose target is a vUSP fails to realize, as it does on a switch without
 ``gaes=on`` and on an HBR switch. The resources of the GAE are
 properties of the function:
 
-* ``gae-threads``, 1 to 256, by default 4: its proxy threads, which
-  Identify GAE reports, all free, as proxying is not modeled yet.
+* ``gae-threads``, 1 to 256, by default 4: its proxy threads, each of
+  which may have one Proxy GFD Management request outstanding.
+* ``x-gae-proxy-delay-ms``, for testing, by default 3000: how long a
+  proxied request takes, as described below.
 * ``gae-max-pids``, 1 to 4095, by default 64: the PIDs that the FM may
   enable at once in the GFD Mapping Vector (GMV) and VendPrefixL0
   Target Vector (VTV).
@@ -1102,7 +1145,8 @@ properties of the function:
   and nothing decodes addresses through them.
 * ``x-gae-gam-entries``, for testing, 2 to 256, by default 256: the
   entries of the GAM Buffer, whose size the spec does not give. Its
-  8-bit Head and Tail Index address 256.
+  8-bit Head and Tail Index address 256. 128 entries fill one 4 KiB
+  page.
 
 The FM sees the GAE in the GAE Support Map of Identify PBR Switch, and
 in the GAE Support bit of the upstream port in Get Physical Port State,
@@ -1131,23 +1175,21 @@ Management Command Set (opcodes 59xxh, Section 7.7.15):
 A VCS that does not exist, or has no GAE, is Invalid Input.
 
 On the Switch Mailbox CCI of the GAE, the host has Get and Set GAM
-Buffer and the GAE Command Set (opcodes 58xxh, Section 7.7.14), but for
-the proxy commands, 5809h to 580Bh, which are not supported yet:
+Buffer and the GAE Command Set (opcodes 58xxh, Section 7.7.14):
 
 * Identify GAE reports ``gae-max-pids``, the VendPrefixL0 support that
   the FM allows, that the GIM bit of FAST entries is configurable, the
-  threads, and, for vPPB 0, the upstream port, ``gae-fast-segments``
-  segments. The downstream ports report none, as their peer FASTs are
-  not modeled.
+  threads and how many are free, and, for vPPB 0, the upstream port,
+  ``gae-fast-segments`` segments. The downstream ports report none, as
+  their peer FASTs are not modeled.
 * Get PID Access Vectors reads the GMV and VTV, with Number of Bytes at
   4h: CXL r4.0 Table 7-164 prints 1h, inside Start Byte.
-* Get PID Interrupt Vector reads the PIDs that GAMs came from, which
-  none does yet. Clear on Read clears the whole vector, as Table 7-161
-  says, not just the bytes read. As "no interrupts" may be "lost"
-  between the read and the clear, Clear on Read of more bytes than the
-  response can hold is Invalid Input, and clears nothing. The spec
-  names no error for a range past the end of the vector: Invalid Input,
-  as for Get PID Access Vectors.
+* Get PID Interrupt Vector reads the PIDs that GAMs came from. Clear on
+  Read clears the whole vector, as Table 7-161 says, not just the bytes
+  read. As "no interrupts" may be "lost" between the read and the clear,
+  Clear on Read of more bytes than the response can hold is Invalid
+  Input, and clears nothing. The spec names no error for a range past
+  the end of the vector: Invalid Input, as for Get PID Access Vectors.
 * Get FAST/IDT Capabilities reports, for vPPB 0, the FAST and IDT as
   the host configured them, and the PIDs of the Host Edge Port; for a
   downstream port, no FAST or IDT, and the PID of its Downstream Edge
@@ -1174,6 +1216,8 @@ the proxy commands, 5809h to 580Bh, which are not supported yet:
   address, empty, with Head at Tail; the spec does not say. Otherwise it
   moves Tail. A Tail Index past the end of the buffer is Invalid Input.
   Valid 0 stops logging. Clear Overflow clears Buffer Overflow.
+* Proxy GFD Management, Get Proxy Thread Status and Cancel Proxy
+  Thread are described below.
 
 A count of 0, entries past the end of a table, a vPPB that does not
 exist or has no FAST, and anything else the spec does not allow are
@@ -1187,18 +1231,77 @@ Log of the mailbox of the GAE lists the commands of the GAE with the
 five commands that any FM may send. Every other command, the GAE
 Management Command Set included, stays gated there.
 
+Proxy GFD Management (CXL r4.0 Section 7.7.14.10) is asynchronous. The
+GAE checks the request, takes a thread for it, and returns at once the
+Command Sequence Number (CSN) of the thread, which counts the requests
+to the PID, and the threads left free. The thread is In Progress until
+``x-gae-proxy-delay-ms`` later, on the virtual clock, when the GAE
+reads the request from host memory with DMA, sends it to the GFD, and
+writes the response to host memory, after which the thread is free. Get
+Proxy Thread Status reports whether the thread of a PID and CSN is In
+Progress, and Cancel Proxy Thread frees it, with nothing written; a
+thread that is not In Progress is not an error for either. The command
+is refused with:
+
+* Invalid Input, as the spec says, for a PID that the GMV does not
+  enable, or that already has a request outstanding; and, where the
+  spec says nothing, for a Request Size below 12 bytes, the CCI message
+  header, or above 1024 bytes, header included (CXL r4.0 Section
+  3.1.11.1), a Maximum Response Size below 12 bytes, and a Host Edge
+  Port with no PID, which no request can come from.
+* Resources Exhausted, with no thread free.
+
+The request goes, as a GFD Management VDM would, from the Host Edge
+Port, by the DRTs of the switches, to the Host Interface of the GFD. If
+the GMV no longer enables the PID when the request is due, the GAE
+does not pull it (CXL r4.0 Section 3.1.11.1), and the GFD never sees
+it; if no DRT routes it to a GFD that has the PID, it is dropped. In
+either case nothing is written, and the thread stays In Progress until
+the host cancels it, as with a GFD that does not respond. The GMV is
+checked again before the response is written, as the spec has it, but
+the GFD processes the request at once, so nothing can disable the PID
+in between. The response is written whole, the CCI message header and
+the payload. It is 1024 bytes at most, header included, as the SeqLen
+of DCReq-Last bounds it (CXL r4.0 Section 3.1.11.4), so the GFD
+answers with no more than 512 bytes of payload. A response larger than
+Maximum Response Size, or than that, is written as a header alone,
+with Internal Error, which the spec does not give; when the request
+cannot be read from host memory, nothing is written and the thread is
+freed.
+
+A GFD sends a GAM (CXL r4.0 Section 3.1.11.6) to each RPID that Set GFD
+SAT Entry sets with Notify RPID, with GFD Extent List Change, 0Ah, as
+its notification (Table 8-239). The GAM goes, by the DRTs, from the
+downstream port above the GFD to an Edge Port that has the RPID; it is
+delivered to the GAE of the VCS of a Host Edge Port that has it.
+Otherwise it is dropped: a GAM is not sent to peer devices, through a
+Downstream Edge Port, nor to a VCS without a GAE, a PBR switch, or a
+GFD (Section 7.7.2.7). On receipt, whatever the GMV says, the GAE sets
+the bit of the GFD in the PID Interrupt Vector, and, if the GAM Buffer
+is valid, writes the GAM at Head Index and moves Head on. A full buffer,
+with Head just before Tail, keeps its entries and sets Buffer Overflow.
+The GAM has a Timestamp of 0, as the GFD keeps no time, and no
+interrupt is sent: the host polls Get GAM Buffer or Get PID Interrupt
+Vector. A GAM that cannot be written to host memory is lost, and Head
+does not move.
+
 The state of the GAE belongs to the switch: it is cleared when the
-machine is reset, and it is in the migration stream of the function.
-The rest of the function, its PCI configuration and its mailbox, is not
-migrated, as it was not before: after a migration, the guest finds the
-function unconfigured.
+machine is reset, requests outstanding included, which are not
+completed, and it is in the migration stream of the function. A request
+outstanding is migrated with the time it is due. The rest of the
+function, its PCI configuration and its mailbox, is not migrated, as it
+was not before: after a migration, the guest finds the function
+unconfigured, and a request outstanding, or a GAM, that is due then
+cannot be read or written in host memory, as the function no longer
+masters the bus.
 
 Not modeled yet:
 
-* The proxying of GFD management commands and GFD Async Messages, the
-  memory of GFDs as hosts access it, and the host interface and GDT of
-  GFDs; routing by the DRTs and RGTs of anything but Fabric Crawl Out,
-  and dynamic routing.
+* The memory of GFDs as hosts access it; routing by the RGTs, and
+  dynamic routing. The DRTs route Fabric Crawl Out, proxied requests
+  and GAMs only.
+* The GAE of a Downstream ES VCS, and the change notification of
+  Configure VCS PID Access.
 * Link Partner Info messages and the events of links going up or down.
 * The Hot Reset of a vDSP and a vUSP when they are bound (CXL r4.0
   Section 7.7.11.3.4), unbinding them, and VCSs added at runtime.
