@@ -241,10 +241,37 @@ bool cxl_pbr_cmd_allowed_unowned(uint8_t set, uint8_t cmd)
 }
 
 /*
+ * Whether command @set:@cmd is one that a host sends to its GAE: those of
+ * the GAE Command Set, "used by a host" (CXL r4.0 Section 7.7.14), and
+ * Get and Set GAM Buffer, "supported only by GAEs" (Sections 8.2.10.2.11
+ * and 8.2.10.2.12)
+ */
+static bool cxl_gae_cmd(uint8_t set, uint8_t cmd)
+{
+    return set == 0x58 || (set << 8 | cmd) == 0x0109 ||
+        (set << 8 | cmd) == 0x010a;
+}
+
+/*
+ * Whether command @set:@cmd is accepted on @cci from an FM that is not
+ * registered as the primary FM: those of cxl_pbr_cmd_allowed_unowned(),
+ * and, on a CCI of an upstream port whose VCS has a GAE, the commands of
+ * the GAE. CXL r4.0 Section 7.7.12.2 restricts the commands "from an FM",
+ * and these come from the host, to which the primary FM of the switch is
+ * no concern: a host could not use its GAE otherwise, unless its mailbox
+ * were the one the primary FM claimed the switch through.
+ */
+bool cxl_pbr_cmd_allowed_restricted(CXLCCI *cci, uint8_t set, uint8_t cmd)
+{
+    return cxl_pbr_cmd_allowed_unowned(set, cmd) ||
+        (cxl_gae_cmd(set, cmd) && cxl_gae_from_cci(cci));
+}
+
+/*
  * Whether requests on @cci come from an FM that is not registered as the
  * primary FM of a PBR component, which then accepts only the commands of
- * cxl_pbr_cmd_allowed_unowned() (CXL r4.0 Section 7.7.12.2). Never for a
- * CCI of a component that is not a PBR component.
+ * cxl_pbr_cmd_allowed_restricted() (CXL r4.0 Section 7.7.12.2). Never for
+ * a CCI of a component that is not a PBR component.
  */
 bool cxl_pbr_cci_restricted(CXLCCI *cci)
 {

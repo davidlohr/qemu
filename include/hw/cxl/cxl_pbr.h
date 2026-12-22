@@ -108,6 +108,7 @@ uint16_t cxl_pbr_cci_requester(CXLCCI *cci);
 bool cxl_pbr_is_primary(const CXLPBRComponentState *s, uint16_t req);
 bool cxl_pbr_is_secondary(const CXLPBRComponentState *s, uint16_t req);
 bool cxl_pbr_cmd_allowed_unowned(uint8_t set, uint8_t cmd);
+bool cxl_pbr_cmd_allowed_restricted(CXLCCI *cci, uint8_t set, uint8_t cmd);
 bool cxl_pbr_cci_restricted(CXLCCI *cci);
 
 /* Physical port numbers are 8-bit, CXL r4.0 Section 7.6.7.1.1 */

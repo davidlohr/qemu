@@ -1876,8 +1876,9 @@ static const QemuUUID cel_uuid = {
 /*
  * The CEL as seen from an FM that is not registered as the primary FM of a
  * PBR component, which "shall only advertise the commands" accepted from
- * it (CXL r4.0 Section 7.7.12.2): the entries of cci->cel_log for these
- * commands, in the same order. Fills @cel, if not NULL, with up to
+ * it (CXL r4.0 Section 7.7.12.2), and those of the GAE of the CCI, if it
+ * has one: the entries of cci->cel_log for these commands, in the same
+ * order. Fills @cel, if not NULL, with up to
  * cci->cel_size entries, and returns their number.
  */
 static size_t cxl_cel_restricted(CXLCCI *cci, struct cel_log *cel)
@@ -1887,7 +1888,8 @@ static size_t cxl_cel_restricted(CXLCCI *cci, struct cel_log *cel)
     for (size_t i = 0; i < cci->cel_size; i++) {
         uint16_t opcode = cci->cel_log[i].opcode;
 
-        if (!cxl_pbr_cmd_allowed_unowned(opcode >> 8, opcode & 0xff)) {
+        if (!cxl_pbr_cmd_allowed_restricted(cci, opcode >> 8,
+                                            opcode & 0xff)) {
             continue;
         }
         if (cel) {
@@ -9388,13 +9390,13 @@ int cxl_process_cci_message(CXLCCI *cci, uint8_t set, uint8_t cmd,
     /*
      * Management of a PBR component requires that a primary FM is
      * registered: it accepts only a few commands from any other FM (CXL
-     * r4.0 Section 7.7.12.2). The others "shall fail with Unsupported
-     * Request", here the Unsupported return code (Table 8-208). Refuse
-     * them before any other check, so that they fail the same way
-     * whatever their payload.
+     * r4.0 Section 7.7.12.2), and those that a host sends to its GAE. The
+     * others "shall fail with Unsupported Request", here the Unsupported
+     * return code (Table 8-208). Refuse them before any other check, so
+     * that they fail the same way whatever their payload.
      */
     if (cxl_pbr_cci_restricted(cci) &&
-        !cxl_pbr_cmd_allowed_unowned(set, cmd)) {
+        !cxl_pbr_cmd_allowed_restricted(cci, set, cmd)) {
         return CXL_MBOX_UNSUPPORTED;
     }
 
