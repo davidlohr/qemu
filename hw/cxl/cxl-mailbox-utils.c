@@ -4965,6 +4965,397 @@ static CXLRetCode cmd_gae_get_pid_access_vectors(const struct cxl_cmd *cmd,
                               payload_out, len_out, cci->payload_max);
 }
 
+/* CXL r4.0 Section 7.7.14.4, Table 7-168 */
+typedef struct CXLGAEFASTIDTCapsOut {
+    uint8_t vppb;
+    uint16_t num_segs;
+    uint8_t fsegsz;
+    uint16_t num_idt;
+    uint8_t num_pids;
+    uint8_t vp_l0;
+    uint8_t rsvd[2];
+    uint64_t fabric_base;
+    uint64_t fabric_limit;
+    uint16_t pids[];
+} QEMU_PACKED CXLGAEFASTIDTCapsOut;
+QEMU_BUILD_BUG_ON(sizeof(CXLGAEFASTIDTCapsOut) != 0x1a);
+
+/*
+ * Add to @out the PIDs assigned to the target of type @type at physical
+ * port @port of @s, or, for a Host Edge Port, of VCS @vcs_id, as
+ * Configure PID Assignment assigned them (CXL r4.0 Section 7.7.13.5)
+ */
+static void cxl_gae_target_pids(CXLPBRSwitch *s, uint8_t type, uint8_t port,
+                                uint8_t vcs_id, CXLGAEFASTIDTCapsOut *out)
+{
+    int i, j;
+
+    for (i = 0; i < s->ntargets; i++) {
+        const CXLPBRTarget *t = &s->targets[i];
+
+        if (t->type != type ||
+            (type == CXL_PBR_TARGET_HOST_EDGE_PORT ? t->vcs_id != vcs_id :
+             t->phys_port != port)) {
+            continue;
+        }
+        for (j = 0; j < t->ninst; j++) {
+            if (t->pid[j] != CXL_PBR_PID_NONE) {
+                stw_le_p(&out->pids[out->num_pids++], t->pid[j]);
+            }
+        }
+    }
+}
+
+/*
+ * CXL r4.0 Section 7.7.14.4: Get FAST/IDT Capabilities (Opcode 5803h)
+ *
+ * vPPB 0, the GAE in the request and the USP in the response, has the
+ * FAST and the IDT, as the host configured them, and the PIDs of its Host
+ * Edge Port. A downstream port has its PID as a DS Edge Port, but no FAST
+ * or IDT, as peer FASTs are not modeled; a vDSP, no PID, as "Shall be 0
+ * for vDSPs and vUSPs" (Table 7-168).
+ */
+static CXLRetCode cmd_gae_get_fast_idt_caps(const struct cxl_cmd *cmd,
+                                            uint8_t *payload_in,
+                                            size_t len_in,
+                                            uint8_t *payload_out,
+                                            size_t *len_out, CXLCCI *cci)
+{
+    CXLGAEFASTIDTCapsOut *out = (void *)payload_out;
+    CXLGAE *gae = cxl_gae_from_cci(cci);
+    uint8_t vppb = payload_in[0];
+    CXLPBRSwitch *s;
+    PCIDevice *dsp;
+
+    if (!gae) {
+        return CXL_MBOX_UNSUPPORTED;
+    }
+    s = gae->pbr;
+    if (vppb >= s->vcs[gae->vcs_id].num_vppbs) {
+        return CXL_MBOX_INVALID_INPUT;
+    }
+
+    memset(out, 0, sizeof(*out));
+    out->vppb = vppb;
+    if (!vppb) {
+        stw_le_p(&out->num_segs, gae->fast_segs);
+        out->fsegsz = gae->fsegsz;
+        stw_le_p(&out->num_idt, gae->idt_entries);
+        out->vp_l0 = gae->vp_l0_host;
+        stq_le_p(&out->fabric_base, gae->fabric_base);
+        stq_le_p(&out->fabric_limit, gae->fabric_limit);
+        cxl_gae_target_pids(s, CXL_PBR_TARGET_HOST_EDGE_PORT, 0,
+                            gae->vcs_id, out);
+    } else {
+        dsp = cxl_pbr_switch_vppb_dsp(s, gae->vcs_id, vppb);
+        if (dsp && !cxl_pbr_switch_vdsp(s, gae->vcs_id, vppb)) {
+            cxl_gae_target_pids(s, CXL_PBR_TARGET_DS_EDGE_PORT,
+                                PCIE_PORT(dsp)->port, 0, out);
+        }
+    }
+
+    *len_out = sizeof(*out) + out->num_pids * sizeof(out->pids[0]);
+    return CXL_MBOX_SUCCESS;
+}
+
+/*
+ * CXL r4.0 Section 7.7.14.5, Table 7-170. FabricBase is at 4h, after the
+ * VendPrefixL0 byte, unlike that of Set LDST/IDT Configuration.
+ */
+typedef struct CXLGAESetFASTIDTConfigIn {
+    uint8_t vppb;
+    uint8_t fsegsz;
+    uint8_t vp_l0;
+    uint8_t rsvd;
+    uint64_t fabric_base;
+    uint64_t fabric_limit;
+} QEMU_PACKED CXLGAESetFASTIDTConfigIn;
+QEMU_BUILD_BUG_ON(sizeof(CXLGAESetFASTIDTConfigIn) != 0x14);
+
+/*
+ * CXL r4.0 Section 7.7.14.5: Set FAST/IDT Configuration (Opcode 5804h)
+ *
+ * Only vPPB 0 has a FAST. FabricBase and FabricLimit "shall be aligned to
+ * the programmed FAST Segment Size", Limit "greater than FabricBase", and
+ * either 0 disables the FAST. The FAST must have a segment for each
+ * segment between them (cxl_gae_fast_window_valid()). The host may enable
+ * VendPrefixL0 only as far as the FM supports it "for this host with the
+ * Set VendPrefixL0 State command" (Table 7-159). Invalid Input otherwise.
+ */
+static CXLRetCode cmd_gae_set_fast_idt_config(const struct cxl_cmd *cmd,
+                                              uint8_t *payload_in,
+                                              size_t len_in,
+                                              uint8_t *payload_out,
+                                              size_t *len_out, CXLCCI *cci)
+{
+    CXLGAESetFASTIDTConfigIn *in = (void *)payload_in;
+    CXLGAE *gae = cxl_gae_from_cci(cci);
+    uint64_t base = ldq_le_p(&in->fabric_base);
+    uint64_t limit = ldq_le_p(&in->fabric_limit);
+    /* Bits[7:3] of FAST Segment Size and Bits[7:2] of byte 2 are reserved */
+    uint8_t fsegsz = in->fsegsz & 0x7;
+    uint8_t vp_l0 = in->vp_l0 & CXL_GAE_VP_L0_MASK;
+
+    if (!gae) {
+        return CXL_MBOX_UNSUPPORTED;
+    }
+    if (in->vppb || (vp_l0 & ~gae->vp_l0_fm) ||
+        !cxl_gae_fast_window_valid(gae, fsegsz, base, limit)) {
+        return CXL_MBOX_INVALID_INPUT;
+    }
+    gae->fsegsz = fsegsz;
+    gae->vp_l0_host = vp_l0;
+    gae->fabric_base = base;
+    gae->fabric_limit = limit;
+
+    *len_out = 0;
+    return CXL_MBOX_SUCCESS;
+}
+
+/*
+ * The request of Get FAST Segment Entries and Get IDT DPID Entries, CXL
+ * r4.0 Tables 7-171 and 7-175, and the start of their responses, Tables
+ * 7-172 and 7-176
+ */
+typedef struct CXLGAEGetEntriesIn {
+    uint8_t vppb;
+    uint8_t rsvd;
+    uint16_t count;
+    uint16_t start;
+} QEMU_PACKED CXLGAEGetEntriesIn;
+QEMU_BUILD_BUG_ON(sizeof(CXLGAEGetEntriesIn) != 0x06);
+
+typedef struct CXLGAEGetEntriesOut {
+    uint16_t count;
+    uint16_t start;
+    uint8_t entries[];
+} QEMU_PACKED CXLGAEGetEntriesOut;
+QEMU_BUILD_BUG_ON(sizeof(CXLGAEGetEntriesOut) != 0x04);
+
+/*
+ * The response to Get FAST Segment Entries or Get IDT DPID Entries for
+ * @in, from the table @table of @size entries of @entry_size bytes of
+ * vPPB 0: Count "should be >0", and "The starting index Plus the ... Count
+ * value shall not be larger than the maximum ... entry number supported"
+ * (Tables 7-171 and 7-175), Invalid Input otherwise, and for the vPPBs
+ * that have no FAST or IDT. The entries are cut to what fits the
+ * response, as "the Host shall be responsible for breaking up the
+ * configuration operation into suitably sized requests", and Count says
+ * how many it has.
+ */
+static CXLRetCode cxl_gae_get_entries(const CXLGAEGetEntriesIn *in,
+                                      const uint8_t *table, uint16_t size,
+                                      size_t entry_size, uint8_t *payload_out,
+                                      size_t *len_out, size_t payload_max)
+{
+    CXLGAEGetEntriesOut *out = (void *)payload_out;
+    uint16_t count = lduw_le_p(&in->count);
+    uint16_t start = lduw_le_p(&in->start);
+    uint16_t n;
+
+    if (in->vppb || !count || !cxl_pbr_entries_valid(start, count, size)) {
+        return CXL_MBOX_INVALID_INPUT;
+    }
+    n = MIN(count, (payload_max - sizeof(*out)) / entry_size);
+
+    stw_le_p(&out->count, n);
+    stw_le_p(&out->start, start);
+    memcpy(out->entries, table + start * entry_size, n * entry_size);
+
+    *len_out = sizeof(*out) + n * entry_size;
+    return CXL_MBOX_SUCCESS;
+}
+
+/* CXL r4.0 Section 7.7.14.6: Get FAST Segment Entries (Opcode 5805h) */
+static CXLRetCode cmd_gae_get_fast_entries(const struct cxl_cmd *cmd,
+                                           uint8_t *payload_in,
+                                           size_t len_in,
+                                           uint8_t *payload_out,
+                                           size_t *len_out, CXLCCI *cci)
+{
+    CXLGAE *gae = cxl_gae_from_cci(cci);
+
+    if (!gae) {
+        return CXL_MBOX_UNSUPPORTED;
+    }
+
+    return cxl_gae_get_entries((void *)payload_in, gae->fast, gae->fast_segs,
+                               CXL_GAE_FAST_ENTRY_SIZE, payload_out, len_out,
+                               cci->payload_max);
+}
+
+/* CXL r4.0 Section 7.7.14.7, Table 7-174, and Table 7-173 */
+typedef struct CXLGAESetFASTEntriesIn {
+    uint8_t vppb;
+    uint8_t rsvd;
+    uint16_t count;
+    uint16_t start;
+    uint8_t entries[][CXL_GAE_FAST_ENTRY_SIZE];
+} QEMU_PACKED CXLGAESetFASTEntriesIn;
+QEMU_BUILD_BUG_ON(sizeof(CXLGAESetFASTEntriesIn) != 0x06);
+
+/* Bits of byte 0 of a FAST entry, Table 7-173 */
+#define CXL_GAE_FAST_VALID              BIT(0)
+#define CXL_GAE_FAST_GIM                BIT(1)
+
+/*
+ * CXL r4.0 Section 7.7.14.7: Set FAST Segment Entries (Opcode 5806h)
+ *
+ * Count and Starting Segment Index are checked as for Get FAST Segment
+ * Entries. A valid entry has an Interleave Mode and a Granularity that
+ * are not reserved (Tables 7-84 and 7-85). With no interleaving, its DPID
+ * is that of a GFD, and must be enabled in the GMV, or in the VTV for a
+ * GIM segment: "This command will complete with an Invalid Input status
+ * if the requester is not authorized to access the specified ID, as
+ * advertised by the GMV or VTV". Interleaved, it is the index of the IDT
+ * entry of the first GFD of the interleave set, which must lie in the
+ * IDT; Set IDT DPID Entries checks the DPIDs there. Every entry is
+ * checked before any is set. Reserved fields are not kept, nor are the
+ * fields of an entry that is not valid.
+ */
+static CXLRetCode cmd_gae_set_fast_entries(const struct cxl_cmd *cmd,
+                                           uint8_t *payload_in,
+                                           size_t len_in,
+                                           uint8_t *payload_out,
+                                           size_t *len_out, CXLCCI *cci)
+{
+    CXLGAESetFASTEntriesIn *in = (void *)payload_in;
+    CXLGAE *gae = cxl_gae_from_cci(cci);
+    g_autofree uint8_t *entries = NULL;
+    uint16_t count, start;
+    int i;
+
+    if (!gae) {
+        return CXL_MBOX_UNSUPPORTED;
+    }
+    if (len_in < sizeof(*in)) {
+        return CXL_MBOX_INVALID_PAYLOAD_LENGTH;
+    }
+    count = lduw_le_p(&in->count);
+    if (len_in != sizeof(*in) + count * sizeof(in->entries[0])) {
+        return CXL_MBOX_INVALID_PAYLOAD_LENGTH;
+    }
+    start = lduw_le_p(&in->start);
+    if (in->vppb || !count ||
+        !cxl_pbr_entries_valid(start, count, gae->fast_segs)) {
+        return CXL_MBOX_INVALID_INPUT;
+    }
+
+    entries = g_malloc0(count * CXL_GAE_FAST_ENTRY_SIZE);
+    for (i = 0; i < count; i++) {
+        const uint8_t *e = in->entries[i];
+        uint8_t *f = entries + i * CXL_GAE_FAST_ENTRY_SIZE;
+        uint16_t dpid = lduw_le_p(e + 4) & CXL_PBR_PID_MASK;
+
+        if (!(e[0] & CXL_GAE_FAST_VALID)) {
+            continue;
+        }
+        f[0] = e[0] & (CXL_GAE_FAST_VALID | CXL_GAE_FAST_GIM);
+        f[1] = e[1] & 0xf;
+        f[2] = e[2] & 0xf;
+        stw_le_p(f + 4, dpid);
+        if (!cxl_gae_fast_entry_valid(gae, f)) {
+            return CXL_MBOX_INVALID_INPUT;
+        }
+        if (!f[1] && !cxl_gae_pid_enabled(gae, f[0] & CXL_GAE_FAST_GIM,
+                                          dpid)) {
+            return CXL_MBOX_INVALID_INPUT;
+        }
+    }
+    memcpy(gae->fast + start * CXL_GAE_FAST_ENTRY_SIZE, entries,
+           count * CXL_GAE_FAST_ENTRY_SIZE);
+
+    *len_out = 0;
+    return CXL_MBOX_SUCCESS;
+}
+
+/* CXL r4.0 Section 7.7.14.8: Get IDT DPID Entries (Opcode 5807h) */
+static CXLRetCode cmd_gae_get_idt_entries(const struct cxl_cmd *cmd,
+                                          uint8_t *payload_in,
+                                          size_t len_in,
+                                          uint8_t *payload_out,
+                                          size_t *len_out, CXLCCI *cci)
+{
+    CXLGAE *gae = cxl_gae_from_cci(cci);
+
+    if (!gae) {
+        return CXL_MBOX_UNSUPPORTED;
+    }
+
+    return cxl_gae_get_entries((void *)payload_in, gae->idt,
+                               gae->idt_entries, CXL_GAE_IDT_ENTRY_SIZE,
+                               payload_out, len_out, cci->payload_max);
+}
+
+/*
+ * CXL r4.0 Section 7.7.14.9, Table 7-177: the DPIDs are at 8h, after 2
+ * reserved bytes, unlike the entries of Set FAST Segment Entries
+ */
+typedef struct CXLGAESetIDTEntriesIn {
+    uint8_t vppb;
+    uint8_t rsvd;
+    uint16_t count;
+    uint16_t start;
+    uint8_t rsvd2[2];
+    uint16_t dpids[];
+} QEMU_PACKED CXLGAESetIDTEntriesIn;
+QEMU_BUILD_BUG_ON(sizeof(CXLGAESetIDTEntriesIn) != 0x08);
+
+/*
+ * CXL r4.0 Section 7.7.14.9: Set IDT DPID Entries (Opcode 5808h)
+ *
+ * Count and Starting IDT Entry Index are checked as for Get IDT DPID
+ * Entries. The spec does not say that the DPIDs must be enabled, as Set
+ * FAST Segment Entries does for those of its entries, but the DPIDs of
+ * interleaved segments are no less GFDs that the host accesses: each must
+ * be enabled in the GMV or the VTV, as an IDT entry does not say whether
+ * a GIM segment uses it, or Invalid Input. Every DPID is checked before
+ * any is set.
+ */
+static CXLRetCode cmd_gae_set_idt_entries(const struct cxl_cmd *cmd,
+                                          uint8_t *payload_in,
+                                          size_t len_in,
+                                          uint8_t *payload_out,
+                                          size_t *len_out, CXLCCI *cci)
+{
+    CXLGAESetIDTEntriesIn *in = (void *)payload_in;
+    CXLGAE *gae = cxl_gae_from_cci(cci);
+    uint16_t count, start, dpid;
+    int i;
+
+    if (!gae) {
+        return CXL_MBOX_UNSUPPORTED;
+    }
+    if (len_in < sizeof(*in)) {
+        return CXL_MBOX_INVALID_PAYLOAD_LENGTH;
+    }
+    count = lduw_le_p(&in->count);
+    if (len_in != sizeof(*in) + count * sizeof(in->dpids[0])) {
+        return CXL_MBOX_INVALID_PAYLOAD_LENGTH;
+    }
+    start = lduw_le_p(&in->start);
+    if (in->vppb || !count ||
+        !cxl_pbr_entries_valid(start, count, gae->idt_entries)) {
+        return CXL_MBOX_INVALID_INPUT;
+    }
+
+    for (i = 0; i < count; i++) {
+        dpid = lduw_le_p(&in->dpids[i]) & CXL_PBR_PID_MASK;
+        if (!cxl_gae_pid_enabled(gae, false, dpid) &&
+            !cxl_gae_pid_enabled(gae, true, dpid)) {
+            return CXL_MBOX_INVALID_INPUT;
+        }
+    }
+    for (i = 0; i < count; i++) {
+        /* Bits[15:12] are reserved */
+        dpid = lduw_le_p(&in->dpids[i]) & CXL_PBR_PID_MASK;
+        stw_le_p(gae->idt + (start + i) * CXL_GAE_IDT_ENTRY_SIZE, dpid);
+    }
+
+    *len_out = 0;
+    return CXL_MBOX_SUCCESS;
+}
+
 /* CXL r4.0 Section 7.7.15.1, Table 7-184 */
 typedef struct CXLGAEIdentifyVCSIn {
     uint8_t vcs_id;
@@ -9663,6 +10054,18 @@ static const struct cxl_cmd cxl_cmd_set_gae[256][256] = {
         cmd_gae_get_pid_int_vector, 9, 0 },
     [GAE][GET_PID_ACCESS_VECTORS] = { "GAE_GET_PID_ACCESS_VECTORS",
         cmd_gae_get_pid_access_vectors, 8, 0 },
+    [GAE][GET_FAST_IDT_CAPABILITIES] = { "GAE_GET_FAST_IDT_CAPABILITIES",
+        cmd_gae_get_fast_idt_caps, 4, 0 },
+    [GAE][SET_FAST_IDT_CONFIG] = { "GAE_SET_FAST_IDT_CONFIGURATION",
+        cmd_gae_set_fast_idt_config, 0x14, CXL_MBOX_IMMEDIATE_CONFIG_CHANGE },
+    [GAE][GET_FAST_SEGMENT_ENTRIES] = { "GAE_GET_FAST_SEGMENT_ENTRIES",
+        cmd_gae_get_fast_entries, 6, 0 },
+    [GAE][SET_FAST_SEGMENT_ENTRIES] = { "GAE_SET_FAST_SEGMENT_ENTRIES",
+        cmd_gae_set_fast_entries, ~0, CXL_MBOX_IMMEDIATE_CONFIG_CHANGE },
+    [GAE][GET_IDT_DPID_ENTRIES] = { "GAE_GET_IDT_DPID_ENTRIES",
+        cmd_gae_get_idt_entries, 6, 0 },
+    [GAE][SET_IDT_DPID_ENTRIES] = { "GAE_SET_IDT_DPID_ENTRIES",
+        cmd_gae_set_idt_entries, ~0, CXL_MBOX_IMMEDIATE_CONFIG_CHANGE },
 };
 
 /*
