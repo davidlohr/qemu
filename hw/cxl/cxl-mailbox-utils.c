@@ -176,6 +176,16 @@ enum {
         #define SET_DRT                     0x9
         #define GET_RGT                     0xA
         #define SET_RGT                     0xB
+    GAE = 0x58,
+        #define IDENTIFY_GAE                0x0
+        #define GET_PID_INTERRUPT_VECTOR    0x1
+        #define GET_PID_ACCESS_VECTORS      0x2
+        #define GET_FAST_IDT_CAPABILITIES   0x3
+        #define SET_FAST_IDT_CONFIG         0x4
+        #define GET_FAST_SEGMENT_ENTRIES    0x5
+        #define SET_FAST_SEGMENT_ENTRIES    0x6
+        #define GET_IDT_DPID_ENTRIES        0x7
+        #define SET_IDT_DPID_ENTRIES        0x8
     GAE_MGMT = 0x59,
         #define IDENTIFY_VCS_GAE            0x0
         #define GET_VCS_PID_ACCESS_VECTORS  0x1
@@ -4845,6 +4855,114 @@ static CXLRetCode cxl_gae_get_vector(const uint8_t *vec, size_t size,
 
     *len_out = 4 + n;
     return CXL_MBOX_SUCCESS;
+}
+
+/*
+ * CXL r4.0 Section 7.7.14.1: Identify GAE (Opcode 5800h), Table 7-158: on
+ * a CCI of the upstream port of a VCS, about its GAE
+ */
+static CXLRetCode cmd_gae_identify_gae(const struct cxl_cmd *cmd,
+                                       uint8_t *payload_in, size_t len_in,
+                                       uint8_t *payload_out, size_t *len_out,
+                                       CXLCCI *cci)
+{
+    CXLGAE *gae = cxl_gae_from_cci(cci);
+
+    if (!gae) {
+        return CXL_MBOX_UNSUPPORTED;
+    }
+
+    return cxl_gae_identify(gae, payload_in[0], payload_in[1], payload_out,
+                            len_out, cci->payload_max);
+}
+
+/* CXL r4.0 Section 7.7.14.2, Table 7-161 */
+typedef struct CXLGAEGetPIDIntVectorIn {
+    uint32_t start;
+    uint32_t num;
+    uint8_t flags;
+} QEMU_PACKED CXLGAEGetPIDIntVectorIn;
+QEMU_BUILD_BUG_ON(sizeof(CXLGAEGetPIDIntVectorIn) != 0x09);
+
+#define CXL_GAE_CLEAR_ON_READ BIT(0)
+
+/*
+ * CXL r4.0 Section 7.7.14.2: Get PID Interrupt Vector (Opcode 5801h)
+ *
+ * The spec names no error for a range past the end of the vector: Invalid
+ * Input, as for Get PID Access Vectors. Clear on Read clears the whole
+ * vector, as Table 7-161 says, "cleared to all 0s when this command
+ * completes", not just the bytes returned. No GAM can arrive between the
+ * read and the clear, which happen under the BQL.
+ *
+ * "A GAE must ensure that no interrupts are lost in between capturing the
+ * current PID Interrupt Vector value for the response payload and
+ * clearing the vector's contents": Clear on Read of more bytes than the
+ * response can return, which a lower Response Message Limit makes
+ * possible, would lose the rest of them, so it is Invalid Input, and
+ * nothing is cleared.
+ */
+static CXLRetCode cmd_gae_get_pid_int_vector(const struct cxl_cmd *cmd,
+                                             uint8_t *payload_in,
+                                             size_t len_in,
+                                             uint8_t *payload_out,
+                                             size_t *len_out, CXLCCI *cci)
+{
+    CXLGAEGetPIDIntVectorIn *in = (void *)payload_in;
+    CXLGAE *gae = cxl_gae_from_cci(cci);
+    uint32_t num = ldl_le_p(&in->num);
+    bool clear = in->flags & CXL_GAE_CLEAR_ON_READ;
+    CXLRetCode ret;
+
+    if (!gae) {
+        return CXL_MBOX_UNSUPPORTED;
+    }
+    if (clear && num > cci->payload_max - 4) {
+        return CXL_MBOX_INVALID_INPUT;
+    }
+
+    ret = cxl_gae_get_vector(gae->pid_int, sizeof(gae->pid_int),
+                             ldl_le_p(&in->start), num,
+                             payload_out, len_out, cci->payload_max);
+    if (ret == CXL_MBOX_SUCCESS && clear) {
+        memset(gae->pid_int, 0, sizeof(gae->pid_int));
+    }
+
+    return ret;
+}
+
+/*
+ * CXL r4.0 Section 7.7.14.3, Table 7-164. The table puts Number of Bytes
+ * at 1h, inside Start Byte: it is at 4h.
+ */
+typedef struct CXLGAEGetPIDAccessVectorsIn {
+    uint32_t start;
+    uint32_t num;
+} QEMU_PACKED CXLGAEGetPIDAccessVectorsIn;
+QEMU_BUILD_BUG_ON(sizeof(CXLGAEGetPIDAccessVectorsIn) != 0x08);
+
+/*
+ * CXL r4.0 Section 7.7.14.3: Get PID Access Vectors (Opcode 5802h): "will
+ * return Invalid Input when the requested byte range exceeds the size of
+ * the access vector buffer"
+ */
+static CXLRetCode cmd_gae_get_pid_access_vectors(const struct cxl_cmd *cmd,
+                                                 uint8_t *payload_in,
+                                                 size_t len_in,
+                                                 uint8_t *payload_out,
+                                                 size_t *len_out,
+                                                 CXLCCI *cci)
+{
+    CXLGAEGetPIDAccessVectorsIn *in = (void *)payload_in;
+    CXLGAE *gae = cxl_gae_from_cci(cci);
+
+    if (!gae) {
+        return CXL_MBOX_UNSUPPORTED;
+    }
+
+    return cxl_gae_get_vector(gae->access, sizeof(gae->access),
+                              ldl_le_p(&in->start), ldl_le_p(&in->num),
+                              payload_out, len_out, cci->payload_max);
 }
 
 /* CXL r4.0 Section 7.7.15.1, Table 7-184 */
@@ -9535,6 +9653,19 @@ static const struct cxl_cmd cxl_cmd_set_pbr_switch_rgt[256][256] = {
 };
 
 /*
+ * The commands of a GAE (CXL r4.0 Section 7.7.2.6), on a CCI of the
+ * upstream port of its VCS: the GAE Command Set, mandatory for a GAE on a
+ * Switch Host Mailbox (Section 7.7.14, Table 8-397).
+ */
+static const struct cxl_cmd cxl_cmd_set_gae[256][256] = {
+    [GAE][IDENTIFY_GAE] = { "GAE_IDENTIFY_GAE", cmd_gae_identify_gae, 2, 0 },
+    [GAE][GET_PID_INTERRUPT_VECTOR] = { "GAE_GET_PID_INTERRUPT_VECTOR",
+        cmd_gae_get_pid_int_vector, 9, 0 },
+    [GAE][GET_PID_ACCESS_VECTORS] = { "GAE_GET_PID_ACCESS_VECTORS",
+        cmd_gae_get_pid_access_vectors, 8, 0 },
+};
+
+/*
  * GAE Management Command Set, mandatory (5900h to 5902h) or optional
  * (5903h, 5904h) on the MCTP-based CCI of a PBR switch with GAEs, and
  * prohibited on a Switch Host Mailbox (CXL r4.0 Section 7.7.15, Table
@@ -9981,6 +10112,9 @@ void cxl_initialize_mailbox_swcci(CXLCCI *cci, DeviceState *intf,
     cci->intf = intf;
     if (cxl_pbr_state_from_cci(cci)) {
         cxl_copy_cci_commands(cci, cxl_cmd_set_pbr_component);
+    }
+    if (cxl_gae_from_cci(cci)) {
+        cxl_copy_cci_commands(cci, cxl_cmd_set_gae);
     }
     pbr = cxl_pbr_switch_from_cci(cci);
     if (pbr && pbr->x_mailbox_fmapi) {
