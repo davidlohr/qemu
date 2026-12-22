@@ -6,7 +6,11 @@
  */
 
 #include "qemu/osdep.h"
+#include "qemu/bitops.h"
+#include "qemu/bswap.h"
 #include "libqtest-single.h"
+#include "libqos/libqos-pc.h"
+#include "libqos/cxl-mbox.h"
 
 #define QEMU_PXB_CMD \
     "-machine q35,cxl=on " \
@@ -303,6 +307,174 @@ static void cxl_virt_2pxb_4rp_4t3d(void)
 }
 #endif /* CONFIG_POSIX */
 
+/* cxl-type3, hw/mem/cxl_type3.c: the CXL Device Registers are in BAR 2 */
+#define T3_VENDOR_ID                    0x8086
+#define T3_DEVICE_ID                    0x0d93
+#define T3_BAR                          2
+
+/* The number of records QEMU keeps in an event log, hw/cxl/cxl-events.c */
+#define T3_EVENT_LOG_RECORDS            8
+
+#define CXL_OP_GET_EVENT_RECORDS        0x0100
+#define CXL_OP_CLEAR_EVENT_RECORDS      0x0101
+#define CXL_MBOX_RC_INVALID_HANDLE      0x000e
+
+/* CXL r4.0 Table 8-232: Get Event Records Output Payload */
+#define EVENT_RECORDS_HDR_LEN           0x20
+#define EVENT_RECORD_LEN                0x80
+#define EVENT_RECORDS_OVERFLOW          BIT(0)
+
+/* CXL r4.0 Table 8-233: Clear Event Records Input Payload */
+#define CLEAR_EVENTS_HDR_LEN            6
+#define CLEAR_ALL_EVENTS                BIT(0)
+
+static void t3_inject_event(QTestState *qts)
+{
+    qtest_qmp_assert_success(qts,
+        "{ 'execute': 'cxl-inject-general-media-event', 'arguments': {"
+        " 'path': '/machine/peripheral/t3', 'log': 'informational',"
+        " 'flags': 1, 'dpa': 0, 'descriptor': 0, 'type': 0,"
+        " 'transaction-type': 0, 'sub-type': 0 } }");
+}
+
+/*
+ * Get Event Records of the Informational Event Log into @out, checking
+ * that it holds @count records and has overflowed or not as @overflow
+ * says. Returns the handle of the first record.
+ */
+static uint16_t t3_get_events(QCXLMbox *mb, uint8_t *out, int count,
+                              bool overflow)
+{
+    uint8_t log = 0;
+    size_t outlen = EVENT_RECORDS_HDR_LEN +
+                    T3_EVENT_LOG_RECORDS * EVENT_RECORD_LEN;
+
+    g_assert_cmphex(cxl_mbox_cmd(mb, CXL_OP_GET_EVENT_RECORDS, &log, 1,
+                                 out, &outlen), ==, CXL_MBOX_RC_SUCCESS);
+    g_assert_cmpuint(lduw_le_p(out + 0x14), ==, count);
+    g_assert_cmpuint(outlen, ==,
+                     EVENT_RECORDS_HDR_LEN + count * EVENT_RECORD_LEN);
+    g_assert_cmpint(!!(out[0] & EVENT_RECORDS_OVERFLOW), ==, overflow);
+
+    /* Table 8-221: Event Record Handle at offset 14h of the record */
+    return count ? lduw_le_p(out + EVENT_RECORDS_HDR_LEN + 0x14) : 0;
+}
+
+/* Clear Event Records of the Informational Event Log */
+static uint16_t t3_clear_events(QCXLMbox *mb, uint8_t flags, int nr,
+                                const uint16_t *handles, size_t len)
+{
+    uint8_t in[CLEAR_EVENTS_HDR_LEN + 2 * 4] = { 0 };
+    int i;
+
+    g_assert_cmpint(nr, <=, 4);
+    g_assert_cmpuint(len, <=, sizeof(in));
+    in[1] = flags;
+    in[2] = nr;
+    for (i = 0; i < nr; i++) {
+        stw_le_p(in + CLEAR_EVENTS_HDR_LEN + 2 * i, handles[i]);
+    }
+
+    return cxl_mbox_cmd(mb, CXL_OP_CLEAR_EVENT_RECORDS, in, len, NULL, NULL);
+}
+
+/*
+ * CXL r4.0 Section 8.2.10.2.3: Clear Event Records (Opcode 0101h). Clear
+ * All Events "is only allowed when the Event Log has overflowed; otherwise,
+ * the device shall return Invalid Input" (Table 8-233), and handles that
+ * are 0, name no record or leave an older record behind are Invalid
+ * Handle.
+ */
+static void cxl_t3d_clear_events(void)
+{
+    uint8_t out[EVENT_RECORDS_HDR_LEN +
+                T3_EVENT_LOG_RECORDS * EVENT_RECORD_LEN];
+    uint16_t h[3], swapped[2], zero = 0;
+    QCXLMbox mb;
+    QOSState *qs;
+    int i;
+
+    qs = qtest_pc_boot("-machine q35,cxl=on "
+                       "-object memory-backend-ram,id=vmem0,size=256M "
+                       "-device cxl-type3,id=t3,bus=pcie.0,"
+                       "volatile-memdev=vmem0");
+    cxl_mbox_init(&mb, qs->pcibus, T3_VENDOR_ID, T3_DEVICE_ID, T3_BAR);
+
+    /* An empty log: nothing to clear, and no overflow */
+    t3_get_events(&mb, out, 0, false);
+    g_assert_cmphex(t3_clear_events(&mb, 0, 0, NULL, CLEAR_EVENTS_HDR_LEN),
+                    ==, CXL_MBOX_RC_SUCCESS);
+    g_assert_cmphex(t3_clear_events(&mb, CLEAR_ALL_EVENTS, 0, NULL,
+                                    CLEAR_EVENTS_HDR_LEN),
+                    ==, CXL_MBOX_RC_INVALID_INPUT);
+
+    /* Two records, not overflowed */
+    t3_inject_event(qs->qts);
+    t3_inject_event(qs->qts);
+    h[0] = t3_get_events(&mb, out, 2, false);
+    h[1] = lduw_le_p(out + EVENT_RECORDS_HDR_LEN + EVENT_RECORD_LEN + 0x14);
+    g_assert_cmpuint(h[0], !=, 0);
+    g_assert_cmpuint(h[1], !=, 0);
+    g_assert_cmpuint(h[1], !=, h[0]);
+    h[2] = h[1] + 1;
+
+    g_assert_cmphex(t3_clear_events(&mb, CLEAR_ALL_EVENTS, 0, NULL,
+                                    CLEAR_EVENTS_HDR_LEN),
+                    ==, CXL_MBOX_RC_INVALID_INPUT);
+    /* The newer record only, the handles out of order, or a handle of 0 */
+    g_assert_cmphex(t3_clear_events(&mb, 0, 1, &h[1],
+                                    CLEAR_EVENTS_HDR_LEN + 2),
+                    ==, CXL_MBOX_RC_INVALID_HANDLE);
+    swapped[0] = h[1];
+    swapped[1] = h[0];
+    g_assert_cmphex(t3_clear_events(&mb, 0, 2, swapped,
+                                    CLEAR_EVENTS_HDR_LEN + 4),
+                    ==, CXL_MBOX_RC_INVALID_HANDLE);
+    g_assert_cmphex(t3_clear_events(&mb, 0, 1, &zero,
+                                    CLEAR_EVENTS_HDR_LEN + 2),
+                    ==, CXL_MBOX_RC_INVALID_HANDLE);
+    /* A handle past the last record */
+    g_assert_cmphex(t3_clear_events(&mb, 0, 3, h, CLEAR_EVENTS_HDR_LEN + 6),
+                    ==, CXL_MBOX_RC_INVALID_HANDLE);
+    /* Fewer or more handles than the payload holds */
+    g_assert_cmphex(t3_clear_events(&mb, 0, 1, h, CLEAR_EVENTS_HDR_LEN),
+                    ==, CXL_MBOX_RC_INVALID_PAYLOAD_LEN);
+    g_assert_cmphex(t3_clear_events(&mb, 0, 1, h, CLEAR_EVENTS_HDR_LEN + 4),
+                    ==, CXL_MBOX_RC_INVALID_PAYLOAD_LEN);
+    /* None of these cleared anything */
+    g_assert_cmpuint(t3_get_events(&mb, out, 2, false), ==, h[0]);
+
+    /* The oldest record */
+    g_assert_cmphex(t3_clear_events(&mb, 0, 1, h, CLEAR_EVENTS_HDR_LEN + 2),
+                    ==, CXL_MBOX_RC_SUCCESS);
+    g_assert_cmpuint(t3_get_events(&mb, out, 1, false), ==, h[1]);
+
+    /* One more record than the log holds: it overflows */
+    for (i = 0; i < T3_EVENT_LOG_RECORDS; i++) {
+        t3_inject_event(qs->qts);
+    }
+    t3_get_events(&mb, out, T3_EVENT_LOG_RECORDS, true);
+    g_assert_cmpuint(lduw_le_p(out + 0x2), ==, 1);
+
+    /* Clear All Events takes no handle */
+    g_assert_cmphex(t3_clear_events(&mb, CLEAR_ALL_EVENTS, 1, &h[1],
+                                    CLEAR_EVENTS_HDR_LEN + 2),
+                    ==, CXL_MBOX_RC_INVALID_INPUT);
+    t3_get_events(&mb, out, T3_EVENT_LOG_RECORDS, true);
+
+    g_assert_cmphex(t3_clear_events(&mb, CLEAR_ALL_EVENTS, 0, NULL,
+                                    CLEAR_EVENTS_HDR_LEN),
+                    ==, CXL_MBOX_RC_SUCCESS);
+    t3_get_events(&mb, out, 0, false);
+    /* The log no longer has overflowed */
+    g_assert_cmphex(t3_clear_events(&mb, CLEAR_ALL_EVENTS, 0, NULL,
+                                    CLEAR_EVENTS_HDR_LEN),
+                    ==, CXL_MBOX_RC_INVALID_INPUT);
+
+    cxl_mbox_uninit(&mb);
+    qtest_shutdown(qs);
+}
+
 int main(int argc, char **argv)
 {
     const char *arch = qtest_get_arch();
@@ -328,6 +500,8 @@ int main(int argc, char **argv)
         qtest_add_func("/pci/cxl/cfmw/persistent_only",
                        cxl_cfmw_persistent_only);
         qtest_add_func("/pci/cxl/cfmw/two_windows", cxl_cfmw_two_windows);
+        qtest_add_func("/pci/cxl/type3_device_clear_events",
+                       cxl_t3d_clear_events);
 #ifdef CONFIG_POSIX
         qtest_add_func("/pci/cxl/type3_device", cxl_t3d_deprecated);
         qtest_add_func("/pci/cxl/type3_device_pmem", cxl_t3d_persistent);
