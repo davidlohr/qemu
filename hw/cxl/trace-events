@@ -10,3 +10,9 @@ cxl_gae_proxy_start(uint8_t vcs, uint16_t pid, uint8_t csn, uint64_t req, uint16
 cxl_gae_proxy_done(uint8_t vcs, uint16_t pid, uint8_t csn, size_t rsp_len) "GAE of VCS %u: PID 0x%03x CSN %u done, %zu bytes written"
 cxl_gae_proxy_drop(uint8_t vcs, uint16_t pid, uint8_t csn, const char *why) "GAE of VCS %u: PID 0x%03x CSN %u dropped: %s"
 cxl_gae_proxy_cancel(uint8_t vcs, uint16_t pid, uint8_t csn) "GAE of VCS %u: PID 0x%03x CSN %u cancelled"
+cxl_gfd_gam_sent(const char *gfd, uint16_t rpid, const char *sw, uint8_t vcs) "%s: GAM to RPID 0x%03x, to the GAE of %s VCS %u"
+cxl_gfd_gam_drop(const char *gfd, uint16_t rpid, const char *why) "%s: GAM to RPID 0x%03x dropped: %s"
+
+# switch-mailbox-cci.c
+cxl_gae_gam_logged(uint8_t vcs, uint16_t pid, uint8_t head) "GAE of VCS %u: GAM from PID 0x%03x logged at %u"
+cxl_gae_gam_overflow(uint8_t vcs, uint16_t pid) "GAE of VCS %u: GAM from PID 0x%03x, GAM Buffer full"

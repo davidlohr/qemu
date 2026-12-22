@@ -431,6 +431,8 @@ typedef struct CXLGAEPath {
 #define CXL_GAE_GAM_INDEX_SHIFT     56
 /* Head and Tail Index are 8-bit, so a GAM Buffer has at most 256 entries */
 #define CXL_GAE_GAM_MAX_ENTRIES     256
+/* A GAM, and each entry of the GAM Buffer, CXL r4.0 Table 3-10 */
+#define CXL_GAE_GAM_SIZE            32
 
 /* The header of a CCI message, CXL r4.0 Table 7-16 */
 #define CXL_CCI_MSG_HDR_SIZE        12
@@ -557,6 +559,7 @@ bool cxl_gae_fast_window_valid(const CXLGAE *gae, uint8_t fsegsz,
                                uint64_t base, uint64_t limit);
 bool cxl_gae_fast_entry_valid(const CXLGAE *gae, const uint8_t *entry);
 void cxl_gae_thread_free(CXLGAEThread *t);
+void cxl_gae_log_gam(CXLGAE *gae, const uint8_t *gam);
 void cxl_gae_proxy_complete(CXLGAEThread *t);
 uint16_t cxl_pbr_switch_usp_pid(const CXLPBRSwitch *s, uint8_t vcs_id);
 

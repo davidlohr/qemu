@@ -19,6 +19,7 @@
 #include "hw/core/qdev-properties.h"
 #include "hw/cxl/cxl.h"
 #include "hw/cxl/cxl_pbr.h"
+#include "trace.h"
 
 #define CXL_SWCCI_MSIX_MBOX 3
 
@@ -109,6 +110,47 @@ bool cxl_gae_pid_enabled(const CXLGAE *gae, bool vtv, uint16_t pid)
 
     pid &= CXL_PBR_PID_MASK;
     return vec[pid / 8] & BIT(pid % 8);
+}
+
+/*
+ * Log the GFD Async Message @gam that @gae received (CXL r4.0 Section
+ * 7.7.2.7): "All GAM VDMs that are received by the GAE are logged into
+ * the same GAM Buffer, regardless of their SPID", which the GMV does not
+ * filter either. The bit of the PID of the GFD it is from is set in the
+ * PID Interrupt Vector, as "the GAE has received a GAM VDM from the
+ * corresponding PID" (Table 7-163), and, if the GAM Buffer is valid, the
+ * GAM is written at Head, which then moves on, with the GAE function.
+ * "The buffer is full when the head index is immediately before the tail
+ * index. Old entries are not overwritten ... The GAE will report a buffer
+ * overflow condition if a GAM VDM is received when the buffer is full",
+ * and drops it. A GAM that cannot be written is dropped too, leaving Head
+ * where it was. No interrupt is raised: the spec defines none.
+ */
+void cxl_gae_log_gam(CXLGAE *gae, const uint8_t *gam)
+{
+    uint16_t pid = lduw_le_p(gam) & CXL_PBR_PID_MASK;
+    uint8_t next = (gae->gam_head + 1) % gae->gam_entries;
+    uint64_t addr;
+
+    gae->pid_int[pid / 8] |= BIT(pid % 8);
+    if (!(gae->gam_buf & CXL_GAE_GAM_VALID)) {
+        return;
+    }
+    if (next == gae->gam_tail) {
+        trace_cxl_gae_gam_overflow(gae->vcs_id, pid);
+        gae->gam_buf |= CXL_GAE_GAM_OVERFLOW;
+        return;
+    }
+    addr = (gae->gam_buf & CXL_GAE_GAM_ADDR_MASK) +
+        gae->gam_head * CXL_GAE_GAM_SIZE;
+    if (pci_dma_write(gae->fn, addr, gam, CXL_GAE_GAM_SIZE) != MEMTX_OK) {
+        qemu_log_mask(LOG_GUEST_ERROR, "GAE of VCS %u: GAM from PID 0x%03x "
+                      "not written at 0x%" PRIx64 "\n", gae->vcs_id, pid,
+                      addr);
+        return;
+    }
+    trace_cxl_gae_gam_logged(gae->vcs_id, pid, gae->gam_head);
+    gae->gam_head = next;
 }
 
 /*

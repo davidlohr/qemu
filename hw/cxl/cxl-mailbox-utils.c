@@ -3484,6 +3484,11 @@ typedef enum CXLPBRRouteEnd {
     CXL_PBR_ROUTE_DROP,
     /* At a GFD, over its GFD link, whatever its PID */
     CXL_PBR_ROUTE_GFD,
+    /*
+     * Out of an edge port, which takes no message on to a PBR component,
+     * but takes a GAM to the GAE of a Host Edge Port
+     */
+    CXL_PBR_ROUTE_EDGE,
 } CXLPBRRouteEnd;
 
 typedef struct CXLPBRRoute {
@@ -3495,10 +3500,11 @@ typedef struct CXLPBRRoute {
     CXLPBRSwitch *sw;
     /* The PBR links it crossed, the GFD link not included */
     int hops;
-    /* For CXL_PBR_ROUTE_DROP, why */
+    /* For CXL_PBR_ROUTE_DROP and CXL_PBR_ROUTE_EDGE, why it is no PBR end */
     const char *why;
     /* For CXL_PBR_ROUTE_GFD, the GFD, below DSP port of sw */
     CXLGFD *gfd;
+    /* For CXL_PBR_ROUTE_GFD and CXL_PBR_ROUTE_EDGE, the egress port */
     uint8_t port;
 } CXLPBRRoute;
 
@@ -3508,9 +3514,10 @@ typedef struct CXLPBRRoute {
  * a Fabric Port routes it on with the DRT of that port, unless it has the
  * DPID (CXL r4.0 Section 7.7.6.3). One routed out of a DSP above a GFD
  * crosses the GFD link to the GFD, the end of the link, which decides
- * what to do with it. A switch drops a message it cannot route (Section
- * 7.7.12.6.3): one whose DPID has no valid DRT entry, or whose egress port
- * is an edge port, which leads to no PBR component. PBR has no hop limit,
+ * what to do with it. One routed out of an edge port ends there: the port
+ * leads to no PBR component, and what it does with the message depends on
+ * the message. A switch drops a message it cannot route (Section
+ * 7.7.12.6.3): one whose DPID has no valid DRT entry. PBR has no hop limit,
  * so a loop in the DRTs would route a message for ever: QEMU drops it
  * after CXL_PBR_CRAWL_MAX_HOPS links.
  */
@@ -3539,10 +3546,16 @@ static void cxl_pbr_route_pid(CXLPBRSwitch *s, uint8_t drt, uint16_t dpid,
                 object_get_canonical_path_component(OBJECT(r->gfd)), 0);
             return;
         }
-        if (port < 0 || sw->port_role[port] != CXL_PBR_PORT_FABRIC) {
+        if (port < 0) {
             r->end = CXL_PBR_ROUTE_DROP;
-            r->why = port < 0 ? "no valid DRT entry" : "egress port is no "
-                "Fabric Port";
+            r->why = "no valid DRT entry";
+            return;
+        }
+        if (sw->port_role[port] != CXL_PBR_PORT_FABRIC) {
+            r->end = sw->port_role[port] == CXL_PBR_PORT_UNUSED ?
+                CXL_PBR_ROUTE_DROP : CXL_PBR_ROUTE_EDGE;
+            r->why = "egress port is no Fabric Port";
+            r->port = port;
             return;
         }
         if (hop == CXL_PBR_CRAWL_MAX_HOPS) {
@@ -3640,6 +3653,7 @@ static CXLRetCode cxl_pbr_crawl_pid(CXLPBRSwitch *s, CXLCCI *cci,
         *target = cxl_pbr_get_fm_cci(drop);
         return *target ? CXL_MBOX_SUCCESS : CXL_MBOX_INVALID_INPUT;
     case CXL_PBR_ROUTE_DROP:
+    case CXL_PBR_ROUTE_EDGE:
     default:
         /* The switch receiving the command did not forward it */
         if (!r.hops) {
@@ -5600,8 +5614,7 @@ void cxl_gae_proxy_complete(CXLGAEThread *t)
     cxl_pbr_route_pid(s, cxl_pbr_switch_port_drt(s, PCIE_PORT(usp)->port),
                       t->pid, &r);
     if (r.end != CXL_PBR_ROUTE_GFD) {
-        cxl_gae_proxy_drop(t, r.end == CXL_PBR_ROUTE_DROP ? r.why :
-                           "a switch has the PID");
+        cxl_gae_proxy_drop(t, r.why ? r.why : "a switch has the PID");
         return;
     }
     if (r.gfd->comp.pid != t->pid) {
@@ -10077,6 +10090,113 @@ static CXLRetCode cmd_gfd_get_sat_entry(const struct cxl_cmd *cmd,
     return CXL_MBOX_SUCCESS;
 }
 
+/*
+ * The payload of a GFD Async Message (GAM) VDM, CXL r4.0 Table 3-10, that
+ * of GFD to GAE Enhanced Event Notification, Table 8-241
+ */
+typedef struct CXLGFDAsyncMessage {
+    uint16_t pid;
+    uint8_t notification;
+    uint8_t mem_req_opcode;
+    uint16_t flags;
+    uint16_t rpid;
+    uint64_t dpa;
+    uint64_t hpa;
+    uint64_t timestamp;
+} QEMU_PACKED CXLGFDAsyncMessage;
+QEMU_BUILD_BUG_ON(sizeof(CXLGFDAsyncMessage) != CXL_GAE_GAM_SIZE);
+
+/* GFD Extent List Change, CXL r4.0 Table 8-239 */
+#define CXL_GFD_NOTIFY_EXTENT_LIST_CHANGE   0x0a
+/* Bit[1] of Flags is "Hardwire to 1", Table 8-241 */
+#define CXL_GFD_GAM_FLAGS                   BIT(1)
+
+/* Why the GAM of @gfd to @rpid is dropped */
+static void cxl_gfd_gam_drop(CXLGFD *gfd, uint16_t rpid, const char *why)
+{
+    const char *name = object_get_canonical_path_component(OBJECT(gfd));
+
+    trace_cxl_gfd_gam_drop(name, rpid, why);
+    qemu_log_mask(LOG_GUEST_ERROR, "%s: GFD Async Message to RPID 0x%03x "
+                  "dropped: %s\n", name, rpid, why);
+}
+
+/*
+ * Send a GFD Async Message (GAM) from @gfd to @rpid, the PID of the Host
+ * Edge Port of a host, to tell it that its access to the capacity of the
+ * GFD changed, as Set GFD SAT Entry with Notify RPID asks (CXL r4.0
+ * Section 8.2.10.9.10.14). The spec does not say which notification that
+ * is: GFD Extent List Change, "Dynamic Capacity associated with this host
+ * may have changed. Host must reread the Extent List of this GFD" (Table
+ * 8-239), the only one about it. The payload is that of Table 3-10, from
+ * the GFD's PID, with no DPA, HPA nor opcode, and Timestamp 0: the GFD
+ * keeps no time.
+ *
+ * "For event notifications sent to a host, the GAM VDM's DPID is the PID
+ * of the host's GAE" (Section 7.7.2.7), the Host Edge Port PID (Section
+ * 3.1.11.6), and it is routed as any PID-routed VDM, from the DRT of the
+ * GFD's DSP (Section 7.7.6.3). It is delivered to the GAE of the Host Edge
+ * Port it is routed out of, if the port has the PID. "GAM VDMs are not
+ * forwarded to peer devices and are instead silently dropped by the
+ * peer's edge switch", and anything that reaches no GAE is dropped. Set
+ * GFD SAT Entry succeeds either way: the message is posted.
+ */
+static void cxl_gfd_send_gam(CXLGFD *gfd, uint16_t rpid)
+{
+    CXLGFDAsyncMessage gam = { 0 };
+    CXLPBRSwitch *sw;
+    CXLPBRRoute r;
+    int vcs;
+
+    if (gfd->comp.pid == CXL_PBR_PID_NONE) {
+        cxl_gfd_gam_drop(gfd, rpid, "the GFD has no PID");
+        return;
+    }
+    stw_le_p(&gam.pid, gfd->comp.pid);
+    gam.notification = CXL_GFD_NOTIFY_EXTENT_LIST_CHANGE;
+    stw_le_p(&gam.flags, CXL_GFD_GAM_FLAGS);
+    stw_le_p(&gam.rpid, rpid);
+
+    cxl_pbr_route_pid(gfd->pbr, cxl_pbr_switch_port_drt(gfd->pbr,
+                                                        gfd->pbr_port),
+                      rpid, &r);
+    switch (r.end) {
+    case CXL_PBR_ROUTE_EDGE:
+        sw = r.sw;
+        if (sw->port_role[r.port] != CXL_PBR_PORT_HOST_EDGE) {
+            cxl_gfd_gam_drop(gfd, rpid, "routed to a peer device, not a "
+                             "host");
+            return;
+        }
+        vcs = sw->port_vcs[r.port];
+        if (!cxl_pbr_switch_usp_has_pid(sw, vcs, rpid)) {
+            cxl_gfd_gam_drop(gfd, rpid, "the Host Edge Port does not have "
+                             "the PID");
+            return;
+        }
+        if (!sw->vcs[vcs].gae) {
+            cxl_gfd_gam_drop(gfd, rpid, "the VCS of the Host Edge Port has "
+                             "no GAE");
+            return;
+        }
+        trace_cxl_gfd_gam_sent(
+            object_get_canonical_path_component(OBJECT(gfd)), rpid,
+            object_get_canonical_path_component(OBJECT(sw)), vcs);
+        cxl_gae_log_gam(sw->vcs[vcs].gae, (const uint8_t *)&gam);
+        return;
+    case CXL_PBR_ROUTE_GFD:
+        cxl_gfd_gam_drop(gfd, rpid, "routed to a GFD");
+        return;
+    case CXL_PBR_ROUTE_SWITCH:
+        cxl_gfd_gam_drop(gfd, rpid, "a switch has the PID");
+        return;
+    case CXL_PBR_ROUTE_DROP:
+    default:
+        cxl_gfd_gam_drop(gfd, rpid, r.why);
+        return;
+    }
+}
+
 /* Set GFD SAT Entry: GFD SAT Update Format, CXL r4.0 Table 8-378 */
 #define CXL_GFD_SAT_RPID_MASK       0xfff
 #define CXL_GFD_SAT_NOTIFY_RPID     BIT(31)
@@ -10091,8 +10211,8 @@ static CXLRetCode cmd_gfd_get_sat_entry(const struct cxl_cmd *cmd,
  * has no capacity and no RPID has access to it.
  *
  * Notify RPID asks the GFD to send a GFD Async Message to the RPID once
- * its entry is updated. QEMU does not model GFD Async Messages yet: it is
- * accepted, and no message is sent.
+ * its entry is updated, so that the host, whose Host Edge Port has the
+ * RPID, learns of its new access: the GFD sends it once every entry is.
  */
 static CXLRetCode cmd_gfd_set_sat_entry(const struct cxl_cmd *cmd,
                                         uint8_t *payload_in, size_t len_in,
@@ -10138,14 +10258,16 @@ static CXLRetCode cmd_gfd_set_sat_entry(const struct cxl_cmd *cmd,
 
         cleared |= gfd->sat[rpid] & ~vec;
         gfd->sat[rpid] = vec & groups;
-        if (vec & CXL_GFD_SAT_NOTIFY_RPID) {
-            qemu_log_mask(LOG_UNIMP, "GFD: no GFD Async Message is sent to "
-                          "RPID %03xh\n", rpid);
-        }
     }
     for (i = 0; i < gfd->num_grpids; i++) {
         if (cleared & BIT(i)) {
             cxl_gfd_reclaim_group(gfd, i);
+        }
+    }
+    for (i = 0; i < count; i++) {
+        if (ldl_le_p(&in->updates[i].vec) & CXL_GFD_SAT_NOTIFY_RPID) {
+            cxl_gfd_send_gam(gfd, lduw_le_p(&in->updates[i].rpid) &
+                             CXL_GFD_SAT_RPID_MASK);
         }
     }
 
