@@ -130,6 +130,7 @@ typedef struct USBCXLMCTPState {
 
 /* Command sets, private to cxl-mailbox-utils.c upstream */
 #define PHYSICAL_SWITCH 0x51
+#define GLOBAL_MEM_ACCESS_EP 0x58
 #define GLOBAL_MEM_ACCESS_EP_MGMT 0x59
 OBJECT_DECLARE_SIMPLE_TYPE(USBCXLMCTPState, USB_CXL_MCTP)
 
@@ -532,12 +533,16 @@ static void usb_cxl_mctp_handle_message(USBCXLMCTPState *s)
          * If tunneling is used, the component creating the PCIe VDMs must
          * use the appropriate binding for sending the tunnel contents
          * onwards.
+         *
+         * The FM API command sets run from 51h to 59h (CXL r4.0 Table
+         * 8-397), the last two being the Global Memory Access Endpoint
+         * (58h) and Global Memory Access Endpoint Management (59h) sets.
          */
         if (!(req->message_type == MCTP_MT_CXL_TYPE3 &&
               req->command_set < PHYSICAL_SWITCH) &&
             !(req->message_type == MCTP_MT_CXL_FMAPI &&
               req->command_set >= PHYSICAL_SWITCH &&
-              req->command_set < GLOBAL_MEM_ACCESS_EP_MGMT)) {
+              req->command_set <= GLOBAL_MEM_ACCESS_EP_MGMT)) {
             rc = CXL_MBOX_UNSUPPORTED;
         } else if (s->rx_too_big || len_in != s->rx_len - sizeof(*req)) {
             rc = CXL_MBOX_INVALID_PAYLOAD_LENGTH;
