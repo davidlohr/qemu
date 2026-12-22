@@ -13,6 +13,8 @@
 #define CXL_PORT_CONFIG_STATE_USP                0x4
 #define CXL_PORT_CONFIG_STATE_FABRIC_PORT        0x5
 #define CXL_PORT_CONFIG_STATE_INVALID_PORT_ID    0xF
+/* CXL r4.0 Table 7-21: GAE Support, valid for the USP of a PBR switch */
+#define CXL_PORT_CONFIG_STATE_GAE_SUPPORT        0x10
 
 #define CXL_PORT_CONNECTED_DEV_MODE_NOT_CXL_OR_DISCONN 0x00
 #define CXL_PORT_CONNECTED_DEV_MODE_RCD                0x01

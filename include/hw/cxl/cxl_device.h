@@ -850,6 +850,18 @@ struct CSWMBCCIDev {
      * reset, CXL_PBR_PID_NONE (FFFh) if none.
      */
     uint16_t x_ingress_fm_pid;
+    /*
+     * Whether the function is the GAE of the VCS of its target, and the
+     * resources of the GAE (hw/cxl/switch-mailbox-cci.c)
+     */
+    bool gae_on;
+    uint16_t gae_threads;
+    uint16_t gae_max_pids;
+    uint16_t gae_fast_segs;
+    uint16_t gae_idt_entries;
+    uint16_t x_gae_gam_entries;
+    /* The GAE, include/hw/cxl/cxl_pbr.h, NULL if the function is none */
+    struct CXLGAE *gae;
 };
 
 #define TYPE_CXL_SWITCH_MAILBOX_CCI "cxl-switch-mailbox-cci"

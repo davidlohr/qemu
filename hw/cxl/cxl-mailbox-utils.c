@@ -928,11 +928,18 @@ static void cxl_port_state_usp(PCIDevice *port_dev, bool pbr,
     /*
      * PBR Flit mode relies on PCIe Flit mode (CXL r4.0 Section 7.7.11.1,
      * Table 6-13), so the USP of a PBR switch is PBR capable only if it is
-     * 256B Flit capable. No GAE is modeled, so GAE Support, valid for the
-     * USP of a PBR switch, is 0.
+     * 256B Flit capable. GAE Support, valid for the USP of a PBR switch,
+     * is bit 4 of Current Port Configuration State (Table 7-21).
      */
     if (pbr && usp->flitmode) {
         port->supported_cxl_mode_bitmask |= CXL_PORT_SUPPORTS_PBR;
+    }
+    if (pbr) {
+        int vcs = cxl_pbr_switch_usp_vcs(usp->pbr, port_dev);
+
+        if (vcs >= 0 && usp->pbr->vcs[vcs].gae) {
+            port->config_state |= CXL_PORT_CONFIG_STATE_GAE_SUPPORT;
+        }
     }
 }
 
@@ -3253,10 +3260,11 @@ static CXLRetCode cmd_pbr_read_cdat(const struct cxl_cmd *cmd,
     /*
      * Target PID is valid only for PBR switches (Table 8-306), and is
      * otherwise ignored, by a GFD for one, which returns its own CDAT
-     * (Section 7.7.12.4.2). No GAE is modeled in a switch, so there is no
-     * routing path CDAT to report: for the switch itself, by its PID or
-     * FFFh, the CDAT of the upstream port the CCI is reached through is
-     * returned, and any other target is invalid.
+     * (Section 7.7.12.4.2). The G-FAM routing path CDAT that a GAE
+     * produces (Section 7.7.12.4.2) is not modeled, so there is none to
+     * report: for the switch itself, by its PID or FFFh, the CDAT of the
+     * upstream port the CCI is reached through is returned, and any other
+     * target is invalid.
      */
     if (pbr) {
         uint16_t target_pid = lduw_le_p(&in->target_pid) & CXL_PBR_PID_MASK;
@@ -3274,8 +3282,8 @@ static CXLRetCode cmd_pbr_read_cdat(const struct cxl_cmd *cmd,
     if (!cdat) {
         /*
          * A PBR switch with no upstream port, or several, has no CDAT to
-         * return, and, with no GAE modeled, no other: as for any other
-         * Target PID
+         * return, and, with no routing path CDAT modeled, no other: as for
+         * any other Target PID
          */
         return pbr ? CXL_MBOX_INVALID_INPUT : CXL_MBOX_UNSUPPORTED;
     }
@@ -3305,19 +3313,27 @@ static CXLRetCode cmd_pbr_identify_switch(const struct cxl_cmd *cmd,
 {
     CXLPBRIdentifySwitchOut *out = (void *)payload_out;
     CXLPBRSwitch *s = cxl_pbr_switch_from_cci(cci);
+    uint64_t gae_map = 0;
+    int i;
 
     if (!s) {
         return CXL_MBOX_UNSUPPORTED;
     }
 
     /*
-     * No GAE is modeled, in the USP of any VCS. Only Fabric Crawl Out is
-     * routed by the routing tables, statically, but "PBR switches that
-     * implement RGTs shall support at least one of the three architected
-     * dynamic routing modes" (Section 7.7.6.3), and of those, Random is
-     * the one reported.
+     * A GAE is modeled in the Host Edge Port of a VCS only, not in a vUSP.
+     * Only Fabric Crawl Out is routed by the routing tables, statically,
+     * but "PBR switches that implement RGTs shall support at least one of
+     * the three architected dynamic routing modes" (Section 7.7.6.3), and
+     * of those, Random is the one reported.
      */
     memset(out, 0, sizeof(*out));
+    for (i = 0; i < CXL_PBR_MAX_VCS; i++) {
+        if (s->vcs[i].gae) {
+            gae_map |= BIT_ULL(i);
+        }
+    }
+    stq_le_p(&out->gae_support_map, gae_map);
     out->num_drts = s->num_drts;
     out->num_rgts = s->num_rgts;
     if (s->num_rgts) {

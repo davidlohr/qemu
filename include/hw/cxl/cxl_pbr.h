@@ -136,6 +136,9 @@ bool cxl_pbr_cci_restricted(CXLCCI *cci);
 /* vcs-id of an upstream port whose VCS takes the lowest free VCS ID */
 #define CXL_PBR_VCS_ID_AUTO 0xff
 
+/* The GAE of a VCS, below */
+struct CXLGAE;
+
 /*
  * A VCS of a PBR switch (CXL r4.0 Section 7.7.6.1): that of a Host ES,
  * whose upstream port is a Host Edge Port, below a root port, or that of
@@ -162,6 +165,11 @@ typedef struct CXLPBRVCS {
     uint16_t lat;
     uint64_t bw_base;
     uint16_t bw;
+    /*
+     * The GAE in the upstream port of the VCS, that of the Switch Mailbox
+     * CCI function of the port if it is one (gae=on), NULL if none
+     */
+    struct CXLGAE *gae;
 } CXLPBRVCS;
 
 /* The role of a physical port of a PBR switch (CXL r4.0 Section 7.7.6.1) */
@@ -319,6 +327,12 @@ struct CXLPBRSwitch {
      */
     bool x_mailbox_fmapi;
     /*
+     * Whether the switch supports GAEs, and so the GAE Management Command
+     * Set on its MCTP-based CCI (CXL r4.0 Section 7.7.15). The GAEs are
+     * Switch Mailbox CCI functions, realized after the switch.
+     */
+    bool gaes;
+    /*
      * Test only: the DRT that each physical port uses, by port number, as
      * a list of DRT indices separated by ':', DRT 0 for the ports past the
      * end of the list. No command sets it (CXL r4.0 Section 7.7.13.8 only
@@ -381,6 +395,112 @@ struct CXLPBRSwitch {
     uint16_t num_vdsp;
     Notifier machine_done;
 };
+
+/*
+ * The PID Interrupt Vector, and each of the GFD Mapping Vector (GMV) and
+ * the VendPrefixL0 Target Vector (VTV) of a GAE, have a bit per PID, 4 Kb
+ * (CXL r4.0 Tables 7-163 and 7-166)
+ */
+#define CXL_GAE_VECTOR_BYTES 0x200
+
+/*
+ * The latency and bandwidth of the path between the host and a PID that
+ * the FM enabled in the GMV or the VTV, as ACPI HMAT entries and their
+ * base units (CXL r4.0 Table 7-186)
+ */
+typedef struct CXLGAEPath {
+    /* CXL_PBR_PID_NONE if the entry is free */
+    uint16_t pid;
+    uint16_t lat;
+    uint16_t bw;
+    uint64_t lat_base;
+    uint64_t bw_base;
+} CXLGAEPath;
+
+/* A FAST entry, CXL r4.0 Table 7-173 */
+#define CXL_GAE_FAST_ENTRY_SIZE 8
+/* An IDT entry, a DPID, CXL r4.0 Table 7-176 */
+#define CXL_GAE_IDT_ENTRY_SIZE 2
+
+/* The GAM Buffer of a GAE, CXL r4.0 Tables 8-242 and 8-243 */
+#define CXL_GAE_GAM_VALID           BIT_ULL(0)
+#define CXL_GAE_GAM_OVERFLOW        BIT_ULL(1)
+#define CXL_GAE_GAM_ADDR_MASK       MAKE_64BIT_MASK(5, 47)
+#define CXL_GAE_GAM_INDEX_SHIFT     56
+/* Head and Tail Index are 8-bit, so a GAM Buffer has at most 256 entries */
+#define CXL_GAE_GAM_MAX_ENTRIES     256
+
+/*
+ * A Global Memory Access Endpoint (GAE, CXL r4.0 Section 7.7.2.6): the
+ * Mailbox CCI through which a host manages its access to G-FAM, in the
+ * upstream port of its VCS. QEMU models it in the Host Edge Port only, as
+ * a Switch Mailbox CCI function of the port with gae=on. Its state is
+ * reset with the machine only, as the rest of the state of a PBR switch.
+ */
+typedef struct CXLGAE {
+    /* The GAE function, and the VCS of the switch whose GAE it is */
+    PCIDevice *fn;
+    CXLPBRSwitch *pbr;
+    uint8_t vcs_id;
+
+    /*
+     * Its resources, from the properties of the function: proxy threads,
+     * PIDs that may be enabled at once, and FAST, IDT and GAM Buffer
+     * entries
+     */
+    uint16_t num_threads;
+    uint16_t max_pids;
+    uint16_t fast_segs;
+    uint16_t idt_entries;
+    uint16_t gam_entries;
+
+    /*
+     * The PID Access Vector, the GMV then the VTV (CXL r4.0 Table 7-166),
+     * set by the FM, and the path to each PID enabled in either
+     */
+    uint8_t access[2 * CXL_GAE_VECTOR_BYTES];
+    CXLGAEPath *paths;
+    /* The PID Interrupt Vector, CXL r4.0 Table 7-163 */
+    uint8_t pid_int[CXL_GAE_VECTOR_BYTES];
+
+    /*
+     * VendPrefixL0, as the FM allows it (Set VendPrefixL0 State, CXL r4.0
+     * Table 7-189) and as the host enables it (Set FAST/IDT Configuration,
+     * Table 7-170), bit 0 for Egress Requests and Ingress Completions,
+     * bit 1 for Ingress Requests
+     */
+    uint8_t vp_l0_fm;
+    uint8_t vp_l0_host;
+
+    /*
+     * The FAST and IDT of the upstream port, as the host configures them
+     * (CXL r4.0 Section 7.7.2.4): FSegSz, FabricBase, FabricLimit, and the
+     * entries, as bytes in the format of Tables 7-173 and 7-176
+     */
+    uint8_t fsegsz;
+    uint64_t fabric_base;
+    uint64_t fabric_limit;
+    uint8_t *fast;
+    uint32_t fast_bytes;
+    uint8_t *idt;
+    uint32_t idt_bytes;
+
+    /*
+     * The GAM Buffer (CXL r4.0 Section 7.7.2.7): Valid, Buffer Overflow
+     * and the address, as in Table 8-242, and the Head and Tail Index
+     */
+    uint64_t gam_buf;
+    uint8_t gam_head;
+    uint8_t gam_tail;
+} CXLGAE;
+
+CXLGAE *cxl_gae_from_cci(CXLCCI *cci);
+void cxl_gae_reset(CXLGAE *gae);
+bool cxl_gae_pid_enabled(const CXLGAE *gae, bool vtv, uint16_t pid);
+uint64_t cxl_gae_seg_size(uint8_t fsegsz);
+bool cxl_gae_fast_window_valid(const CXLGAE *gae, uint8_t fsegsz,
+                               uint64_t base, uint64_t limit);
+bool cxl_gae_fast_entry_valid(const CXLGAE *gae, const uint8_t *entry);
 
 CXLPBRSwitch *cxl_pbr_switch_from_cci(CXLCCI *cci);
 bool cxl_pbr_switch_check_usp(CXLPBRSwitch *s, PCIDevice *usp,

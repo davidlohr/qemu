@@ -1059,6 +1059,7 @@ static void cxl_pbr_switch_unrealize(DeviceState *dev)
 static void cxl_pbr_switch_reset_hold(Object *obj, ResetType type)
 {
     CXLPBRSwitch *s = CXL_PBR_SWITCH(obj);
+    int i;
 
     cxl_pbr_component_reset(&s->comp);
     cxl_pbr_switch_reset_targets(s);
@@ -1066,6 +1067,15 @@ static void cxl_pbr_switch_reset_hold(Object *obj, ResetType type)
     cxl_pbr_switch_reset_bindings(s);
     /* Set Response Message Limit lasts until reset */
     s->fm_cci.payload_max = CXL_PBR_FM_CCI_PAYLOAD_MAX;
+    /*
+     * The GAEs are functions of the upstream ports, but their state is
+     * that of the switch, which the guest resetting them leaves alone
+     */
+    for (i = 0; i < CXL_PBR_MAX_VCS; i++) {
+        if (s->vcs[i].gae) {
+            cxl_gae_reset(s->vcs[i].gae);
+        }
+    }
 }
 
 static void cxl_pbr_switch_instance_init(Object *obj)
@@ -1328,6 +1338,7 @@ static const Property cxl_pbr_switch_props[] = {
                        CXL_PBR_RGT_MAX_SIZE),
     DEFINE_PROP_UINT8("host-pids", CXLPBRSwitch, host_pids, 1),
     DEFINE_PROP_BOOL("x-mailbox-fmapi", CXLPBRSwitch, x_mailbox_fmapi, false),
+    DEFINE_PROP_BOOL("gaes", CXLPBRSwitch, gaes, false),
     DEFINE_PROP_STRING("x-port-drt", CXLPBRSwitch, x_port_drt),
 };
 
