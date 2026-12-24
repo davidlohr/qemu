@@ -8010,10 +8010,11 @@ static CXLRetCode cmd_fm_set_dc_region_config(const struct cxl_cmd *cmd,
         uint64_t block_sz;
         uint8_t flags;
         uint8_t rsvd2[3];
-    } QEMU_PACKED *in = (void *)payload_in;
+    } QEMU_PACKED *in = (void *)payload_in, *out = (void *)payload_out;
     CXLType3Dev *ct3d = CXL_TYPE3(cci->d);
     CXLEventDynamicCapacity dcEvent = {};
     CXLDCRegion *region = &ct3d->dc.regions[in->reg_id];
+    uint8_t reg_id;
 
     /*
      * CXL r3.2 7.6.7.6.3: Set DC Region Configuration
@@ -8045,7 +8046,7 @@ static CXLRetCode cmd_fm_set_dc_region_config(const struct cxl_cmd *cmd,
 
     /* Return success if new block size == current block size */
     if (in->block_sz == region->block_size) {
-        return CXL_MBOX_SUCCESS;
+        goto out;
     }
 
     /* Free bitmap and create new one for new block size. */
@@ -8072,6 +8073,18 @@ static CXLRetCode cmd_fm_set_dc_region_config(const struct cxl_cmd *cmd,
                          (CXLEventRecordRaw *)&dcEvent)) {
         cxl_event_irq_assert(ct3d);
     }
+
+out:
+    /*
+     * CXL r4.0 Table 7-69 is the Request and Response Payload: the
+     * response is the region's configuration as set.
+     */
+    reg_id = in->reg_id;    /* in and out may be one buffer */
+    memset(out, 0, sizeof(*out));
+    out->reg_id = reg_id;
+    stq_le_p(&out->block_sz, region->block_size);
+    out->flags = region->flags & 0x1;
+    *len_out = sizeof(*out);
     return CXL_MBOX_SUCCESS;
 }
 
